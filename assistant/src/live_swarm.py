@@ -37,15 +37,20 @@ def live_tools():
     tool = deepcopy(SANDBOX_EXEC_SCHEMA)
     tool["function"]["name"] = "swarm_exec"
     tool["function"]["description"] = (
-        "Execute on the integrated worker candidate. Ordinary sandbox_exec operates on your own "
+        "Work directly alongside your helpers on their integrated candidate: inspect files, repair "
+        "conflicts or run combined checks. Ordinary sandbox_exec operates on your own "
         "parent workspace. Inspect/collect worker results here; originals are never auto-overwritten.")
     schemas.append(tool)
     schemas.append({"type": "function", "function": {"name": "refresh_candidate",
-        "description": "Merge your latest parent workspace edits into the worker candidate with conflict "
+        "description": "Make scripts you have just written or changed available for NEW helper assignments "
+            "by merging your parent workspace edits into the worker candidate with conflict "
             "detection before dispatching tasks that need newly edited scripts. Does not change running worker snapshots.",
         "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}})
     schemas.append({"type": "function", "function": {"name": "finish_swarm",
-        "description": "Drain and publish this worker session. With cancel_running=true, preserve partial "
+        "description": "Close the current helper session after reviewing its results, whether you used one "
+            "background assistant or a full pool. You remain the main assistant and can keep working, "
+            "start another helper session or give the final answer. Drain and publish the candidate. "
+            "With cancel_running=true, preserve partial "
             "work and stop unfinished tasks. Otherwise all workers must finish and be reviewed first. "
             "Returns candidate_workspace and saved journals for inspection/adoption with sandbox_exec.",
         "parameters": {"type": "object", "properties": {

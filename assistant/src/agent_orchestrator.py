@@ -35,15 +35,21 @@ def worker_control_tools(config):
     task = deepcopy(TASK_SCHEMA)
     task["properties"]["iterations"]["maximum"] = config.max_iterations
     return [
-        function("delegate_worker", "Assign one task to an idle resident worker; returns immediately. "
-                 "Choose explicit iterations from complexity and tool actions. Default source is "
-                 "the current integrated candidate. source_task continues a finished worker's saved "
-                 "branch instead. You can dispatch several workers in consecutive rounds without waiting.", {
+        function("delegate_worker", "Start ONE assisting model on a background assignment and return immediately "
+                 "so you can continue your own work with your current conversation and tools. Use one helper "
+                 "for tests, review, documentation or local analysis while you implement another module or "
+                 "use the desktop; a large decomposable task is not required. Add helpers when useful, or "
+                 "delegate most implementation and focus entirely on coordinating a large task. No separate "
+                 "orchestrator takes over. After dispatch, you can do independent work instead of immediately waiting. "
+                 "Give the helper a goal, relevant files/context, expected output/checks and allowed edit scope; "
+                 "it sees a workspace snapshot, not this conversation or later edits. Choose explicit iterations. "
+                 "Default source is the current candidate; source_task continues a finished helper's saved branch.", {
                      "worker_id": {"type": "string", "description": "worker1, worker2, etc.; omit for any idle worker"},
                      "assignment": task,
                      "source_task": {"type": "string", "description": "Optional finished task ID, e.g. agent1"}},
                  ("assignment",)),
-        function("review_worker", "Resolve a pending worker health review after inspect_worker. "
+        function("review_worker", "Review one background helper's health alert while retaining your main task. "
+                 "Resolve the pending review after inspect_worker. "
                  "Continue with a concrete reason and a bounded reassessment deadline, or interrupt "
                  "to preserve files before continuation/splitting. Use the review_id returned by inspection.", {
                      "task_id": {"type": "string"}, "review_id": {"type": "integer", "minimum": 1},
@@ -52,24 +58,29 @@ def worker_control_tools(config):
                      "recheck_seconds": {"type": "integer", "minimum": 1,
                                          "maximum": max(1, config.orchestrator.status_wait_seconds)}},
                  ("task_id", "review_id", "decision", "reason")),
-        function("workers_status", "Wait efficiently for verified worker completion, an attention request, "
-                 "or a slow/no-progress alert. Omit wait_seconds for the operator's long default wait; "
-                 "workers wake it immediately when done. No model inference runs while waiting. "
-                 "Review completed results and reassign idle workers when useful work remains.", {
+        function("workers_status", "Check or wait for your workers. Set wait_seconds=0 for a "
+                 "status check while you have independent main work to do. Wait when their output blocks "
+                 "your next step or you are focusing on coordination; omitting wait_seconds uses a long "
+                 "interruptible wait with no main-model inference. Completion, attention and health events "
+                 "wake it. Collect finished results and reuse idle workers without waiting for the whole pool.", {
                      "wait_seconds": {"type": "integer", "minimum": 0,
                                       "maximum": config.orchestrator.status_wait_seconds}}),
-        function("interrupt_worker", "Stop one running assignment, drain its inference/tools, and save "
+        function("interrupt_worker", "Redirect assistance after a user update or changed plan: stop only "
+                 "the affected helper assignment, drain its inference/tools, and save "
                  "its partial workspace and progress. Do not cancel the session. Once snapshot_complete "
                  "is true, continue or split its remaining work using delegate_worker(source_task=task_id). "
                  "A pending interruption is not yet safe to fork; wait for worker_done.", {
                      "task_id": {"type": "string"}, "reason": {"type": "string", "maxLength": 2000}},
                  ("task_id", "reason")),
-        function("inspect_worker", "Inspect live timing, phase, tool progress, and reported milestones. "
+        function("inspect_worker", "Inspect one worker while your main work or other workers continue. "
+                 "Read live timing, phase, tool progress, and reported milestones. "
                  "For a finished task, omit path for its immutable file listing and changes. Supply a "
                  "relative path for up to 12000 bytes. Live file reads use a safe snapshot only when "
                  "the sandbox is idle; a busy sandbox returns progress without blocking.", {
                      "task_id": {"type": "string"}, "path": {"type": "string"}}, ("task_id",)),
-        function("collect_worker", "Review a finished result. integrate merges its file changes into "
+        function("collect_worker", "Review one finished helper without waiting for other helpers. "
+                 "Use reference for test/review findings you will act on yourself, or integrate to merge "
+                 "its file changes into "
                  "your candidate only when no conflicting edits exist. reference or discard records "
                  "a reason without copying files. Resolve conflicts with swarm_exec and inspect_worker "
                  "or delegate a focused repair. Final completion requires every task to be reviewed.", {
