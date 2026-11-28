@@ -945,7 +945,7 @@ async function sendMessage() {
                     if (update.status === "locked") {
                         updatesLocked = true;
                         updateStatus.hidden = false;
-                        updateStatus.textContent = "Specialist work is running. Stop is available.";
+                        updateStatus.textContent = "This response is ending. Stop is available.";
                     }
                     if (update.status === "applied") {
                         for (const id of update.ids || []) updateReceipts.add(id);

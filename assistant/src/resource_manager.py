@@ -56,6 +56,7 @@ class ResourceManager:
         self._jina = None
         self._agent_cleanup_failed = False
         self._shared_agents_active = False
+        self._shared_main_allowed = False
 
         print(
             f"{Fore.CYAN}"
@@ -366,6 +367,8 @@ class ResourceManager:
     def select_model(self, alias):
         """Call with the inference lock held; selecting does not eagerly load weights."""
         with self.lock:
+            if self._shared_agents_active and alias != self.assistant_model:
+                raise RuntimeError("Drain workers before changing models")
             self.assistant_model = alias
 
     def reconcile(self):
@@ -392,6 +395,10 @@ class ResourceManager:
         with self.lock:
             if self._agent_cleanup_failed:
                 raise RuntimeError("Agent requests failed to drain; restart the backend before loading a model")
+            if self._shared_agents_active and self._shared_main_allowed and (
+                    resource == GPUResource.ASSISTANT or
+                    (resource == GPUResource.OBSERVER and self.assistant_model == self.observer_model)):
+                return
             if self._shared_agents_active:
                 raise RuntimeError("Shared agents own the assistant model; wait for their request lease")
             if (self.current_owner == GPUResource.OBSERVER
@@ -470,12 +477,13 @@ class ResourceManager:
             return self._jina
 
     @contextmanager
-    def shared_agent_batch(self, alias, required_slots, drain_timeout, cancel):
+    def shared_agent_batch(self, alias, required_slots, drain_timeout, cancel, *, cooperative=False):
         """Keep assistant weights resident; HTTP clients bypass this owner lock.
 
-        The batch owner retains the lock, excluding observer/Jina switches.
-        Agent requests use independent sockets and never acquire the owner lock.
-        Main inference resumes only after server-side slots are confirmed idle.
+        Exclusive batches retain the owner lock. Cooperative batches release it
+        while active, permitting main inference on slot 0 of the SAME model.
+        Ownership flags still reject model switches. Independent worker sockets
+        bypass the lock. Lease exit confirms every slot drained.
         """
         with self.lock:
             if self._agent_cleanup_failed or self._shared_agents_active:
@@ -498,9 +506,17 @@ class ResourceManager:
                 if len(slots) < required_slots or any(item.get("is_processing") is not False for item in slots):
                     raise RuntimeError("Shared assistant slots must be observable and idle before delegation")
                 self._shared_agents_active = True
+                self._shared_main_allowed = cooperative
                 try:
-                    yield
+                    if cooperative:
+                        self.lock.release()
+                    try:
+                        yield
+                    finally:
+                        if cooperative:
+                            self.lock.acquire()
                 finally:
+                    self._shared_main_allowed = False
                     try:
                         deadline = time.monotonic() + drain_timeout
                         while True:

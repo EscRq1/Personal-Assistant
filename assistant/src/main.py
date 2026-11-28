@@ -1486,7 +1486,7 @@ async def append_request(request: Request):
             if update_id in ctx.update_ids:
                 return JSONResponse({"status": "accepted", "update_id": update_id})
             if ctx.cancel_event.is_set() or ctx.updates_closed:
-                return JSONResponse({"error": "Updates are unavailable after delegation or completion. Stop remains available."}, status_code=409)
+                return JSONResponse({"error": "This request is stopping or has completed."}, status_code=409)
             ctx.pending_updates.append({"id": update_id, "text": text})
             ctx.update_ids.add(update_id)
             ctx.update_event.set()

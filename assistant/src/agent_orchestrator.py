@@ -197,7 +197,8 @@ class OrchestratedBatch(WorkerRuntime):
         watcher.start()
         try:
             lease = self.resources.shared_agent_batch(self.config.shared_model.alias,
-                self.config.shared_model.slots, self.config.shared_model.drain_timeout, cancel)
+                self.config.shared_model.slots, self.config.shared_model.drain_timeout, cancel,
+                cooperative=getattr(self, "cooperative", False))
             with lease:
                 shared_ready = True
                 try:
@@ -402,7 +403,8 @@ class OrchestratedBatch(WorkerRuntime):
     def _pending_supervision(self):
         with self._supervision_lock:
             return {task_id: {"supervision": self._supervision_view(item),
-                    "progress": self.progress.snapshot(task_id), "health": self._health(item, task_id)}
+                    "progress": self.progress.snapshot(task_id), "health": self._health(item, task_id),
+                    "assignment": asdict(item["assignment"])}
                     for task_id, item in self._watched_tasks.items()
                     if item.get("supervision", {}).get("pending")
                     and item.get("result") is None and not item.get("interrupt_reason")}
@@ -720,7 +722,8 @@ class OrchestratedBatch(WorkerRuntime):
                     review["inspection_review_id"] = review["review_id"]
             view = {"task_id": task_id, "running": True,
                     "supervision": self._supervision_view(item),
-                    "progress": self.progress.snapshot(task_id), "health": self._health(item, task_id)}
+                    "progress": self.progress.snapshot(task_id), "health": self._health(item, task_id),
+                    "assignment": asdict(item["assignment"])}
             if arguments.get("path") is not None:
                 from agent_workspace import live_preview
                 view.update(live_preview(self.workspaces.manager, item["session"], arguments["path"], self.cancel))
