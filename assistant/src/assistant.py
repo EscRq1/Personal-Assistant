@@ -1490,8 +1490,7 @@ class ToolController:
 
         # Tool schemas + registry.
 
-        self.tools = [tool for tool in get_registered_tools()
-                      if tool.get("function", {}).get("name") != "delegate_to_subagents"]
+        self.tools = get_registered_tools()
         # The control tool is implemented here, independent of the external registry.
         self.tools.extend(live_tools())
 

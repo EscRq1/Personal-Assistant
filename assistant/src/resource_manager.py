@@ -56,7 +56,6 @@ class ResourceManager:
         self._jina = None
         self._agent_cleanup_failed = False
         self._shared_agents_active = False
-        self._shared_main_allowed = False
 
         print(
             f"{Fore.CYAN}"
@@ -395,7 +394,7 @@ class ResourceManager:
         with self.lock:
             if self._agent_cleanup_failed:
                 raise RuntimeError("Agent requests failed to drain; restart the backend before loading a model")
-            if self._shared_agents_active and self._shared_main_allowed and (
+            if self._shared_agents_active and (
                     resource == GPUResource.ASSISTANT or
                     (resource == GPUResource.OBSERVER and self.assistant_model == self.observer_model)):
                 return
@@ -477,13 +476,12 @@ class ResourceManager:
             return self._jina
 
     @contextmanager
-    def shared_agent_batch(self, alias, required_slots, drain_timeout, cancel, *, cooperative=False):
+    def shared_agent_batch(self, alias, required_slots, drain_timeout, cancel):
         """Keep assistant weights resident; HTTP clients bypass this owner lock.
 
-        Exclusive batches retain the owner lock. Cooperative batches release it
-        while active, permitting main inference on slot 0 of the SAME model.
-        Ownership flags still reject model switches. Independent worker sockets
-        bypass the lock. Lease exit confirms every slot drained.
+        The lease releases the owner lock while active, permitting main inference
+        on slot 0 of the same model. Ownership flags reject model switches.
+        Independent worker sockets bypass the lock. Exit confirms all slots drained.
         """
         with self.lock:
             if self._agent_cleanup_failed or self._shared_agents_active:
@@ -506,17 +504,11 @@ class ResourceManager:
                 if len(slots) < required_slots or any(item.get("is_processing") is not False for item in slots):
                     raise RuntimeError("Shared assistant slots must be observable and idle before delegation")
                 self._shared_agents_active = True
-                self._shared_main_allowed = cooperative
+                self.lock.release()
                 try:
-                    if cooperative:
-                        self.lock.release()
-                    try:
-                        yield
-                    finally:
-                        if cooperative:
-                            self.lock.acquire()
+                    yield
                 finally:
-                    self._shared_main_allowed = False
+                    self.lock.acquire()
                     try:
                         deadline = time.monotonic() + drain_timeout
                         while True:

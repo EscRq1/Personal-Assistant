@@ -14,7 +14,6 @@ import threading
 import time
 import uuid
 from urllib.parse import urlsplit, urlencode
-from agent_config import OrchestratorConfig
 
 _clients = set()
 _registry_lock = threading.Lock()
@@ -127,17 +126,14 @@ class SharedModelClient:
             payload = {"model": self.model, "id_slot": self.spec.slot,
                 "messages": self._messages(messages, max_tokens), "tools": tools,
                 "tool_choice": "auto", "parallel_tool_calls": False,
-                "stream": True, "cache_prompt": True, "max_tokens": max_tokens,
-                "chat_template_kwargs": {"enable_thinking": True}}
-            policy = self.spec if isinstance(self.spec, OrchestratorConfig) else self.config
+                "stream": True, "cache_prompt": True, "max_tokens": max_tokens}
+            policy = self.config
             payload["chat_template_kwargs"] = {
                 "enable_thinking": policy.enable_thinking,
                 "reasoning_effort": policy.reasoning_effort}
             # Pass both the API-level value and the template kwarg so an
             # embedded Qwen template sees the explicitly selected role effort.
             payload["reasoning_effort"] = policy.reasoning_effort if policy.enable_thinking else "none"
-            if isinstance(self.spec, OrchestratorConfig):
-                payload["tool_choice"] = "required"
             parts = urlsplit(self.url)
             if parts.scheme not in {"http", "https"} or not parts.hostname:
                 raise ValueError("Router URL must be http(s)")

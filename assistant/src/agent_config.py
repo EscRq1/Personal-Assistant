@@ -1,17 +1,14 @@
 """Operator settings for conversations on one existing llama.cpp model.
 
 Model paths, GPU allocation, KV allocation, and MTP belong to models.ini.
-agents.json controls slots, per-role inference policy, and task budgets.
+agents.json controls worker slots/inference policy and orchestration budgets.
 """
 from __future__ import annotations
 
 import json
 import os
-from copy import deepcopy
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-
-from agent_protocol import CHECK_SCHEMA
 
 
 def object_values(raw, cls, label):
@@ -58,29 +55,28 @@ def validate_slot(spec, label):
 @dataclass(frozen=True)
 class OrchestratorConfig:
     slot: int = 0
-    context_size: int = 32768
     max_iterations: int = 128
     max_tasks: int = 24
-    max_tokens: int = -1
-    enable_thinking: bool = True
-    reasoning_effort: str = "medium"
     status_wait_seconds: int = 180
     supervision_interval: int = 5
     slow_task_seconds: int = 300
-    slow_task_factor: float = 3.0
     no_progress_seconds: int = 180
     interrupt_timeout: int = 30
 
     @classmethod
     def load(cls, raw):
+        if not isinstance(raw, dict):
+            raise ValueError("orchestrator must contain an object")
+        # Accept existing operator files without reviving coordinator inference.
+        # These settings applied only to the removed standalone conversation.
+        raw = {key: value for key, value in raw.items() if key not in {
+            "context_size", "max_tokens", "enable_thinking", "reasoning_effort", "slow_task_factor"}}
         value = cls(**object_values(raw, cls, "orchestrator"))
-        validate_slot(value, "orchestrator")
-        integers(value, ("max_iterations", "max_tasks", "max_tokens", "status_wait_seconds",
+        integers(value, ("slot", "max_iterations", "max_tasks", "status_wait_seconds",
                          "supervision_interval", "slow_task_seconds", "no_progress_seconds",
                          "interrupt_timeout"), "orchestrator")
-        if type(value.slow_task_factor) not in (int, float):
-            raise ValueError("orchestrator.slow_task_factor must be numeric")
-        inference_policy(value, "orchestrator")
+        if value.slot != 0:
+            raise ValueError("The main assistant reserves slot 0; set orchestrator.slot=0")
         return value
 
 
@@ -137,33 +133,3 @@ class AgentConfig:
         if any(slot >= config.shared_model.slots for slot in slots):
             raise ValueError("Agent slot IDs must fit shared_model.slots")
         return config
-
-
-DELEGATE_SCHEMA = {
-    "type": "function",
-    "function": {
-        "name": "delegate_to_subagents",
-        "description": (
-            "Hand a complete mission to a coordinator and concurrent worker conversations on the existing "
-            "shared assistant model. Pass task with all requirements and context and optional preflight and "
-            "acceptance checks. The coordinator chooses concurrency within the operator's worker capacity, "
-            "worker iteration budgets, reassigns idle slots, reviews results, integrates a separate candidate, "
-            "and verifies the deliverable. Model weights remain loaded while you wait. Resume as final judge: "
-            "inspect candidate_workspace, verification, reports, and blockers before adopting the candidate. "
-            "Original files are not auto-overwritten. Agents cannot browse, or access memory. "
-            "Call one control tool at a time."
-        ),
-        "parameters": {
-            "type": "object", "properties": {
-                "task": {"type": "string", "minLength": 1, "maxLength": 16000},
-                "preflight": {"type": "array", "maxItems": 8, "items": CHECK_SCHEMA},
-                "acceptance": {"type": "array", "maxItems": 8, "items": CHECK_SCHEMA},
-                "summary": {"type": "string"}},
-            "required": ["task"], "additionalProperties": False}
-    }
-}
-
-
-def configured_delegate_schema():
-    """Always expose the mission interface, even if operator config needs fixing."""
-    return deepcopy(DELEGATE_SCHEMA)

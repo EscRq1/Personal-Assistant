@@ -1,7 +1,6 @@
 """Worker tool loop, structured reports, progress, and cancellation for shared slots."""
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import threading
@@ -9,7 +8,6 @@ import time
 from contextlib import contextmanager
 from types import SimpleNamespace
 
-from agent_config import AgentConfig
 from agent_workspace import AgentWorkspaces, checkpoint
 from shared_model_client import SharedModelClient, stop_shared_clients
 from agent_protocol import completion, FINISH_SCHEMA, run_checks
@@ -120,7 +118,7 @@ class ProgressReporter:
                       for name, s in sorted(self.states.items())}
             # Hold the reporter lock through queue publication. Otherwise a stale
             # heartbeat could overtake a worker's done=True event.
-            self.ctx.backend_stage = {"tool": "delegate_to_subagents", "batch_id": self.batch_id,
+            self.ctx.backend_stage = {"tool": "workers_status", "batch_id": self.batch_id,
                 "summary": summary or "Preparing delegation batch " + self.batch_id[:8],
                 "done": self.done, "status": self.status, "agents": agents}
 
@@ -172,37 +170,6 @@ class BatchCancellation:
                 return False
             self.local.wait(min(remaining, 0.05))
         return True
-
-
-async def run_delegation(controller, ctx, arguments):
-    """Run the only supported mission path and drain cancellation before returning."""
-    try:
-        from agent_orchestrator import OrchestratedBatch, validate_mission
-        from dataclasses import replace
-        config = AgentConfig.load()
-        alias = ctx.model or controller.assistant_model
-        config = replace(config, shared_model=replace(config.shared_model, alias=alias))
-        controller.resources.select_model(alias)
-        mission = validate_mission(arguments, config)
-    except (ImportError, OSError, ValueError, TypeError) as exc:
-        return {"error": "delegation_configuration_or_arguments", "message": str(exc)}
-    batch = OrchestratedBatch(config, controller.resources)
-    future = asyncio.create_task(asyncio.to_thread(batch.run, ctx, mission))
-    try:
-        return await asyncio.shield(future)
-    except asyncio.CancelledError:
-        ctx.cancel_event.set()
-        # Do not release Main.generation_done until inference/tool cleanup finishes.
-        while not future.done():
-            try:
-                await asyncio.shield(future)
-            except asyncio.CancelledError:
-                continue
-        try:
-            future.result()
-        except Exception:
-            log.exception("Delegation failed during cancellation cleanup")
-        raise
 
 
 class WorkerRuntime:

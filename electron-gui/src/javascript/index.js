@@ -29,17 +29,16 @@ const toolBudgetSelector = document.getElementById("hm-tools");
 const updateBtn = document.getElementById("update-btn");
 const updateStatus = document.getElementById("update-status");
 let activeRequestId = null;
-let updatesLocked = false;
 let appendChain = Promise.resolve();
 const updateReceipts = new Set();
 
 function refreshUpdateUI() {
-    updateBtn.hidden = !isGenerating || updatesLocked;
+    updateBtn.hidden = !isGenerating;
     updateBtn.disabled = !activeRequestId || !ain.value.trim() || isStopping;
 }
 
 async function submitAppendix() {
-    if (!isGenerating || updatesLocked || !activeRequestId || isStopping) return;
+    if (!isGenerating || !activeRequestId || isStopping) return;
     const text = ain.value.trim();
     if (!text) return;
     const requestId = activeRequestId;
@@ -701,7 +700,6 @@ function setGenerationUI(active) {
     isGenerating = active;
     if (active) {
         activeRequestId = null;
-        updatesLocked = false;
         updateReceipts.clear();
         updateStatus.hidden = true;
     } else {
@@ -942,11 +940,6 @@ async function sendMessage() {
                 const update = packet.request_update;
                 if (update) {
                     if (update.status === "ready") activeRequestId = update.request_id;
-                    if (update.status === "locked") {
-                        updatesLocked = true;
-                        updateStatus.hidden = false;
-                        updateStatus.textContent = "This response is ending. Stop is available.";
-                    }
                     if (update.status === "applied") {
                         for (const id of update.ids || []) updateReceipts.add(id);
                         updateStatus.hidden = false;

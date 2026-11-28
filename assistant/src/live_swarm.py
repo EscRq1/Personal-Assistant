@@ -5,14 +5,14 @@ inference itself; the assistant owns slot 0 and retains its full conversation.
 """
 from concurrent.futures import Future
 from copy import deepcopy
-from dataclasses import replace, asdict
+from dataclasses import replace
 import json
 import queue
 import threading
 import time
 
 from agent_config import AgentConfig, WorkerSpec
-from agent_orchestrator import OrchestratedBatch, Mission, orchestrator_tools
+from agent_orchestrator import WorkerPool, worker_control_tools
 from agent_workspace import checkpoint
 
 CONTROL_NAMES = {"delegate_worker", "workers_status", "inspect_worker", "review_worker",
@@ -26,8 +26,7 @@ def live_tools():
         # Invalid worker settings must not prevent ordinary assistant startup.
         # Starting a session still validates the actual operator configuration.
         config = AgentConfig(workers=(WorkerSpec(1), WorkerSpec(2), WorkerSpec(3)))
-    schemas = [deepcopy(t) for t in orchestrator_tools(config)
-               if t["function"]["name"] in CONTROL_NAMES]
+    schemas = worker_control_tools(config)
     for schema in schemas:
         if schema["function"]["name"] == "inspect_worker":
             schema["function"]["parameters"]["properties"]["journal"] = {
@@ -54,9 +53,7 @@ def live_tools():
     return schemas
 
 
-class LiveSwarm(OrchestratedBatch):
-    cooperative = True
-
+class LiveSwarm(WorkerPool):
     def __init__(self, controller, ctx):
         config = AgentConfig.load()
         alias = ctx.model or controller.assistant_model
@@ -67,8 +64,6 @@ class LiveSwarm(OrchestratedBatch):
         self.ended = threading.Event()
         self.result = None
         self.ctx = ctx
-        if self.config.orchestrator.slot != 0:
-            raise ValueError("The main assistant reserves slot 0; set orchestrator.slot=0")
         self.thread = threading.Thread(target=self._serve, name="live-swarm", daemon=True)
 
     def start(self):
@@ -81,9 +76,7 @@ class LiveSwarm(OrchestratedBatch):
 
     def _serve(self):
         try:
-            self.result = self.run(self.ctx, Mission(
-                task="Support the active assistant conversation. Follow explicit worker assignments.",
-                workers=min(self.config.max_agents, len(self.config.workers))))
+            self.result = self.run(self.ctx)
         except BaseException as exc:
             self.result = {"status": "failed", "message": str(exc), "done": False}
         finally:
@@ -98,9 +91,9 @@ class LiveSwarm(OrchestratedBatch):
                 if not future.done():
                     future.set_result({"session_ended": True, "result": self.result})
 
-    def _coordinate(self, client):
-        # The base runtime owns client lifecycle, snapshots, watchdog and lease.
-        # Slot 0's client is never used: the existing assistant makes its requests.
+    def _serve_commands(self):
+        # The pool owns worker lifecycle, snapshots, watchdog and model lease.
+        # All inference on slot 0 belongs to the original assistant conversation.
         self.parent_base = dict(self.workspaces.before)
         self.ready.set()
         while not self.cancel.is_set():
@@ -114,8 +107,8 @@ class LiveSwarm(OrchestratedBatch):
                     self._scan_health()
                     value = self.snapshot()
                 elif name == "journal":
-                    self.coordinator_messages = args["messages"]
-                    checkpoint(self.journal / "transcript.json", self.coordinator_messages)
+                    self.assistant_messages = args["messages"]
+                    checkpoint(self.journal / "transcript.json", self.assistant_messages)
                     value = {"saved": True}
                 elif name == "finish_swarm":
                     if set(args) - {"cancel_running"} or type(args.get("cancel_running", False)) is not bool:
@@ -123,7 +116,7 @@ class LiveSwarm(OrchestratedBatch):
                     if not args.get("cancel_running") and (self._running() or self._board()["needs_review"]):
                         value = {"accepted": False, "error": "Wait for and review every task, or set cancel_running=true"}
                     else:
-                        self.coordinator_report.update(
+                        self.session_report.update(
                             status="partial" if args.get("cancel_running") else "completed",
                             result="Worker session managed by the main assistant.")
                         future.set_result({"accepted": True})
