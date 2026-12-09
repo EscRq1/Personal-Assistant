@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 
+from desktop_control.models import Settings
 from desktop_control.protocol import receive_message, send_message
 from user_approvals import has_desktop_access
 
@@ -29,6 +30,7 @@ class DesktopManager:
         for dimension in ('width', 'height'):
             if type(self.config[dimension]) is not int or not 320 <= self.config[dimension] <= 7680:
                 raise ValueError(f'Invalid desktop {dimension}')
+        self.settings = Settings.model_validate(self.config.get("navigation", {}))
         self.lock = threading.RLock()
         self.send_lock = threading.Lock()
         self.connection = None
@@ -46,7 +48,8 @@ class DesktopManager:
     def _worker_command(self, fd):
         return [sys.executable, '-m', 'desktop_control.runtime', '--fd', str(fd),
                 '--mode', self.config['mode'], '--width', str(self.config['width']),
-                '--height', str(self.config['height'])]
+                '--height', str(self.config['height']),
+                '--navigation', self.settings.model_dump_json()]
 
     def _send(self, message):
         with self.send_lock:
@@ -142,7 +145,13 @@ class DesktopManager:
                 return {'error': 'desktop_access_required'}
             if not self.start():
                 return {'error': self.last_error or 'Desktop control is unavailable.'}
-            self._send({'command': command, 'body': body})
+            if self.closing.is_set() or not has_desktop_access(ctx):
+                return {'error': 'Request cancelled or desktop access revoked.'}
+            # Bind frames to one approved turn without retaining its conversation.
+            if not hasattr(ctx, '_desktop_session'):
+                import secrets
+                ctx._desktop_session = secrets.token_hex(16)
+            self._send({'command': command, 'body': body, 'session': ctx._desktop_session})
             result = receive_message(self.connection, timeout=130, on_wait=cancel_if_needed)
             cancel_if_needed()
             if stop_sent:

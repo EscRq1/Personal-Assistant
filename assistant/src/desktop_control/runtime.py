@@ -92,6 +92,7 @@ def serve(connection, desktop):
     reader.start()
     send_message(connection, {'ready': True, 'display': os.getenv('DISPLAY', ''),
                              'authority': os.getenv('XAUTHORITY', '')})
+    session = None
     while True:
         command = pending.get()
         name = command.get('command')
@@ -99,6 +100,9 @@ def serve(connection, desktop):
             return
         try:
             from .models import ActRequest, ObserveRequest
+            if name in ('observe', 'act') and command.get('session') != session:
+                desktop.reset_frames()
+                session = command.get('session')
             if name == 'observe':
                 result = desktop.observe(ObserveRequest.model_validate(command.get('body') or {})).model_dump()
             elif name == 'act':
@@ -119,6 +123,7 @@ def main():
     parser.add_argument('--mode', choices=('current', 'virtual'), required=True)
     parser.add_argument('--width', type=int, required=True)
     parser.add_argument('--height', type=int, required=True)
+    parser.add_argument('--navigation', default='{}')
     args = parser.parse_args()
     connection = socket.socket(fileno=args.fd)
     temporary, processes = None, []
@@ -134,7 +139,9 @@ def main():
         elif not os.getenv('DISPLAY'):
             raise RuntimeError('No X11 DISPLAY. Launch from your desktop session or set mode to virtual in desktop_config.json.')
         from .desktop import Desktop, X11Backend
-        desktop = Desktop(X11Backend())
+        from .models import Settings
+        desktop = Desktop(X11Backend(), settings=Settings.model_validate_json(args.navigation),
+                          virtual=args.mode == 'virtual')
         serve(connection, desktop)
     except Exception as error:
         try:
