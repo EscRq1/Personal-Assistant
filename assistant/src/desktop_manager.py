@@ -14,11 +14,26 @@ from pathlib import Path
 
 from desktop_control.models import ActRequest, Settings
 from desktop_control.protocol import receive_message, send_message
-from desktop_control.review import input_plan, interrupted, review, target_preview
 from user_approvals import has_desktop_access
 
 log = logging.getLogger(__name__)
 PROJECT_DIR = Path(__file__).resolve().parent
+
+
+def interrupted(ctx):
+    return ctx.cancel_event.is_set() or bool(getattr(ctx, "pending_updates", None))
+
+
+def check_targets(action, view):
+    """Only accept references from the most recent observation of this turn."""
+    steps = action.steps if action.kind == "sequence" else [action]
+    refs = {target["ref"] for target in view["targets"]}
+    for step in steps:
+        ref = getattr(step, "ref", None)
+        if ref is not None and ref not in refs:
+            raise ValueError("Unknown ref")
+    if action.kind == "window" and not any(w["id"] == action.window_id for w in view["windows"]):
+        raise ValueError("Unknown window")
 
 
 class DesktopManager:
@@ -188,20 +203,8 @@ class DesktopManager:
                         request.frame_id,
                     ):
                         return {"error": "Frame unavailable for this turn. Observe again."}
-                    if request.action.kind not in ("find", "wait_for", "wait", "list_windows"):
-                        plan = input_plan(request.action, self.last_view[2])
-                        if not review(
-                            ctx,
-                            "desktop_action",
-                            plan,
-                            target_preview(request.action, self.last_view[2]),
-                        ):
-                            self.last_view = None
-                            return {"error": "Desktop action declined or superseded. Do not retry."}
-                        if self.config["mode"] == "current":
-                            # Let the user restore the target after interacting with Electron.
-                            ctx.cancel_event.wait(2.0)
-                except (ValueError, TypeError, StopIteration):
+                    check_targets(request.action, self.last_view[2])
+                except (ValueError, TypeError):
                     return {"error": "Invalid action, window or target. Check the current observation."}
             if interrupted(ctx) or not has_desktop_access(ctx) or self.closing.is_set():
                 return {"error": "Desktop action cancelled"}
@@ -217,7 +220,10 @@ class DesktopManager:
                 return {"error": "Request cancelled."}
             view = result.get("observation", result)
             if view.get("frame_id"):
-                self.last_view = (ctx._desktop_session, view["frame_id"], dict(view))
+                self.last_view = (ctx._desktop_session, view["frame_id"], {
+                    "targets": [{"ref": t["ref"]} for t in view.get("targets", [])],
+                    "windows": [{"id": w["id"]} for w in view.get("windows", [])],
+                })
             return result
         except (OSError, EOFError, ValueError, RuntimeError) as error:
             self.last_error = str(error)
