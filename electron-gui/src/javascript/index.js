@@ -1841,6 +1841,7 @@ function showApprovalCard(request, generationId) {
     if (!request || approvalCards.has(request.id) || generationId !== currentGenerationId) return;
     const host = document.getElementById("approval-cards");
     const details = request.details || {};
+    const desktopAction = request.kind === "desktop_action";
     const desktop = request.kind === "desktop";
     const web = request.kind === "web";
     const memory = request.kind === "memory";
@@ -1848,17 +1849,33 @@ function showApprovalCard(request, generationId) {
     card.className = "approval-card";
     card.setAttribute("role", "group");
     const title = document.createElement("h3");
-    title.textContent = desktop ? "Allow desktop access?" : web ? "Allow web search?" : memory ? "Allow memory retrieval?" : "Install Python packages?";
+    title.textContent = desktopAction ? "Allow this desktop operation once?"
+        : desktop ? "Allow desktop access?" : web ? "Allow web search?" : memory ? "Allow memory retrieval?" : "Install Python packages?";
     card.append(title);
     const text = document.createElement("p");
-    text.textContent = web ? "Allow web search for this turn only."
+    text.textContent = desktopAction
+        ? "Check every step and target. On the current desktop, restore the target window within two seconds after approval."
+        : web ? "Allow web search for this turn only."
         : memory ? "Allow retrieval from long-term memory for this turn only."
         : desktop
         ? "Allow the assistant to view your screen and control your mouse and keyboard for this turn."
         : `${(details.packages || []).join(", ")}\nDownload these packages and their dependencies from PyPI into this sandbox session only.`;
     const reason = document.createElement("p");
-    reason.textContent = details.reason || "";
+    if (desktopAction) {
+        if (typeof details.preview !== "string" || !details.preview.length) return;
+        reason.textContent = details.preview;
+        reason.style.cssText = "overflow:auto;max-height:38vh;white-space:pre-wrap;overflow-wrap:anywhere;font:13px monospace;direction:ltr;unicode-bidi:isolate";
+    } else {
+        reason.textContent = details.reason || "";
+    }
     card.append(text, reason);
+    if (desktopAction && typeof details.image === "string" && details.image.startsWith("data:image/jpeg;base64,")) {
+        const preview = document.createElement("img");
+        preview.src = details.image;
+        preview.alt = "Desktop at observation time. The red circle indicates the first pointer target when available.";
+        preview.style.cssText = "display:block;max-width:100%;max-height:26vh;object-fit:contain;margin:8px auto";
+        card.append(preview);
+    }
     if (request.kind === "package" && details.actor) {
         const scope = document.createElement("p");
         scope.textContent = `Requested by: ${details.actor} · Sandbox: ${details.session_id || "current"}`;

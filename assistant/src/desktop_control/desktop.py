@@ -1,17 +1,29 @@
 """X11 backend. Imports requiring DISPLAY are delayed until startup."""
+
 import base64
 import io
 import subprocess
 import time
-from datetime import datetime, timezone
-from threading import Event, Lock
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from secrets import token_hex
+from threading import Event, Lock
 
 from PIL import Image, ImageChops
-from . import grounding
 
-from .models import ActRequest, Observation, ObserveRequest, Point, Ref, Settings, Tile
+from . import grounding, windows, workflows
+from .models import (
+    ActRequest,
+    Difference,
+    Observation,
+    ObserveRequest,
+    Point,
+    Ref,
+    Settings,
+    Tile,
+    WindowView,
+)
+from .state import Tracker, annotate, changed_box, fingerprint
 
 
 class DesktopError(Exception):
@@ -63,11 +75,11 @@ class X11Backend:
 
     def window(self):
         from Xlib import X, error
+
         root = self.display.screen().root
         pointer = root.query_pointer()
         focus = self.display.get_input_focus().focus
-        info = Window(focus=getattr(focus, "id", focus) or 0,
-                      pointer=(pointer.root_x, pointer.root_y))
+        info = Window(focus=getattr(focus, "id", focus) or 0, pointer=(pointer.root_x, pointer.root_y))
 
         def prop(obj, name):
             result = obj.get_full_property(self.display.intern_atom(name), X.AnyPropertyType)
@@ -81,8 +93,11 @@ class X11Backend:
                 pid = prop(window, "_NET_WM_PID")
                 info.pid = int(pid[0]) if len(pid) else 0
                 title = prop(window, "_NET_WM_NAME")
-                info.title = (bytes(title).decode("utf8", "replace") if len(title)
-                              else str(window.get_wm_name() or ""))[:512]
+                info.title = (
+                    bytes(title).decode("utf8", "replace")
+                    if len(title)
+                    else str(window.get_wm_name() or "")
+                )[:512]
         except (error.XError, ValueError, TypeError, UnicodeError):
             pass  # Window disappeared or its metadata is unavailable.
         return info
@@ -148,6 +163,13 @@ class Desktop:
         self.reset_frames()
 
     def reset_frames(self):
+        self.tracker = Tracker()
+        self.window_list = []
+        self.marked = self.settings.annotated
+        self._clear_view()
+
+    def _clear_view(self):
+        self.candidates = None
         self.frame = self.screen = self.box = None
         self.window = Window()
         self.refs = {}
@@ -175,49 +197,105 @@ class Desktop:
         if point.x >= w or point.y >= h:
             raise DesktopError(422, "Point outside image. Zoom using a tile.")
         l, t, r, b = self.box
-        return Point(x=l + (2*point.x+1)*(r-l)//(2*w), y=t + (2*point.y+1)*(b-t)//(2*h))
+        return Point(
+            x=l + (2 * point.x + 1) * (r - l) // (2 * w), y=t + (2 * point.y + 1) * (b - t) // (2 * h)
+        )
 
     def _region(self, region):
         l, t, r, b = self.box
+        if isinstance(region, (WindowView, Difference)):
+            if self.frame.view != "full":
+                raise DesktopError(422, "Use an overview for window and change crops")
+            if isinstance(region, WindowView):
+                row = self.get_window(region.window_id)
+                x, y, w, h = row["bounds"]
+                if not row["visible"] or x >= r or y >= b or x + w <= 0 or y + h <= 0:
+                    raise DesktopError(409, "Window is outside the visible screen")
+                return max(0, x), max(0, y), min(r, x + w), min(b, y + h)
+            if not self.tracker.change:
+                raise DesktopError(422, "No changed area available")
+            return tuple(self.tracker.change)
         if isinstance(region, Ref):
             p = self._ref(region.ref)
-            return max(l, p.x-320), max(t, p.y-180), min(r, p.x+320), min(b, p.y+180)
+            return max(l, p.x - 320), max(t, p.y - 180), min(r, p.x + 320), min(b, p.y + 180)
         if isinstance(region, Tile):
-            row, col = divmod(region.tile-1, 3)
+            row, col = divmod(region.tile - 1, 3)
+
             # Overlap adjacent tiles so targets at boundaries remain visible.
             def span(start, end, index):
-                length = end-start
-                return (start + max(0, (index*6-1)*length//18),
-                        start + min(length, ((index*6+7)*length+17)//18))
+                length = end - start
+                return (
+                    start + max(0, (index * 6 - 1) * length // 18),
+                    start + min(length, ((index * 6 + 7) * length + 17) // 18),
+                )
+
             x1, x2 = span(l, r, col)
             y1, y2 = span(t, b, row)
             return x1, y1, x2, y2
-        x2, y2 = region.x+region.width, region.y+region.height
+        x2, y2 = region.x + region.width, region.y + region.height
         w, h = self.frame.width, self.frame.height
         if x2 > w or y2 > h:
             raise DesktopError(422, "Region must lie inside the referenced image.")
-        return (l + region.x*(r-l)//w, t + region.y*(b-t)//h,
-                l + (x2*(r-l)+w-1)//w, t + (y2*(b-t)+h-1)//h)
+        return (
+            l + region.x * (r - l) // w,
+            t + region.y * (b - t) // h,
+            l + (x2 * (r - l) + w - 1) // w,
+            t + (y2 * (b - t) + h - 1) // h,
+        )
 
-    def _publish(self, box, crop):
+    def _publish(self, box, crop, search=None):
         l, t, r, b = box
         image = self.screen.crop(box) if crop else self.screen
-        targets, source = grounding.discover(self.settings, image, box, self.window, crop)
+        if search is None:
+            self.candidates = grounding.discover(self.settings, image, box, self.window, crop)
+        targets, source = grounding.shortlist(
+            *self.candidates,
+            self.settings.max_targets,
+            getattr(search, "query", None),
+            getattr(search, "role", None),
+        )
         self._check_stop()
         edge = self.settings.max_edge
         if edge and max(image.size) > edge:
             scale = edge / max(image.size)
-            image = image.resize((max(1, round(image.width*scale)), max(1, round(image.height*scale))),
-                                 Image.Resampling.LANCZOS)
+            image = image.resize(
+                (max(1, round(image.width * scale)), max(1, round(image.height * scale))),
+                Image.Resampling.LANCZOS,
+            )
 
         def local(x, y):
-            return Point(x=(x-l)*image.width//(r-l), y=(y-t)*image.height//(b-t))
+            return Point(x=(x - l) * image.width // (r - l), y=(y - t) * image.height // (b - t))
 
         refs, labels = {}, []
-        for i, (x, y, role, name, states) in enumerate(targets, 1):
+        changes = self.tracker.track(targets, self.window.active, crop)
+        if not crop and search is None:
+            small = preview(self.screen)
+            ratio = changed_box(self.tracker.preview, small)
+            self.tracker.preview = small
+            self.tracker.change = None
+            if ratio:
+                x1, y1, x2, y2 = ratio
+                self.tracker.change = [
+                    max(0, int(x1 * r) - 32),
+                    max(0, int(y1 * b) - 32),
+                    min(r, int(x2 * r) + 32),
+                    min(b, int(y2 * b) + 32),
+                ]
+                changes["change_crop_available"] = True
+            self.tracker.fingerprint = fingerprint(small, self.window.identity)
+        for i, (x, y, role, name, states, bounds) in zip(self.tracker.current, targets):
+            x1, y1, x2, y2 = bounds
+            a = local(max(l, x1), max(t, y1))
+            z = local(min(r - 1, x2 - 1), min(b - 1, y2 - 1))
             refs[i] = Point(x=x, y=y)
             point = local(x, y)
-            row = {"ref": i, "role": role, "label": name, "at": [point.x, point.y]}
+            row = {
+                "ref": i,
+                "bounds": [a.x, a.y, z.x + 1, z.y + 1],
+                "role": role,
+                "label": name,
+                "at": [point.x, point.y],
+            }
             if states:
                 row["state"] = states
             labels.append(row)
@@ -226,26 +304,55 @@ class Desktop:
         if pointer and l <= pointer[0] < r and t <= pointer[1] < b:
             cursor = local(*pointer)
         data = io.BytesIO()
+        if self.marked:
+            image = annotate(image, labels)
         image.save(data, format="PNG", compress_level=2)
         obs = Observation(
-            frame_id=token_hex(5), captured_at=self.captured_at,
-            width=image.width, height=image.height, origin_x=l, origin_y=t,
-            screen_width=self.screen.width, screen_height=self.screen.height,
-            view="region" if crop else "full", pointer=cursor,
+            frame_id=token_hex(5),
+            captured_at=self.captured_at,
+            width=image.width,
+            height=image.height,
+            origin_x=l,
+            origin_y=t,
+            screen_width=self.screen.width,
+            screen_height=self.screen.height,
+            view="region" if crop else "full",
+            pointer=cursor,
+            annotated=self.marked,
+            changes=changes,
+            windows=self.window_list,
+            applications=self.settings.applications,
             active_window=grounding.clean(self.window.title),
-            grounding=source, targets=labels,
-            image_data_url="data:image/png;base64," + base64.b64encode(data.getvalue()).decode("ascii"))
+            grounding=source,
+            targets=labels,
+            image_data_url="data:image/png;base64," + base64.b64encode(data.getvalue()).decode("ascii"),
+        )
         self.frame, self.box, self.refs = obs, box, refs
         return obs
 
+    def get_window(self, window_id):
+        for item in self.window_list:
+            if item["id"] == window_id:
+                return item
+        raise DesktopError(422, "Unknown window. Observe again.")
+
     def _fresh(self, image=None):
-        self.reset_frames()
+        self._clear_view()
         self.screen = image if image is not None else self.backend.capture()
         self.frame_time = time.monotonic()
         self.captured_at = datetime.now(timezone.utc).isoformat()
         self.window = self._window()
-        if (not self.virtual and self.settings.grounding in ("auto", "atspi")
-                and self.window.pid and self.window.title):
+        self.window_list = (
+            windows.inventory(self.backend.display) if hasattr(self.backend, "display") else []
+        )
+        for item in self.window_list:
+            item["focused"] = item["id"] == self.window.active
+        if (
+            not self.virtual
+            and self.settings.grounding in ("auto", "atspi")
+            and self.window.pid
+            and self.window.title
+        ):
             try:
                 self.window.controls = grounding.atspi(self.window)
                 self.window.source = "atspi" if self.window.controls else "atspi empty"
@@ -258,6 +365,7 @@ class Desktop:
         request = ObserveRequest.model_validate(request if request is not None else {})
         with self.lock:
             self._check_stop()
+            self.marked = request.annotated if request.annotated is not None else self.settings.annotated
             if request.region is None:
                 return self._fresh()
             self._require_frame(request.frame_id)
@@ -293,11 +401,18 @@ class Desktop:
 
     def _verify_control(self, ref):
         # Native widgets can move between the screenshot and the accessibility query.
-        if ref is None or self.frame.targets[ref-1]["role"] == "word":
+        if ref is None or self.tracker.current[ref][0] == "word":
             return
-        target = self.frame.targets[ref-1]
+        target = next(row for row in self.frame.targets if row["ref"] == ref)
         point = self.refs[ref]
-        expected = (point.x, point.y, target["role"], target["label"], target.get("state", []))
+        expected = (
+            point.x,
+            point.y,
+            target["role"],
+            target["label"],
+            target.get("state", []),
+            self.tracker.current[ref][2],
+        )
         try:
             current = grounding.visible(grounding.atspi(self.window), self.box)
         except (OSError, ValueError, subprocess.SubprocessError):
@@ -324,7 +439,7 @@ class Desktop:
         elif action.kind == "drag":
             points = [(p.x, p.y) for p in (action.path[0], action.path[-1])]
         for x, y in points:
-            box = (max(0, x-32), max(0, y-20), min(live.width, x+33), min(live.height, y+21))
+            box = (max(0, x - 32), max(0, y - 20), min(live.width, x + 33), min(live.height, y + 21))
             if changed(self.screen.crop(box), live.crop(box)) > 0.035:
                 raise DesktopError(409, "Target changed. No input sent. Observe again.")
         return live
@@ -343,8 +458,11 @@ class Desktop:
             elapsed = time.monotonic() - start
             stable = quiet >= 2 and (delta > 0.0005 or elapsed >= 0.45)
             if stable or elapsed >= 1.25:
-                return image, {"settled": stable, "visual_change": delta > 0.0005,
-                               "sample_ms": round(1000*elapsed)}
+                return image, {
+                    "settled": stable,
+                    "visual_change": delta > 0.0005,
+                    "sample_ms": round(1000 * elapsed),
+                }
             previous = current
 
     def act(self, request: ActRequest):
@@ -352,30 +470,52 @@ class Desktop:
         with self.lock:
             self._check_stop()
             self._require_frame(request.frame_id)
-            action = self._resolve(request.action)
-            self._verify_control(getattr(request.action, "ref", None))
-            self.frame = None  # Never replay partial input.
-            try:
-                before = self.screen if action.kind == "wait" else self._preflight(action)
-                previous = self.window.identity
-                self._execute(action)
-                image, feedback = self._settle(before)
-                obs = self._fresh(image)
-                feedback["focus_changed"] = self.window.identity != previous
-                if not feedback["settled"]:
-                    feedback["hint"] = "UI still changing. Wait or observe again before acting."
-                elif not feedback["visual_change"] and not feedback["focus_changed"]:
-                    feedback["hint"] = "No clear visible effect. Verify focus or zoom. Avoid blind retries."
-                return {"status": "ok", "feedback": feedback, "observation": obs}
-            except DesktopError:
-                raise
-            except Exception as error:
-                raise DesktopError(503, f"Input may be partial ({type(error).__name__}). Observe again.") from error
+            return workflows.run(self, request.action)
+
+    def _single(self, primitive):
+        self._check_stop()
+        if time.monotonic() - self.frame_time > self.frame_ttl:
+            raise DesktopError(409, "Frame expired during operation. Observe again.")
+        action = self._resolve(primitive)
+        self._verify_control(getattr(primitive, "ref", None))
+        self.frame = None  # Never replay partial input.
+        try:
+            before = self.screen if action.kind == "wait" else self._preflight(action)
+            previous = self.window.identity
+            self._execute(action)
+            image, feedback = self._settle(before)
+            obs = self._fresh(image)
+            feedback["focus_changed"] = self.window.identity != previous
+            if not feedback["settled"]:
+                feedback["hint"] = "UI still changing. Wait or observe again before acting."
+            elif not feedback["visual_change"] and not feedback["focus_changed"]:
+                feedback["hint"] = "No clear visible effect. Verify focus or zoom. Avoid blind retries."
+            return {"status": "ok", "feedback": feedback, "observation": obs}
+        except DesktopError:
+            raise
+        except Exception as error:
+            raise DesktopError(
+                503, f"Input may be partial ({type(error).__name__}). Observe again."
+            ) from error
 
     def _execute(self, action):
         self._check_stop()
         kind = action.kind
-        if kind in ("click", "move"):
+        if kind == "window":
+            original = self.get_window(action.window_id)
+            current = next(
+                (w for w in windows.inventory(self.backend.display) if w["id"] == action.window_id), None
+            )
+            if not current or any(current[k] != original[k] for k in ("pid", "title", "app", "bounds")):
+                raise DesktopError(409, "Window changed. Observe again.")
+            if action.operation == "move" and (
+                action.x >= self.screen.width or action.y >= self.screen.height
+            ):
+                raise DesktopError(422, "Window origin outside screen")
+            windows.operate(self.backend.display, action)
+        elif kind == "open_application":
+            windows.launch(action.name, self.settings.applications)
+        elif kind in ("click", "move"):
             self.backend.move(action)
             if kind == "click":
                 for index in range(action.clicks):
@@ -410,7 +550,9 @@ class Desktop:
             for character in action.text:
                 self._check_stop()
                 if self._window().identity != self.window.identity:
-                    raise DesktopError(409, "Focus changed. Typing interrupted, possibly partial. Observe again.")
+                    raise DesktopError(
+                        409, "Focus changed. Typing interrupted, possibly partial. Observe again."
+                    )
                 self.backend.type_character(character)
                 self._wait(action.interval)
         elif kind == "scroll":

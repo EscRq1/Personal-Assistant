@@ -1,11 +1,14 @@
 """Wire types for the desktop worker. Only the worker knows native targets."""
+
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class Model(BaseModel):
-    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, strict=True, hide_input_in_errors=True)
+    model_config = ConfigDict(
+        extra="forbid", allow_inf_nan=False, strict=True, hide_input_in_errors=True
+    )
 
 
 class Point(Model):
@@ -26,8 +29,17 @@ class Ref(Model):
     ref: int = Field(ge=1)
 
 
+class WindowView(Model):
+    window_id: int = Field(gt=0)
+
+
+class Difference(Model):
+    changed: Literal[True]
+
+
 class ObserveRequest(Model):
-    region: Region | Tile | Ref | None = None
+    annotated: bool | None = None
+    region: Region | Tile | Ref | WindowView | Difference | None = None
     frame_id: str | None = None
 
     @model_validator(mode="after")
@@ -107,7 +119,116 @@ class Wait(Model):
     seconds: float = Field(default=0.25, ge=0, le=10)
 
 
-Action = Annotated[Click | Move | Drag | Scroll | Keypress | TypeText | Wait, Field(discriminator="kind")]
+class Query(Model):
+    query: str = Field(min_length=1, max_length=100)
+    role: str | None = Field(default=None, min_length=1, max_length=40)
+
+    @field_validator("query")
+    @classmethod
+    def usable(cls, value):
+        if not value.strip():
+            raise ValueError("Empty search")
+        return value.strip()
+
+
+class Find(Query):
+    kind: Literal["find"]
+
+
+class WaitFor(Query):
+    kind: Literal["wait_for"]
+    timeout: float = Field(default=5, gt=0, le=20)
+
+
+class ScrollUntil(Query):
+    kind: Literal["scroll_until"]
+    direction: Literal["up", "down"] = "down"
+    max_scrolls: int = Field(default=5, ge=1, le=10)
+    ref: int | None = Field(default=None, gt=0)
+
+
+class Fill(Ref):
+    kind: Literal["fill"]
+    text: str = Field(min_length=1, max_length=500, pattern=r"^[ -~]+$")
+    clear: bool = True
+
+
+class Select(Ref):
+    kind: Literal["select"]
+    option: str = Field(min_length=1, max_length=100, pattern=r"^[ -~]+$")
+
+
+class Launch(Model):
+    kind: Literal["open_application"]
+    name: str = Field(pattern=r"^[a-zA-Z0-9_-][a-zA-Z0-9._-]{0,119}\.desktop$")
+
+
+class WindowOp(WindowView):
+    kind: Literal["window"]
+    operation: Literal["focus", "restore", "maximize", "minimize", "move", "resize"]
+    x: int | None = Field(default=None, ge=0, le=16384)
+    y: int | None = Field(default=None, ge=0, le=16384)
+    width: int | None = Field(default=None, ge=64, le=7680)
+    height: int | None = Field(default=None, ge=64, le=7680)
+
+    @model_validator(mode="after")
+    def shape(self):
+        fields = {k for k in ("x", "y", "width", "height") if getattr(self, k) is not None}
+        if fields != {"move": {"x", "y"}, "resize": {"width", "height"}}.get(self.operation, set()):
+            raise ValueError("Move needs x,y. Resize needs width,height.")
+        return self
+
+
+class ListWindows(Model):
+    kind: Literal["list_windows"]
+
+
+Primitive = Annotated[
+    Click | Move | Drag | Scroll | Keypress | TypeText | Wait, Field(discriminator="kind")
+]
+
+
+class Sequence(Model):
+    kind: Literal["sequence"]
+    steps: list[Primitive] = Field(min_length=1, max_length=5)
+    # An optional label required after each step, in order.
+    expect: list[str | None] | None = Field(default=None, max_length=5)
+
+    @model_validator(mode="after")
+    def check_sequence(self):
+        if self.expect is not None and (
+            len(self.expect) != len(self.steps)
+            or any(t is not None and (not t.strip() or len(t) > 100) for t in self.expect)
+        ):
+            raise ValueError("Supply one condition per step")
+        if sum(len(s.text) for s in self.steps if s.kind == "type") > 600:
+            raise ValueError("Too much sequence text")
+        if any(s.kind == "drag" for s in self.steps):
+            raise ValueError("Drag must be a standalone action")
+        if any(s.kind in ("move", "click", "scroll") and not s.ref for s in self.steps[1:]):
+            raise ValueError("Later pointer steps require a tracked ref")
+        return self
+
+
+Action = Annotated[
+    Click
+    | Move
+    | Drag
+    | Scroll
+    | Keypress
+    | TypeText
+    | Wait
+    | Find
+    | WaitFor
+    | ScrollUntil
+    | Fill
+    | Select
+    | Launch
+    | WindowOp
+    | ListWindows
+    | Sequence,
+    Field(discriminator="kind"),
+]
 
 
 class ActRequest(Model):
@@ -116,6 +237,8 @@ class ActRequest(Model):
 
 
 class Settings(Model):
+    annotated: bool = True
+    applications: list[str] = Field(default_factory=list, max_length=40)
     grounding: Literal["auto", "atspi", "ocr", "off"] = "auto"
     ocr_lang: str = Field(default="eng", pattern=r"^[a-zA-Z0-9_+]{1,64}$")
     max_edge: int = Field(default=1440, ge=0, le=7680)
@@ -143,6 +266,10 @@ class Observation(Model):
     coordinate_space: Literal["image"] = "image"
     view: Literal["full", "region"] = "full"
     active_window: str = ""
+    annotated: bool = False
+    changes: dict = Field(default_factory=dict)
+    windows: list[dict] = Field(default_factory=list)
+    applications: list[str] = Field(default_factory=list)
     pointer: Point | None = None
     targets: list[dict] = Field(default_factory=list)
     grounding: str = ""

@@ -1,10 +1,11 @@
 """Optional local label extraction. Keep all geometry in native screen pixels."""
+
 import io
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
+from pathlib import Path
 
 
 def clean(value):
@@ -17,8 +18,13 @@ def ocr(image, lang):
     image.convert("L").save(data, "PPM")
     out = subprocess.run(
         ["tesseract", "stdin", "stdout", "-l", lang, "--psm", "11", "tsv"],
-        input=data.getvalue(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        env={**os.environ, "OMP_THREAD_LIMIT": "2"}, timeout=1.8, check=True)
+        input=data.getvalue(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env={**os.environ, "OMP_THREAD_LIMIT": "2"},
+        timeout=1.8,
+        check=True,
+    )
     rows = []
     for line in out.stdout.decode("utf8", "replace").splitlines()[1:]:
         fields = line.split("\t", 11)
@@ -33,8 +39,12 @@ def ocr(image, lang):
 def atspi(window):
     result = subprocess.run(
         ["/usr/bin/python3", "-I", str(Path(__file__).with_name("atspi_probe.py"))],
-        input=json.dumps([window.pid, window.title]).encode(), stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL, timeout=0.75, check=True)
+        input=json.dumps([window.pid, window.title]).encode(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=0.75,
+        check=True,
+    )
     return json.loads(result.stdout)
 
 
@@ -42,9 +52,9 @@ def visible(rows, box):
     left, top, right, bottom = box
     result = []
     for x, y, w, h, role, name, states in rows:
-        if w < 3 or h < 3 or not (left <= x+w//2 < right and top <= y+h//2 < bottom):
+        if w < 3 or h < 3 or not (left <= x + w // 2 < right and top <= y + h // 2 < bottom):
             continue
-        result.append((x+w//2, y+h//2, role, clean(name), states))
+        result.append((x + w // 2, y + h // 2, role, clean(name), states, (x, y, x + w, y + h)))
     return result
 
 
@@ -63,15 +73,48 @@ def discover(settings, image, box, window, is_crop):
             try:
                 words = ocr(image, settings.ocr_lang)
                 notes.append("ocr")
-                for x, y, role, name, states in visible(words, (0, 0, *image.size)):
-                    targets.append((x + box[0], y + box[1], role, name, states))
+                for x, y, role, name, states, bounds in visible(words, (0, 0, *image.size)):
+                    targets.append(
+                        (
+                            x + box[0],
+                            y + box[1],
+                            role,
+                            name,
+                            states,
+                            tuple(v + box[i % 2] for i, v in enumerate(bounds)),
+                        )
+                    )
             except (OSError, ValueError, subprocess.SubprocessError):
                 notes.append("ocr unavailable or timed out")
     targets.sort(key=lambda t: ("focused" not in t[4], t[2] == "word", t[1], t[0]))
-    limit = settings.max_targets
+    unique = []
+    from .state import overlap
+
+    for candidate in targets:
+        if not any(
+            overlap(candidate[-1], prev[-1]) > 0.8
+            and (candidate[3] == prev[3] or candidate[2] == "word")
+            for prev in unique
+        ):
+            unique.append(candidate)
+        if len(unique) >= 500:
+            break
+    targets = unique
+    return targets, notes
+
+
+def shortlist(targets, notes, limit, query=None, role=None):
+    notes = list(notes)
+    if query:
+        targets = sorted(
+            targets,
+            key=lambda item: (
+                not ((role is None or role == item[2]) and query.casefold() in item[3].casefold())
+            ),
+        )
     if len(targets) > limit:
         notes.append("partial list, zoom for more")
         # Spread OCR across the display instead of returning only toolbar text.
-        if targets[0][2] == "word":
+        if not query and targets[0][2] == "word":
             targets = [targets[i * len(targets) // limit] for i in range(limit)]
     return targets[:limit], ", ".join(notes) or "off"

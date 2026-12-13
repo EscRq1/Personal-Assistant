@@ -13,7 +13,7 @@ from user_approvals import ask_desktop_access, filter_desktop_tools, ask_tool_ac
 from model_catalog import read_models
 from package_requests import request_package
 from tools.desktop_tools import (
-    DESKTOP_INSTRUCTIONS,
+    DESKTOP_INSTRUCTIONS, DESKTOP_NAMES,
     prepare_desktop_results, append_tool_results,
 )
 from tools.web_search import web_lookup
@@ -733,6 +733,16 @@ class Controller:
             )
             if tool_calls and iteration >= MAX_ITERATIONS:
                 raise RuntimeError("Assistant returned tool calls after exhausting its tool budget.")
+            if len(tool_calls) > 1 and any(
+                (call.get("function") or {}).get("name") in DESKTOP_NAMES for call in tool_calls
+            ):
+                iteration += 1
+                messages.append(self.tool_controller.build_assistant_tool_message(
+                    content="".join(content_parts), tool_calls=tool_calls))
+                for call in tool_calls:
+                    messages.append({"role": "tool", "tool_call_id": call["id"],
+                                     "content": '{"error":"Send a desktop operation alone. No calls executed."}'})
+                continue
             control_names = CONTROL_NAMES
             controls = [call for call in tool_calls
                         if (call.get("function") or {}).get("name") in control_names]
@@ -1458,9 +1468,9 @@ class Controller:
     def request_package(self, **args):
         return request_package(args, _execution_context.get())
 
-    def desktop_observe(self, region=None, frame_id=None):
+    def desktop_observe(self, region=None, frame_id=None, annotated=None):
         return self.desktop.call("observe", _execution_context.get(), {
-            "region": region, "frame_id": frame_id,
+            "region": region, "frame_id": frame_id, "annotated": annotated,
         })
 
     def desktop_act(self, frame_id, action):
@@ -1948,6 +1958,8 @@ class ToolController:
                 )}"
             )
 
+            if function.get("name") == "desktop_act":
+                continue
             print(
                 f"{Fore.MAGENTA}"
                 f"      args="

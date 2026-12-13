@@ -70,10 +70,8 @@ def execute_tool(
         f"[TOOL] executing: {name}"
     )
 
-    print(
-        f"{Fore.MAGENTA}"
-        f"[TOOL] arguments: {arguments}"
-    )
+    if name != "desktop_act":
+        print(f"{Fore.MAGENTA}[TOOL] arguments: {arguments}")
 
     try:
         result = tool(**arguments)
