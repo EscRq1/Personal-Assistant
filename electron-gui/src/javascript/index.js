@@ -1854,7 +1854,7 @@ function showApprovalCard(request, generationId) {
     text.textContent = web ? "Allow web search for this turn only."
         : memory ? "Allow retrieval from long-term memory for this turn only."
         : desktop
-        ? "Allow the assistant to view your screen and control your mouse and keyboard for this turn."
+        ? "Allow the assistant to see your screen, control your mouse and keyboard, and manage windows for this turn without further desktop prompts. Use Stop to interrupt."
         : `${(details.packages || []).join(", ")}\nDownload these packages and their dependencies from PyPI into this sandbox session only.`;
     const reason = document.createElement("p");
     reason.textContent = details.reason || "";
