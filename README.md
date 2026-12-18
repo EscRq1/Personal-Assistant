@@ -167,6 +167,13 @@ Basalt keeps the router running across model switches. For multi-GPU inference, 
 
 With the multi-engine backend installed, use any engine flag with the following checks.
 
+**To setup optional paths**
+```bash
+export ASSISTANT_SANDBOX_DIR="/path/to/sandbox_dir"
+export ASSISTANT_AGENT_CONFIG="/path/to/agents.json"
+export SANDBOX_WHEEL_CACHE="/path/to/wheels_cache_dir"
+```
+
 ```bash
 ./start.sh --strata --check
 ./start.sh --strata --smoke
