@@ -1,0 +1,6 @@
+{
+  "profiles": {
+    "Flash-Next": "/path/to/Strata/strata-flash-next.json",
+    "observer": "/path/to/Strata/strata-observer.json"
+  }
+}

@@ -27,7 +27,8 @@ def stop_shared_clients():
 
 
 class SharedModelClient:
-    def __init__(self, config, spec, log_path, *, router_url):
+    def __init__(self, config, spec, log_path, *, router_url, router=None):
+        self.router = router
         self.config, self.spec, self.log_path = config, spec, log_path
         self.url = router_url.rstrip("/")
         self.model = config.shared_model.alias
@@ -82,6 +83,14 @@ class SharedModelClient:
                 slots = json.loads(response.read())
                 if isinstance(slots, dict):
                     slots = slots.get("slots", slots.get("data"))
+                if self.router and self.router.native:
+                    # Local worker ids are not physical slots. Only a drained
+                    # pool proves that this interrupted request has finished.
+                    if (isinstance(slots, list) and len(slots) >= self.config.shared_model.slots
+                            and all(s.get("is_processing") is False for s in slots)):
+                        return
+                    cancel.wait(min(0.1, max(0, deadline - time.monotonic())))
+                    continue
                 slot = next((s for s in slots if s.get("id") == self.spec.slot), None)
                 if slot is None:
                     raise RuntimeError("Interrupted slot is missing from server status")
@@ -96,7 +105,7 @@ class SharedModelClient:
         """Bound old agent history, preserving initial instructions and tool pairs.
 
         context_size is a per-agent prompt-budget hint, not a KV allocation.
-        The server's unified pool remains configured in models.ini. Full worker
+        The server's unified pool remains configured by the inference engine. Full worker
         transcripts stay journaled by the runtime.
         """
         boundary = next((i for i, item in enumerate(messages) if item["role"] == "assistant"), len(messages))
@@ -134,6 +143,8 @@ class SharedModelClient:
             # Pass both the API-level value and the template kwarg so an
             # embedded Qwen template sees the explicitly selected role effort.
             payload["reasoning_effort"] = policy.reasoning_effort if policy.enable_thinking else "none"
+            if self.router:
+                payload = self.router.payload(payload)
             parts = urlsplit(self.url)
             if parts.scheme not in {"http", "https"} or not parts.hostname:
                 raise ValueError("Router URL must be http(s)")

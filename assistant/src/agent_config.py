@@ -1,6 +1,6 @@
-"""Operator settings for conversations on one existing llama.cpp model.
+"""Operator settings for conversations on one resident model.
 
-Model paths, GPU allocation, KV allocation, and MTP belong to models.ini.
+Model paths, GPU allocation, KV allocation, and MTP belong to the inference engine profile.
 agents.json controls worker slots/inference policy and orchestration budgets.
 """
 from __future__ import annotations
@@ -17,7 +17,7 @@ def object_values(raw, cls, label):
     unknown = set(raw) - {item.name for item in fields(cls)}
     if unknown:
         raise ValueError(f"Unknown {label} settings: {', '.join(sorted(unknown))}. "
-                         "Model/GPU/MTP settings belong to models.ini; only the shared agent architecture is supported.")
+                         "Model/GPU/MTP settings belong to the inference engine profile; only the shared agent architecture is supported.")
     return dict(raw)
 
 

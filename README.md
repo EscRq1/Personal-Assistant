@@ -1,65 +1,227 @@
-INSTALL REQUIRED PYTHON DEPENDENCIES
-=
+# Personal Assistant
+
+A Linux desktop assistant that runs language models locally. The Electron interface connects to a FastAPI backend that manages inference, conversation memory, tool access and background workers.
+
+- **Local inference** — Choose an engine at startup and switch models from the sidebar.
+- **Shared workers** — Delegate tasks to independent conversations that share the assistant's model weights.
+- **Memory** — Search previous conversations and retrieve relevant context using Chroma, SQLite FTS5 and a Jina reranker.
+- **Tools** — Search the web, inspect the desktop and run code in isolated Docker workspaces.
+- **Streaming** — Follow reasoning and tool calls, stop a response or add instructions while the assistant is working.
+
+Keep `setup.sh` and `start.sh` together in the repository root. The scripts support the original llama.cpp backend. Strata, Basalt and `--smoke` require the multi-engine backend in `assistant/src/inference_router.py`.
+
+## Quick start
+
+Use Linux, Bash, Git, Python 3.12 with `venv`, and a running Docker daemon accessible to your regular user. Install at least one inference engine and its model files separately. The setup script creates the Python environment and installs Node.js through nvm and the Electron dependencies through npm.
+
+Run from the repository root. Replace the two example paths with your llama.cpp checkout and existing preset. This installs the app dependencies and saves the paths for subsequent launches.
+
 ```bash
-pip install -r requirements.txt
+chmod +x setup.sh start.sh
+PYTHON=python3.12 ./setup.sh --llama \
+  --dir "$HOME/llama.cpp" \
+  --config "$HOME/models/models.ini"
+
+docker build -t assistant-sandbox:latest -f assistant/images/sandbox.Dockerfile .
+./start.sh --llama --check
+./start.sh --llama
 ```
-DOWNLOAD ESSENTIAL PACKAGE WHEELS FOR THE SANDBOX MODULE
-=
+
+For an existing installation, add `--configure-only` to skip dependency installation. The sandbox image includes TeX Live and requires several GB of disk space.
+
+For Strata or Basalt, use the corresponding setup instructions below. The app starts its own inference server. Leave `127.0.0.1:8080` free for inference and `127.0.0.1:5000` free for FastAPI.
+
+## Choose an inference engine
+
+Select **one engine per launch**. The sidebar lists models from that engine's configuration. Restart the app to change engines.
+
+| Engine | Launch | Configuration | Model switching |
+| --- | --- | --- | --- |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) | `./start.sh --llama` | `models.ini` | Native llama.cpp router |
+| [Strata](https://github.com/Niko1221/Strata) | `./start.sh --strata` | `strata_models.json` | One native server profile at a time |
+| [Basalt](https://github.com/jesdga95/basalt) | `./start.sh --basalt` | `basalt_config.json` | Native Basalt v2 router |
+
+Running `./start.sh` uses llama.cpp unless `ASSISTANT_ENGINE` is set. A command-line engine flag takes precedence.
+
+Every configuration must include an alias named **`observer`**. The first other alias becomes the default assistant. Observer handles supporting tasks such as summarization. Choose a vision-capable model for any role that needs to inspect images.
+
+### llama.cpp
+
+Use the same `--dir` and `--config` flags as Strata and Basalt. Pass the root containing `build/bin/llama-server` and the path to an existing `models.ini`. Setup checks the executable and parses the model aliases before saving the paths. It leaves the contents of your preset untouched.
+
 ```bash
-set -euo pipefail
+./setup.sh --llama --configure-only \
+  --dir "$HOME/llama.cpp" \
+  --config "$HOME/models/models.ini"
 
-catalog="./catalog.json"
-destination="./downloaded-wheels"
+./start.sh --llama --check
+./start.sh --llama
+```
 
-requirements="$(mktemp)"
-trap 'rm -f "$requirements"' EXIT
+The equivalent long options `--llama-dir` and `--llama-config` select llama.cpp automatically. To persist a different preset while keeping the saved engine directory, run `./setup.sh --llama --config "/path/to/other.ini" --configure-only`. To try a preset once, use `./start.sh --llama --config "/path/to/other.ini"`.
 
-python3 - "$catalog" "$requirements" <<'PY'
+No manual exports are needed. If your shell still exports `LLAMA_DIR` or `LLAMA_CONFIG`, those values override the saved paths. Run `unset LLAMA_DIR LLAMA_CONFIG` to use the saved settings.
+
+A minimal preset for the default worker configuration looks like this. Replace the GGUF paths with your own.
+
+```ini
+[assistant]
+model = /path/to/assistant.gguf
+parallel = 4
+slots = true
+jinja = true
+
+[observer]
+model = /path/to/observer.gguf
+jinja = true
+```
+
+Keep model-specific GPU placement, context size, KV cache, vision and speculative decoding settings in the preset.
+
+### Strata
+
+In the Strata source checkout, run `./setup.sh --no-start` to generate a native profile. Keep one profile per model. The assistant expects `terminal/.venv/bin/python` and `terminal/serve/server.py` under the Strata root.
+
+Create `strata_models.json` alongside your generated profiles. This catalog maps sidebar aliases to profile files. Relative paths resolve from the catalog's directory.
+
+```json
+{
+  "profiles": {
+    "Flash-Next": "strata-flash-next.json",
+    "observer": "strata-observer.json"
+  }
+}
+```
+
+Set `"parallel": 4` in the main **native profile** if the model supports four simultaneous conversations. Then return to the Personal Assistant repository.
+
+```bash
+./setup.sh --strata --configure-only \
+  --dir "$HOME/Strata" \
+  --config "$HOME/Strata/strata_models.json"
+
+./start.sh --strata --check
+./start.sh --strata
+```
+
+The server starts on first use. Switching profiles replaces the foreground server at the same address, so its PID changes and the new model must load.
+
+### Basalt
+
+The launcher expects `bin/basalt` under `BASALT_DIR`. Use compatible `.basalt` packs and a native version 2 configuration. Model paths are relative to the configuration file unless absolute.
+
+```json
+{
+  "version": 2,
+  "models": [
+    {
+      "alias": "Flash-Next",
+      "model": "models/flash-next.basalt",
+      "gpu": "0",
+      "max-running": 4
+    },
+    {
+      "alias": "observer",
+      "model": "models/observer.basalt",
+      "gpu": "0"
+    }
+  ],
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080,
+    "lazy": true,
+    "max-loaded-models": 1
+  }
+}
+```
+
+```bash
+"$HOME/basalt/bin/basalt" config check "$HOME/basalt/basalt_config.json"
+
+./setup.sh --basalt --configure-only \
+  --dir "$HOME/basalt" \
+  --config "$HOME/basalt/basalt_config.json"
+
+./start.sh --basalt --check
+./start.sh --basalt
+```
+
+Basalt keeps the router running across model switches. For multi-GPU inference, check [Basalt's GPU placement guide](https://github.com/jesdga95/basalt/blob/main/docs/configuration/gpus.md) before selecting the primary and peer cards. Device numbers are relative to the GPUs visible to the engine.
+
+## Configuration and diagnostics
+
+`--configure-only` saves paths without reinstalling dependencies. Paths supplied to `start.sh` override environment variables, which override saved paths in `${XDG_CONFIG_HOME:-$HOME/.config}/personal-assistant/<engine>.paths`.
+
+| Setting | Purpose |
+| --- | --- |
+| `LLAMA_DIR`, `LLAMA_CONFIG` | llama.cpp root and INI preset |
+| `STRATA_DIR`, `STRATA_CONFIG` | Strata root and JSON profile catalog |
+| `BASALT_DIR`, `BASALT_CONFIG` | Basalt root and native JSON configuration |
+| `BASALT_PYTHON` | Optional Python interpreter for the Basalt server |
+| `LLAMA_CUDA_VISIBLE_DEVICES`, `STRATA_CUDA_VISIBLE_DEVICES`, `BASALT_CUDA_VISIBLE_DEVICES` | GPU visibility for each engine |
+| `ASSISTANT_ROUTER_PORT` | Local inference port, default `8080` |
+| `ASSISTANT_LOAD_TIMEOUT` | Strata and Basalt control request timeout in seconds, default `600` |
+| `ASSISTANT_AGENT_CONFIG` | Worker settings, default [agents.json](assistant/src/agents.json) |
+| `ASSISTANT_SANDBOX_DIR` | Workspace storage, default `~/.assistant/sandbox` |
+| `SANDBOX_WHEEL_CACHE` | Approved Python wheels, default `~/.assistant/sandbox-wheels` |
+
+With the multi-engine backend installed, use any engine flag with the following checks.
+
+```bash
+./start.sh --strata --check
+./start.sh --strata --smoke
+```
+
+- **`--check`** validates launcher paths and reads model aliases without loading weights.
+- **`--smoke`** starts the engine, streams a short reply, checks slots, switches to Observer, restarts the engine and verifies another reply. It loads real weights and exits without starting Electron.
+- **CPU tests** run with `.venv/bin/python -m unittest discover -s tests -v`. They use local test servers and require no model files.
+
+The integration includes additional configuration examples under `config/examples/` and a lifecycle guide in `docs/Inference_Engines.md`.
+
+## Workers, memory and cancellation
+
+The default worker configuration reserves four slots for one main conversation and up to three workers. The backend checks `/props` and `/slots` before delegation. If ordinary chat works but delegation fails, compare the observed slot count with `shared_model.slots` in `agents.json`.
+
+| Event | Runtime behaviour |
+| --- | --- |
+| Change the assistant model | Load the selected alias on the next request after workers drain. |
+| Run a Jina rerank | Release the inference model before loading the reranker. |
+| Stop during decoding | Close the request socket and keep the model resident when the request drains. |
+| Stop during prefill | Stop the managed process group, restart the engine and restore the active alias. |
+| Interrupt a worker | Close its connection. Strata and Basalt wait for the full pool to drain before reusing the worker because the engines assign physical slots. |
+| Exit the app | Stop the managed server and clean up remaining processes in its Linux session. |
+
+Conversation history and retrieval indexes are stored under `assistant/memory_db/`. Desktop access and package downloads can require an **Allow** or **Decline** decision in the composer. Desktop access granted for a turn expires with that turn.
+
+## Optional sandbox wheel cache
+
+The sandbox runs without network access. To prepare the approved wheel cache from [catalog.json](catalog.json), use the app's Python 3.12 environment on a compatible Linux x86-64 host. The command checks the downloaded packages against the catalog's SHA-256 hashes and publishes a new cache for the sandbox image.
+
+```bash
+(
+  set -euo pipefail
+  source .venv/bin/activate
+  work="$(mktemp -d)"
+  trap 'rm -rf -- "$work"' EXIT
+
+  python - <<'PY' > "$work/requirements.txt"
 import json
-import sys
 from pathlib import Path
 
-catalog = json.loads(Path(sys.argv[1]).read_text())
-packages = sorted({
-    (wheel["name"], wheel["version"])
-    for wheel in catalog["wheels"]
-})
-
-Path(sys.argv[2]).write_text(
-    "".join(f"{name}=={version}\n" for name, version in packages)
-)
-
-print(f"Downloading {len(packages)} packages.")
+catalog = json.loads(Path("catalog.json").read_text())
+for wheel in catalog["wheels"]:
+    print(f"{wheel['name']}=={wheel['version']} --hash=sha256:{wheel['sha256']}")
 PY
 
-mkdir -p "$destination"
-
-python3 -m pip download \
+  python -m pip download --only-binary=:all: --no-deps --require-hashes \
     --index-url https://pypi.org/simple \
-    --only-binary=:all: \
-    --no-deps \
-    --requirement "$requirements" \
-    --dest "$destination"
+    --requirement "$work/requirements.txt" --dest "$work/wheels"
 
-echo "Wheels downloaded to $destination"
-```
-SETUP REQUIRED ENVIRONMENT PATHS
-=
-```bash
-export LLAMA_DIR = <PATH>    #Setup path to llama.cpp root directory
-export LLAMA_CONFIG = <PATH>    #Setup path to models.ini file(required for dynamic llama router)
+  PYTHONPATH=assistant/src python -m sandbox.package_cache \
+    --wheel-dir "$work/wheels" \
+    --cache "${SANDBOX_WHEEL_CACHE:-$HOME/.assistant/sandbox-wheels}" \
+    --image assistant-sandbox:latest
+)
 ```
 
-SETUP CUSTOM ENVIRONMENT PATHS(DEFAULT ARE SET)
-=
-```bash
-export SANDBOX_WHEEL_CACHE = <PATH>    #Setup path to sandbox package wheels directory
-export ASSISTANT_AGENT_CONFIG = <PATH>    #Setup path to agents.json
-export ASSISTANT_SANDBOX_DIR = <PATH>   #Setup path to main sandbox directory
-```
-
-## User approvals
-
-Desktop access and Python package downloads require an Allow/Decline decision in
-the composer. See [user approvals](docs/user-approvals.md) for scope, architecture,
-setup and validation.
+The cache publisher refuses to overwrite an existing directory. To refresh the cache, export `SANDBOX_WHEEL_CACHE` with a new directory path before publishing and launching the app.

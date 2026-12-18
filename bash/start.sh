@@ -3,9 +3,19 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
+source "$SCRIPT_DIR/setup.sh" || exit 1
+parse_engine start "$@" || exit $?
+enter_assistant_repo "$SCRIPT_DIR" || exit 1
 
-API_PORT="${API_PORT:-5000}"
+check_engine || exit 1
+if (( CHECK_ONLY == 1 )); then exit 0; fi
+if (( CHECK_ONLY == 2 )); then
+  [[ -f assistant/src/router_smoke.py ]] || { echo "--smoke requires the multi-engine patch" >&2; exit 1; }
+  if [[ -x .venv/bin/python ]]; then exec .venv/bin/python assistant/src/router_smoke.py; fi
+  exec "${PYTHON:-python3}" assistant/src/router_smoke.py
+fi
+
+export API_PORT="${API_PORT:-5000}"
 API_HOST="127.0.0.1"
 NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
 BACKEND_DIR="assistant/src"
@@ -43,7 +53,10 @@ cleanup() {
   [ -n "$BACKEND_PID" ]  && kill "$BACKEND_PID"  2>/dev/null
   wait 2>/dev/null
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+port_up && { err "Backend port $API_PORT is in use."; exit 1; }
 
 # ---------------------------------------------------------------- backend
 # shellcheck disable=SC1091
@@ -75,5 +88,5 @@ log "Starting frontend (Electron) in $FRONTEND_DIR/"
 FRONTEND_PID=$!
 
 log "Running. Press Ctrl+C to stop both."
-# Wait on the frontend; when it exits, cleanup tears down the backend too.
-wait "$FRONTEND_PID"
+# Either process exiting tears down its companion.
+wait -n "$FRONTEND_PID" "$BACKEND_PID"
