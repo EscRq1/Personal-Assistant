@@ -169,9 +169,10 @@ With the multi-engine backend installed, use any engine flag with the following 
 
 **To setup optional paths**
 ```bash
-export ASSISTANT_SANDBOX_DIR="/path/to/sandbox_dir"
-export ASSISTANT_AGENT_CONFIG="/path/to/agents.json"
-export SANDBOX_WHEEL_CACHE="/path/to/wheels_cache_dir"
+./setup.sh --configure-only \
+    --sandbox-dir /path/to/sandbox_dir \
+    --agent-config /path/to/agents.json \
+    --wheel-cache /path/to/wheel_cache_dir
 ```
 
 ```bash
