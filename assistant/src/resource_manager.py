@@ -498,16 +498,18 @@ class ResourceManager:
             if cancel.is_set():
                 raise InterruptedError("Shared delegation cancelled")
             self.acquire(GPUResource.ASSISTANT, cancel=cancel)
+            # Strata resolves the profile alias to its server model ID during load.
+            model_id = self.router.payload({"model": alias})["model"] if self.router else alias
             with requests.Session() as http:
                 http.trust_env = False
-                with http.get(self.router_url + "/props", params={"model": alias}, timeout=10) as response:
+                with http.get(self.router_url + "/props", params={"model": model_id}, timeout=10) as response:
                     response.raise_for_status()
                     props = response.json()
                 actual = props.get("total_slots")
                 if type(actual) is not int or actual < required_slots:
                     raise RuntimeError(f"Assistant exposes {actual!r} slots. Configure at least {required_slots} "
                                        "in the active engine profile or reduce worker count in agents.json")
-                slots = self._shared_slots(http, alias, 10)
+                slots = self._shared_slots(http, model_id, 10)
                 if len(slots) < required_slots or any(item.get("is_processing") is not False for item in slots):
                     raise RuntimeError("Shared assistant slots must be observable and idle before delegation")
                 self._shared_agents_active = True
@@ -520,7 +522,7 @@ class ResourceManager:
                         deadline = time.monotonic() + drain_timeout
                         while True:
                             remaining = deadline - time.monotonic()
-                            slots = self._shared_slots(http, alias, max(0.1, min(5, remaining)))
+                            slots = self._shared_slots(http, model_id, max(0.1, min(5, remaining)))
                             if len(slots) >= required_slots and all(
                                     item.get("is_processing") is False for item in slots):
                                 break

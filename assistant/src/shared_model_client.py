@@ -69,13 +69,16 @@ class SharedModelClient:
         parts = urlsplit(self.url)
         connection_type = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
         deadline = time.monotonic() + timeout
+        query = {"model": self.model}
+        if self.router:
+            query = self.router.payload(query)
+        path = parts.path.rstrip("/") + "/slots?" + urlencode(query)
         while not cancel.is_set():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Interrupted shared slot did not drain; it cannot be reused")
             connection = connection_type(parts.hostname, parts.port, timeout=min(5, remaining))
             try:
-                path = parts.path.rstrip("/") + "/slots?" + urlencode({"model": self.model})
                 connection.request("GET", path)
                 response = connection.getresponse()
                 if response.status != 200:
