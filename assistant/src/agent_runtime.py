@@ -6,6 +6,7 @@ import logging
 import threading
 import time
 from contextlib import contextmanager
+from functools import partial
 from types import SimpleNamespace
 
 from agent_workspace import AgentWorkspaces, checkpoint
@@ -177,7 +178,7 @@ class WorkerRuntime:
     def __init__(self, config, resources, *, client_factory=None,
                  workspace_factory=AgentWorkspaces, manager=None):
         self.config, self.resources = config, resources
-        self.client_factory = client_factory or SharedModelClient
+        self.client_factory = client_factory or partial(SharedModelClient, router=getattr(resources, "router", None))
         self.workspace_factory, self.manager = workspace_factory, manager
 
     def _run_worker(self, ctx, cancel, workspaces, name, task, session, journal, client, progress):

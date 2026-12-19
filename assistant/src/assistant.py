@@ -10,7 +10,6 @@ from copy import deepcopy
 
 from desktop_manager import DesktopManager
 from user_approvals import ask_desktop_access, filter_desktop_tools, ask_tool_access, has_tool_access
-from model_catalog import read_models
 from package_requests import request_package
 from tools.desktop_tools import (
     DESKTOP_INSTRUCTIONS, DESKTOP_NAMES,
@@ -35,7 +34,7 @@ from tools.execute import (
 from colorama import Fore
 from resource_manager import resource_manager
 from memory_manager import memory_manager
-from llama_server_manager import LlamaRouterManager
+from inference_router import create_router
 from tools.estimate_tokens import estimate_tokens
 
 from sandbox_tools import sandbox_exec as execute_sandbox_tool
@@ -87,14 +86,14 @@ def _tool_stage(tool_call, fallback="Executing tool"):
 class Controller:
 
     def __init__(self):
-        # Router model aliases from models.ini
+        # Aliases from the selected engine's catalog
         self.support_model = "observer"
 
-        self.router = LlamaRouterManager()
+        self.router = create_router()
 
-        self.router_url = f"http://{self.router.host}:{self.router.port}" #"http://127.0.0.1:8080"
+        self.router_url = self.router.url
 
-        self.models = read_models(self.router.models_preset)
+        self.models = self.router.aliases
         self.assistant_model = next((m for m in self.models if m != "observer"), "observer")
         self.router.start()
         
@@ -112,6 +111,7 @@ class Controller:
         # inference requests must be serialized to avoid unloading a model
         # while another request is still using it.
         self.resources = resource_manager
+        self.resources.router = self.router
         self.resources.router_url = self.router_url
         self.resources.assistant_model = self.assistant_model
         resource_manager.reconcile()
@@ -195,7 +195,8 @@ class Controller:
         try:
             self._stream_llm_worker_inner(payload, owner, ctx, queue, loop, accumulated_tools)
         except Exception as exc:
-            self._queue_put(loop, queue, ("error", exc))
+            if not ctx.cancel_event.is_set():
+                self._queue_put(loop, queue, ("error", exc))
             self._queue_put(loop, queue, ("done", None))
 
     def _stream_llm_worker_inner(
@@ -208,7 +209,7 @@ class Controller:
         accumulated_tools,
     ):
         """
-        Run one physical llama.cpp streaming request in a worker thread.
+        Run one physical inference streaming request in a worker thread.
         
         requests.post() and response.iter_lines() are blocking, so neither
         is allowed to run on the asyncio event-loop thread.
@@ -221,7 +222,7 @@ class Controller:
         with self.resources.lock:
             if owner == "assistant":
                 self.resources.select_model(ctx.model or self.assistant_model)
-            self.resources.acquire(owner)
+            self.resources.acquire(owner, cancel=ctx.cancel_event)
 
             if ctx.cancel_event.is_set() or (owner == "assistant" and ctx.update_event.is_set()):
                 self._queue_put(loop, queue, ("done", None))
@@ -232,7 +233,7 @@ class Controller:
             try:
                 response = requests.post(
                     self.chat_endpoint,
-                    json=payload,
+                    json=self.router.payload(payload),
                     stream=True,
                     timeout=self.request_timeout,
                 )
@@ -241,7 +242,7 @@ class Controller:
                 ctx.set_response(response)
                 response.raise_for_status()
 
-                for line in response.iter_lines():
+                for line in response.iter_lines(chunk_size=1):
                     if ctx.cancel_event.is_set() or (owner == "assistant" and ctx.update_event.is_set()):
                         return
 
@@ -250,15 +251,19 @@ class Controller:
 
                     line = line.decode("utf-8")
 
-                    if not line.startswith("data: "):
+                    if not line.startswith("data:"):
                         continue
 
-                    data = line[6:]
+                    data = line[5:].strip()
 
                     if data == "[DONE]":
                         break
 
                     chunk = json.loads(data)
+                    if chunk.get("error"):
+                        raise RuntimeError(f"Inference failed: {chunk['error']}")
+                    if not chunk.get("choices"):  # SSE usage and progress events
+                        continue
                     choice = chunk["choices"][0]
 
                     delta = (
@@ -904,7 +909,7 @@ class Controller:
         """Blocking Observer request; run this inside a worker thread."""
 
         with self.resources.lock:
-            self.resources.acquire("observer")
+            self.resources.acquire("observer", cancel=ctx.cancel_event if ctx else None)
 
             if ctx and ctx.cancel_event.is_set():
                 return ""
@@ -970,7 +975,7 @@ class Controller:
             try:
                 response = requests.post(
                     self.chat_endpoint,
-                    json=payload,
+                    json=self.router.payload(payload),
                     timeout=self.request_timeout,
                 )
 
@@ -2165,10 +2170,11 @@ class ExecutionContext:
         if not self.llm_active.is_set():
             return
         print(f"{Fore.RED}[CANCEL] Closing active HTTP response")
+        phase = self.llm_phase
         self.abort_response_socket()
         # Preserve immediate process cancellation during prefill. Recovery
         # reloads active_model before releasing generation ownership.
-        if self.llm_phase == "prefill":
+        if phase == "prefill":
             print("[CANCEL] Prefill interrupted; restarting and restoring active model")
             self.router_restart_required.set()
             if self.swarm is not None:
@@ -2179,8 +2185,12 @@ class ExecutionContext:
         # During decoding, disconnecting the request should keep weights resident.
         # Reasoning/tool-call tokens count as decoding, including on Observer.
         if await self.wait_for_llm_stop(graceful_timeout):
-            print("[CANCEL] Request stopped; keeping model resident")
-            return
+            # Worker leases have their own drain barrier. An independent native
+            # server can keep decoding even after the local socket was closed.
+            if (not controller.router.native or self.swarm is not None
+                    or await asyncio.to_thread(controller.router.wait_drained)):
+                print("[CANCEL] Request stopped; keeping model resident")
+                return
 
         print("[CANCEL] Request did not drain; restarting with model restoration")
         self.router_restart_required.set()

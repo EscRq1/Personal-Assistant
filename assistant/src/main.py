@@ -71,7 +71,10 @@ async def lifespan(app: FastAPI):
             if not drained:
                 print("[AGENTS] Shutdown cancelled workers; sandbox cleanup is still draining.")
     finally:
-        await asyncio.to_thread(assistant.llm.desktop.close)
+        try:
+            await asyncio.to_thread(assistant.llm.desktop.close)
+        finally:
+            await asyncio.to_thread(assistant.llm.router.terminate)
 
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(AskBodyLimitMiddleware)
@@ -1680,7 +1683,7 @@ async def _ask_reserved(request: Request, ctx):
     options = form if is_multipart else data
     ctx.model = options.get("model") or assistant.llm.assistant_model
     if not isinstance(ctx.model, str) or ctx.model not in assistant.llm.models:
-        raise UploadError("Choose a model listed in models.ini.")
+        raise UploadError("Choose a model from the active inference engine.")
     if not isinstance(ctx.assistant_thinking_mode, str) or ctx.assistant_thinking_mode not in {"low", "medium", "xhigh"}:
         raise UploadError("Thinking mode must be low, medium, or xhigh.")
     if ctx.assistant_thinking_budget < -1 or ctx.tool_calling_budget < 0:
@@ -3003,5 +3006,5 @@ if __name__ == "__main__":
     uvicorn.run(
         app,
         host="127.0.0.1",
-        port=5000,
+        port=int(os.getenv("API_PORT", "5000")),
     )
