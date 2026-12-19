@@ -6,4 +6,6 @@ __pycache__/
 node_modules/
 .venv/
 memory_images/
+strata_profiles/
+install_strata.py
     
