@@ -8,7 +8,12 @@ parse_engine start "$@" || exit $?
 enter_assistant_repo "$SCRIPT_DIR" || exit 1
 
 check_engine || exit 1
-if (( CHECK_ONLY == 1 )); then exit 0; fi
+if (( CHECK_ONLY == 1 )); then
+  for key in "${SETTING_KEYS[@]}"; do
+    if [[ -v $key ]]; then printf '%s=%s\n' "$key" "${!key}"; fi
+  done
+  exit 0
+fi
 if (( CHECK_ONLY == 2 )); then
   [[ -f assistant/src/router_smoke.py ]] || { echo "--smoke requires the multi-engine patch" >&2; exit 1; }
   if [[ -x .venv/bin/python ]]; then exec .venv/bin/python assistant/src/router_smoke.py; fi
@@ -35,6 +40,20 @@ fail() { err "$1"; err "Run ./setup.sh first."; exit 1; }
 [ -f "$FRONTEND_DIR/package.json" ] || fail "Missing $FRONTEND_DIR/package.json"
 [ -f ".venv/bin/activate" ] || fail "Missing .venv (run ./setup.sh)"
 [ -s "$NVM_DIR/nvm.sh" ] || fail "Missing nvm (run ./setup.sh)"
+
+# NVM can read unset variables. Select Node before launching either process.
+export NVM_DIR
+set +u
+# shellcheck disable=SC1091
+source "$NVM_DIR/nvm.sh" --no-use || fail "Could not initialize NVM"
+if [[ -f .nvmrc ]]; then
+  nvm use || fail "Install the Node version specified in .nvmrc"
+else
+  nvm use --lts || nvm use default || fail "No installed Node LTS or default version"
+fi
+set -u
+node --version || fail "Node is unavailable"
+npm --version || fail "npm is unavailable"
 
 # ---------------------------------------------------------------- helpers
 port_up() {
@@ -78,11 +97,6 @@ done
 port_up || { err "Backend did not come up in 180s."; exit 1; }
 
 # ---------------------------------------------------------------- frontend
-# shellcheck disable=SC1091
-export NVM_DIR
-source "$NVM_DIR/nvm.sh"
-nvm use --silent >/dev/null 2>&1 || true
-
 log "Starting frontend (Electron) in $FRONTEND_DIR/"
 ( cd "$FRONTEND_DIR" && exec npm start ) &
 FRONTEND_PID=$!
