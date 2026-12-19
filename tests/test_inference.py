@@ -1,0 +1,237 @@
+"""Run with Python 3.12+, requests and colorama. No weights or GPU required."""
+import asyncio
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "assistant/src"))
+from agent_config import AgentConfig
+from inference_router import create_router
+from resource_manager import ResourceManager
+from router_process import _session_members
+from shared_model_client import SharedModelClient
+
+# Keep the real controller, watchdog, client, resource and router code. Exclude
+# unrelated desktop, sandbox and retrieval imports from this CPU-only suite.
+with patch.dict(sys.modules, {k: MagicMock() for k in (
+    "desktop_manager", "user_approvals", "package_requests", "tools.desktop_tools",
+    "tools.web_search", "tools.current_chat_search", "tools.tool_registry", "tools.execute",
+    "memory_manager", "tools.estimate_tokens", "sandbox_tools", "live_swarm")}):
+    from assistant import Controller, ExecutionContext
+
+
+class EngineTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="inference paths ")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.port = sock.getsockname()[1]
+        env = patch.dict(os.environ, ASSISTANT_ROUTER_PORT=str(self.port),
+                         XDG_CONFIG_HOME=str(self.root), PYTHON=sys.executable)
+        env.start()
+        self.addCleanup(env.stop)
+        for filename in ["build/bin/llama-server", "bin/basalt", "terminal/.venv/bin/python"]:
+            path = self.root / filename
+            path.parent.mkdir(parents=True)
+            shutil.copy(Path(__file__).with_name("engine_server.py"), path)
+            path.chmod(0o755)
+        script = self.root / "terminal/serve/server.py"
+        script.parent.mkdir()
+        script.touch()
+        (self.root / "llama.ini").write_text("[*]\n[assistant]\n[observer]\n")
+        names = ("assistant", "observer")
+        for name in names:
+            (self.root / (name + ".json")).write_text(json.dumps(
+                {"model_name": "actual " + name, "exe": "fixture", "args": []}))
+        (self.root / "strata.json").write_text(json.dumps(
+            {"profiles": {n: n + ".json" for n in names}}))
+        (self.root / "basalt.json").write_text(json.dumps(
+            {"version": 2, "models": [{"model": n + ".basalt", "alias": n} for n in names]}))
+        for engine in ("llama", "strata", "basalt"):
+            os.environ[engine.upper() + "_DIR"] = str(self.root)
+            os.environ[engine.upper() + "_CONFIG"] = str(self.root / (
+                "llama.ini" if engine == "llama" else engine + ".json"))
+
+    def router(self, name):
+        os.environ["ASSISTANT_ENGINE"] = name
+        router = create_router()
+        self.addCleanup(router.kill)
+        return router
+
+    def test_switch_and_workers(self):
+        for name in ("llama", "strata", "basalt"):
+            with self.subTest(engine=name):
+                router = self.router(name)
+                router.start()
+                resources = ResourceManager(router.url)
+                resources.router = router
+                resources.reconcile()
+                resources.acquire("assistant")
+                pid = router.process.pid
+                self.assertEqual(pid, os.getpgid(pid))
+                resources.acquire("assistant")
+                self.assertEqual(pid, router.process.pid)
+                cancel = threading.Event()
+                cfg = AgentConfig.load()
+                with resources.shared_agent_batch("assistant", 4, 2, cancel):
+                    with self.assertRaises(RuntimeError):
+                        resources.acquire("observer")
+                    client = SharedModelClient(cfg, cfg.workers[0], self.root / "log",
+                                               router_url=router.url, router=router)
+                    try:
+                        message, finish = client.complete([{"role": "user", "content": "Hi"}], [], cancel, 8)
+                        self.assertEqual((message["content"], finish), ("OK", "stop"))
+                        client.wait_idle(cancel, 1)
+                    finally:
+                        client.close()
+                with self.assertRaises(RuntimeError):
+                    with resources.shared_agent_batch("assistant", 5, 2, cancel):
+                        self.fail("too few slots")
+                resources.acquire("observer")
+                self.assertEqual(pid != router.process.pid, name == "strata")
+                self.assertTrue(resources._is_loaded("observer"))
+                self.assertFalse(resources._is_loaded("assistant"))
+                with patch.object(resources, "_create_jina", return_value="jina"):
+                    self.assertEqual(resources.acquire("jina"), "jina")
+                    self.assertFalse(resources._is_loaded("observer"))
+                router.terminate()
+                self.assertIsNone(router.process_group_id)
+
+    def test_abort_and_restore(self):
+        for name in ("llama", "strata", "basalt"):
+            with self.subTest(engine=name):
+                asyncio.run(self.abort_requests(name))
+
+    async def abort_requests(self, name):
+        router = self.router(name)
+        router.start()
+        controller = Controller.__new__(Controller)
+        controller.resources = ResourceManager(router.url)
+        controller.resources.router = controller.router = router
+        controller.assistant_model = "assistant"
+        controller.chat_endpoint = router.url + "/v1/chat/completions"
+        controller.request_timeout = 4
+        controller.resources.acquire("assistant")
+        for phase in ("decode", "prefill"):
+            pid = router.process.pid
+            ctx = ExecutionContext()
+            ctx.model = "assistant"
+            watcher = asyncio.create_task(ctx.abort_event_observer(controller))
+            payload = dict(model="assistant", stream=True, stall=phase, id_slot=0)
+            async def consume():
+                async for _ in controller._stream_llm_with_tools(payload, "assistant", ctx, {}):
+                    pass
+            task = asyncio.create_task(consume())
+            async with asyncio.timeout(6):
+                while not ctx.llm_active.is_set() or ctx.llm_phase != phase:
+                    if task.done():
+                        await task
+                        self.fail("request ended too early")
+                    await asyncio.sleep(0.01)
+                ctx.cancel_event.set()
+                await watcher
+                await task
+            self.assertEqual(ctx.router_restart_required.is_set(), phase == "prefill")
+            controller._restart_router_and_restore_model(ctx)
+            self.assertEqual(pid == router.process.pid, phase == "decode")
+            self.assertTrue(controller.resources._is_loaded("assistant"))
+        router.terminate()
+
+    def test_cancel_cold_load(self):
+        for engine in ("strata", "basalt"):
+            marker = self.root / engine
+            os.environ["STALL_MARKER"] = str(marker)
+            router = self.router(engine)
+            router.start()
+            resources = ResourceManager(router.url)
+            resources.router = router
+            cancel = threading.Event()
+            def trigger():
+                for _ in range(200):
+                    if marker.exists():
+                        break
+                    if cancel.wait(0.02):
+                        return
+                cancel.set()
+            watcher = threading.Thread(target=trigger)
+            watcher.start()
+            with self.assertRaises(InterruptedError):
+                resources.acquire("assistant", cancel=cancel)
+            watcher.join()
+            self.assertTrue(marker.exists())
+            self.assertIsNone(router.process)
+            del os.environ["STALL_MARKER"]
+            resources.acquire("assistant")
+            self.assertTrue(resources._is_loaded("assistant"))
+            router.terminate()
+
+    def test_session_cleanup(self):
+        for fail in ("", "1"):
+            os.environ.update(CHILD_FILE=str(self.root / "child"), STARTUP_FAIL=fail)
+            router = self.router("basalt")
+            if fail:
+                with self.assertRaises(RuntimeError):
+                    router.start()
+            else:
+                router.start()
+                sid = router.process.pid
+                router.kill()
+                self.assertEqual(list(_session_members(sid)), [])
+            child = int((self.root / "child").read_text())
+            stat = Path(f"/proc/{child}/stat")
+            if stat.exists():
+                self.assertEqual(stat.read_text().rsplit(") ", 1)[1].split()[0], "Z")
+            self.assertIsNone(router.process)
+
+    def test_busy_port(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", self.port))
+            sock.listen()
+            router = self.router("llama")
+            with self.assertRaises(OSError):
+                router.start()
+            self.assertIsNone(router.process)
+
+    def test_config_and_launchers(self):
+        for name in ("llama", "basalt", "strata"):
+            subprocess.run([ROOT / "setup.sh", "--" + name, "--configure-only"], check=True)
+            del os.environ[name.upper() + "_DIR"], os.environ[name.upper() + "_CONFIG"]
+            subprocess.run([ROOT / "start.sh", "--" + name, "--check"], cwd=self.root, check=True)
+        for flags in (["--llama", "--strata"], ["--unknown"], ["--config"]):
+            self.assertNotEqual(subprocess.run([ROOT / "start.sh", *flags, "--check"]).returncode, 0)
+
+    def test_basalt_catalog(self):
+        sample = (ROOT / "config/examples/basalt_config.json").read_text()
+        (self.root / "basalt.json").write_text("// models\n" + sample.replace("Flash-Next", "Q//FN"))
+        router = self.router("basalt")
+        self.assertEqual(router.aliases, ["Q//FN", "observer"])
+        with patch.dict(os.environ, BASALT_CUDA_VISIBLE_DEVICES="GPU-a,GPU-b"):
+            self.assertEqual(router.environment()["CUDA_VISIBLE_DEVICES"], "GPU-a,GPU-b")
+
+    def test_stuck_slot(self):
+        router = self.router("basalt")
+        router.start()
+        with patch.object(router.http, "get") as get:
+            get.return_value.json.return_value = [{"id": 0, "is_processing": True}]
+            self.assertFalse(router.wait_drained(0.1))
+            get.return_value.json.return_value = [{"id": 0, "is_processing": False}]
+            self.assertTrue(router.wait_drained(0.1))
+
+    def test_bad_alias(self):
+        (self.root / "basalt.json").write_text('{"version":2,"models":[{"alias":"a","model":"a"}]}')
+        with self.assertRaisesRegex(ValueError, "observer"):
+            self.router("basalt")
+        (self.root / "strata.json").write_text('{"profiles":{"observer":"a","observer":"b"}}')
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            self.router("strata")

@@ -1,7 +1,6 @@
 import gc
 import threading
 import time
-import torch
 from enum import Enum
 
 import requests
@@ -36,6 +35,7 @@ class ResourceManager:
         observer_model: str = "observer",
         request_timeout: int = 300,
     ):
+        self.router = None
         self.router_url = router_url.rstrip("/")
         self.assistant_model = assistant_model
         self.observer_model = observer_model
@@ -70,10 +70,12 @@ class ResourceManager:
         return self.current_owner
 
     # ============================================================
-    # llama.cpp router
+    # Inference router
     # ============================================================
 
     def _get_models(self) -> list:
+        if self.router and self.router.native:
+            return self.router.models()
         response = requests.get(
             f"{self.router_url}/models",
             timeout=10,
@@ -135,7 +137,10 @@ class ResourceManager:
 
         return True
 
-    def _unload_llama_model(self, model_name: str) -> None:
+    def _unload_model(self, model_name: str) -> None:
+        if self.router and self.router.native:
+            self.router.unload(model_name)
+            return
         print(
             f"{Fore.YELLOW}"
             f"[RESOURCE MANAGER] unloading llama model: {model_name}"
@@ -177,7 +182,12 @@ class ResourceManager:
         raise TimeoutError(
             f"Timed out waiting for '{model_name}' to unload"
         )
-    def _load_llama_model(self, model_name: str) -> None:
+    def _load_model(self, model_name: str, cancel=None) -> None:
+        if self.router and self.router.native:
+            self.router.load(model_name, cancel=cancel)
+            if not self._is_loaded(model_name):
+                raise RuntimeError(f"Native server failed to load {model_name}")
+            return
         print(
             f"{Fore.YELLOW}"
             f"[RESOURCE MANAGER] loading llama model: "
@@ -216,9 +226,9 @@ class ResourceManager:
             f"'{model_name}' to load."
         )
 
-    def _release_llama_models(self) -> None:
+    def _release_models(self) -> None:
         """
-        Unload any resident llama.cpp model.
+        Unload any resident inference model.
 
         This is intentionally based on router state instead of only
         self.current_owner, because the router is the actual source
@@ -228,7 +238,7 @@ class ResourceManager:
         for model_name in self._resident_aliases():
             try:
                 if self._is_loaded(model_name):
-                    self._unload_llama_model(model_name)
+                    self._unload_model(model_name)
             except requests.RequestException as exc:
                 print(
                     f"{Fore.RED}"
@@ -237,7 +247,7 @@ class ResourceManager:
                 )
                 raise
 
-        # Give llama.cpp time to tear down CUDA allocations.
+        # Give the server time to tear down CUDA allocations.
         time.sleep(0.5)
 
     # ============================================================
@@ -281,6 +291,7 @@ class ResourceManager:
 
         print("[RESOURCE MANAGER] Releasing Jina reranker...")
 
+        import torch
         try:
             self._jina.release()
         finally:
@@ -301,7 +312,7 @@ class ResourceManager:
             f"{Fore.GREEN}"
             "[RESOURCE MANAGER] Jina released"
         )
-    def _allocate_assistant(self):
+    def _allocate_assistant(self, cancel=None):
         # If Assistant already exists, simply adopt it.
         if self._is_loaded(self.assistant_model):
             self.current_owner = (GPUResource.OBSERVER if self.assistant_model == self.observer_model
@@ -314,13 +325,13 @@ class ResourceManager:
 
         # Router state is authoritative if Python state is stale.
         if self._is_loaded(self.observer_model):
-            self._release_llama_models()
+            self._release_models()
 
-        self._load_llama_model(self.assistant_model)
+        self._load_model(self.assistant_model, cancel)
         self.current_owner = (GPUResource.OBSERVER if self.assistant_model == self.observer_model
                                   else GPUResource.ASSISTANT)
 
-    def _allocate_observer(self):
+    def _allocate_observer(self, cancel=None):
         # If Observer already exists, simply adopt it.
         if self._is_loaded(self.observer_model):
             self.current_owner = GPUResource.OBSERVER
@@ -332,16 +343,16 @@ class ResourceManager:
 
         # Router state is authoritative if Python state is stale.
         if self._is_loaded(self.assistant_model):
-            self._release_llama_models()
+            self._release_models()
 
-        self._load_llama_model(self.observer_model)
+        self._load_model(self.observer_model, cancel)
         self.current_owner = GPUResource.OBSERVER
 
     def _allocate_jina(self):
         # Router is the source of truth.
-        # Jina cannot coexist with a loaded llama.cpp model.
+        # Jina requires the inference model to release GPU memory.
         if any(self._is_loaded(model) for model in self._resident_aliases()):
-            self._release_llama_models()
+            self._release_models()
 
         jina = self._create_jina()
 
@@ -351,7 +362,7 @@ class ResourceManager:
 
     def _release_current(self):
         # Release whatever is actually resident.
-        self._release_llama_models()
+        self._release_models()
 
         if self._jina is not None:
             self._release_jina()
@@ -382,7 +393,7 @@ class ResourceManager:
     # Resource switching
     # ============================================================
 
-    def acquire(self, resource: GPUResource | str):
+    def acquire(self, resource: GPUResource | str, *, cancel=None):
         if isinstance(resource, str):
             try:
                 resource = GPUResource(resource.lower())
@@ -400,10 +411,6 @@ class ResourceManager:
                 return
             if self._shared_agents_active:
                 raise RuntimeError("Shared agents own the assistant model; wait for their request lease")
-            if (self.current_owner == GPUResource.OBSERVER
-                    and (resource == GPUResource.OBSERVER or
-                         (resource == GPUResource.ASSISTANT and self.assistant_model == self.observer_model))):
-                return
             if resource == GPUResource.ASSISTANT and self.assistant_model == self.observer_model:
                 resource = GPUResource.OBSERVER
 
@@ -442,10 +449,10 @@ class ResourceManager:
             self._release_current()
 
             if resource == GPUResource.ASSISTANT:
-                return self._allocate_assistant()
+                return self._allocate_assistant(cancel)
 
             if resource == GPUResource.OBSERVER:
-                return self._allocate_observer()
+                return self._allocate_observer(cancel)
 
             if resource == GPUResource.JINA:
                 return self._allocate_jina()
@@ -490,7 +497,7 @@ class ResourceManager:
                 raise ValueError("shared_model.alias must match the ResourceManager assistant model")
             if cancel.is_set():
                 raise InterruptedError("Shared delegation cancelled")
-            self.acquire(GPUResource.ASSISTANT)
+            self.acquire(GPUResource.ASSISTANT, cancel=cancel)
             with requests.Session() as http:
                 http.trust_env = False
                 with http.get(self.router_url + "/props", params={"model": alias}, timeout=10) as response:
@@ -498,8 +505,8 @@ class ResourceManager:
                     props = response.json()
                 actual = props.get("total_slots")
                 if type(actual) is not int or actual < required_slots:
-                    raise RuntimeError(f"Assistant exposes {actual!r} slots; set parallel = {required_slots} "
-                                       "or higher in models.ini and restart the router")
+                    raise RuntimeError(f"Assistant exposes {actual!r} slots. Configure at least {required_slots} "
+                                       "in the active engine profile or reduce worker count in agents.json")
                 slots = self._shared_slots(http, alias, 10)
                 if len(slots) < required_slots or any(item.get("is_processing") is not False for item in slots):
                     raise RuntimeError("Shared assistant slots must be observable and idle before delegation")
@@ -535,7 +542,7 @@ class ResourceManager:
         if isinstance(value, dict):
             value = value.get("slots", value.get("data"))
         if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
-            raise RuntimeError("Unexpected shared /slots response; enable slots monitoring in models.ini")
+            raise RuntimeError("Unexpected shared /slots response; enable slot monitoring in the active engine")
         return value
 
 
