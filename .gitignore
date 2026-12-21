@@ -1,5 +1,6 @@
 *.log
 *.ini
+*.patch
 memory_db/
 memory_db(copy)/
 __pycache__/
@@ -8,4 +9,5 @@ node_modules/
 memory_images/
 strata-profiles/
 install-strata.py
+
     
