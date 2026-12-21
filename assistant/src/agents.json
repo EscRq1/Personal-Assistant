@@ -1,7 +1,7 @@
 {
   "shared_model": {
     "alias": "assistant",
-    "slots": 4,
+    "slots": 9,
     "drain_timeout": 30
   },
   "max_agents": 3,
@@ -15,18 +15,14 @@
   "batch_timeout": 3600,
   "max_transcript_bytes": 16000000,
   "workers": [
-    {
-      "slot": 1,
-      "context_size": 65536
-    },
-    {
-      "slot": 2,
-      "context_size": 65536
-    },
-    {
-      "slot": 3,
-      "context_size": 65536
-    }
+    {"slot": 1, "context_size": 65536},
+    {"slot": 2, "context_size": 65536},
+    {"slot": 3, "context_size": 65536},
+    {"slot": 4, "context_size": 65536},
+    {"slot": 5, "context_size": 65536},
+    {"slot": 6, "context_size": 65536},
+    {"slot": 7, "context_size": 65536},
+    {"slot": 8, "context_size": 65536}
   ],
   "orchestrator": {
     "slot": 0,
