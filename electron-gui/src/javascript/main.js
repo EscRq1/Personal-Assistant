@@ -30,10 +30,10 @@ function createWindow() {
     });
 }
 
-function postJson(pathname, payload = {}, transport = net) {
+function postJson(pathname, payload = {}, transport = net, method = "POST") {
     return new Promise((resolve, reject) => {
         const request = transport.request({
-            method: 'POST',
+            method,
             protocol: 'http:',
             hostname: '127.0.0.1',
             port: 5000,
@@ -91,7 +91,7 @@ function postJson(pathname, payload = {}, transport = net) {
             finish(reject, error);
         });
 
-        request.write(JSON.stringify(payload));
+        if (method !== "GET") request.write(JSON.stringify(payload));
         request.end();
     });
 }
@@ -119,12 +119,36 @@ ipcMain.handle('approval-decision', async (event, decision) => {
     }
 });
 
+// Keep persistent tool permissions behind the same trusted main-frame boundary.
+function trustedSettingsFrame(event) {
+    const expectedURL = pathToFileURL(path.join(__dirname, '../html/index.html')).href;
+    return win && event.sender === win.webContents &&
+        event.senderFrame === win.webContents.mainFrame && event.senderFrame.url === expectedURL;
+}
+
+let settingsWrites = Promise.resolve();
+ipcMain.handle('run-settings-read', async (event) => {
+    if (!trustedSettingsFrame(event)) throw new Error("Untrusted settings request");
+    await settingsWrites.catch(() => {});
+    const result = await postJson('/settings', {}, http, 'GET');
+    return JSON.parse(result.body);
+});
+ipcMain.handle('run-settings-write', (event, changes) => {
+    if (!trustedSettingsFrame(event) || shutdownStarted) throw new Error("Settings update unavailable");
+    settingsWrites = settingsWrites.catch(() => {}).then(async () => {
+        const result = await postJson('/settings', changes, http);
+        return JSON.parse(result.body);
+    });
+    return settingsWrites;
+});
+
 async function finalizeAndQuit() {
     if (shutdownStarted) return;
     shutdownStarted = true;
     if (win) win.setTitle("Saving chats and finalizing memory…");
 
     try {
+        await settingsWrites.catch(error => console.error("Pending settings write failed:", error));
         // One Python request performs save -> final summary/profile update -> prune.
         const result = await postJson('/shutdown');
         console.log(`Shutdown status: ${result.statusCode}`);

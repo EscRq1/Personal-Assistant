@@ -253,3 +253,12 @@ The cache publisher refuses to overwrite an existing directory. To refresh the c
 - Startup waits for recovery (set `ASSISTANT_STARTUP_TIMEOUT` in seconds to bound
   the wait; 0 means no launcher deadline). Keep the terminal running until shutdown
   completes. If the process is killed, the last successful checkpoint remains saved.
+
+### Persistent Run settings
+
+All fields in the right-hand Run settings panel are stored atomically in
+`${XDG_CONFIG_HOME:-$HOME/.config}/personal-assistant/run-settings.json`.
+The saved working model is restored if the active engine exposes the alias;
+otherwise the current engine's default is used. Tool permissions selected
+in Run settings persist; one-turn approvals do not. Edits are written on
+field changes, not on app exit.

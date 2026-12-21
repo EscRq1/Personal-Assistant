@@ -812,7 +812,8 @@ function splitOversizedInput(text) {
 }
 
 async function sendMessage() {
-    if (isBusy()) return;
+    if (!settingsHydrated) await loadRunSettings();
+    if (!settingsHydrated || isBusy()) return;
 
     let query = ain.value.trim();
     if (!query && !pendingAttachments.length) return;
@@ -1798,53 +1799,96 @@ saveBtn.addEventListener("click", async () => {
 });
 
 
-// Refresh at startup and when settings reopen, preserving a valid selection.
-let modelsLoading = false;
-async function loadModels() {
-    if (modelsLoading) return;
-    modelsLoading = true;
-    const status = document.getElementById("model-status");
-    try {
-        const response = await fetch(API + "/models");
-        if (!response.ok) throw new Error("Could not load models");
-        const catalog = await response.json();
-        const previous = modelSelector.value;
-        modelSelector.replaceChildren();
-        for (const model of catalog.models) {
-            const option = document.createElement("option");
-            option.value = model.id;
-            option.textContent = model.name + (model.observer ? " (Observer)" : "");
-            modelSelector.appendChild(option);
-        }
-        modelSelector.value = catalog.models.some(m => m.id === previous) ? previous : catalog.default;
-        modelSelector.disabled = false;
-        status.textContent = "";
-    } catch (error) {
-        status.textContent = "Models unavailable. Reopen settings to retry.";
-    } finally {
-        modelsLoading = false;
-    }
-}
-headerMenuBtn.addEventListener("click", loadModels);
-loadModels();
-
+// Hydrate every right-sidebar field before the first model request.
 const ragToggle = document.getElementById("hm-rag");
 const deferObserverToggle = document.getElementById("hm-defer-observer");
+const settingsFields = {
+    model: modelSelector,
+    thinking_mode: modeSelectorAssistant,
+    thinking_budget: budgetSelectorAssistant,
+    tool_budget: toolBudgetSelector,
+    web_access: toggleInput,
+    memory_access: memoryToggle,
+    desktop_access: desktopToggle,
+    extended_rag: ragToggle,
+    defer_observer: deferObserverToggle,
+};
+const settingsStatus = document.getElementById("model-status");
 let settingsChain = Promise.resolve();
-function updateRunSettings() {
-    const changes = {extended_rag: ragToggle.checked, defer_observer: deferObserverToggle.checked};
-    settingsChain = settingsChain.catch(() => {}).then(async () => {
-        const response = await fetch(API + "/settings", {
-            method: "POST",
-            headers: {"Content-Type": "application/json"},
-            body: JSON.stringify(changes)
-        });
-        if (!response.ok) throw new Error("Run settings update failed");
-    });
-    settingsChain.catch(error => { console.error(error); alert(error.message); });
+let settingsHydrated = false;
+let settingsLoading = null;
+let lastSettings = {};
+
+function applySettings(values) {
+    for (const [key, field] of Object.entries(settingsFields)) {
+        if (key === "model" || !(key in values)) continue;
+        if (field.type === "checkbox") field.checked = values[key];
+        else field.value = String(values[key]);
+    }
+    isSearching = toggleInput.checked;
 }
-ragToggle.addEventListener("change", updateRunSettings);
-deferObserverToggle.addEventListener("change", updateRunSettings);
+
+async function loadModels(preferred) {
+    const response = await fetch(API + "/models");
+    if (!response.ok) throw new Error("Could not load models");
+    const catalog = await response.json();
+    const previous = preferred || modelSelector.value;
+    modelSelector.replaceChildren();
+    for (const model of catalog.models) {
+        const option = document.createElement("option");
+        option.value = model.id;
+        option.textContent = model.name + (model.observer ? " (Observer)" : "");
+        modelSelector.appendChild(option);
+    }
+    modelSelector.value = catalog.models.some(m => m.id === previous) ? previous : catalog.default;
+    modelSelector.disabled = false;
+}
+
+function loadRunSettings() {
+    if (settingsLoading) return settingsLoading;
+    settingsLoading = (async () => {
+        if (!settingsHydrated) {
+            for (const field of Object.values(settingsFields)) field.disabled = true;
+            lastSettings = await window.electronAPI.readRunSettings();
+            applySettings(lastSettings);
+            await loadModels(lastSettings.model);
+            settingsHydrated = true;
+            for (const field of Object.values(settingsFields)) field.disabled = false;
+        } else {
+            await settingsChain;
+            await loadModels(modelSelector.value);
+        }
+        settingsStatus.textContent = "";
+    })().catch(error => {
+        settingsStatus.textContent = "Settings unavailable. Reopen Run settings to retry.";
+        console.error(error);
+    }).finally(() => { settingsLoading = null; });
+    return settingsLoading;
+}
+
+function updateRunSetting(key, field) {
+    const value = field.type === "checkbox" ? field.checked :
+        (key === "thinking_budget" || key === "tool_budget") ? Number(field.value) : field.value;
+    if (key === "tool_budget" && (!field.value.trim() || !Number.isSafeInteger(value) || value < 0)) {
+        field.value = String(lastSettings.tool_budget ?? 8);
+        return;
+    }
+    const operation = settingsChain.catch(() => {}).then(async () => {
+        lastSettings = await window.electronAPI.writeRunSettings({[key]: value});
+        settingsStatus.textContent = "";
+    });
+    settingsChain = operation;
+    operation.catch(error => {
+        settingsStatus.textContent = "Settings could not be saved. Change the field to retry.";
+        console.error(error);
+    });
+}
+
+for (const [key, field] of Object.entries(settingsFields)) {
+    field.addEventListener("change", () => updateRunSetting(key, field));
+}
+headerMenuBtn.addEventListener("click", loadRunSettings);
+loadRunSettings();
 
 // Capabilities stay in UI memory, never in chat text or model tool results.
 const approvalCards = new Map();

@@ -661,6 +661,9 @@ marked.setOptions({
 
 contextBridge.exposeInMainWorld('electronAPI', {
 
+    readRunSettings: () => ipcRenderer.invoke('run-settings-read'),
+    writeRunSettings: (changes) => ipcRenderer.invoke('run-settings-write', changes),
+
     approvalDecision: (id, token, allow) => ipcRenderer.invoke('approval-decision', {id, token, allow}),
 
     parseMarkdown: (text) => {

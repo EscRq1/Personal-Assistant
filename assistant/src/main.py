@@ -1987,17 +1987,33 @@ def finalize_session(chat_id=None):
     return payload, status_code
 
 
+def trusted_settings_request(request):
+    # Privileged Electron main-process loopback IPC, not arbitrary web pages.
+    return (request.client is None or request.client.host in {"127.0.0.1", "::1"}) and (
+        request.headers.get("origin") is None and request.headers.get("sec-fetch-site") is None)
+
+
 @app.get("/settings")
-def get_settings():
+def get_settings(request: Request):
+    if not trusted_settings_request(request):
+        return JSONResponse({"error": "Untrusted settings request"}, status_code=403)
     return settings.snapshot()
 
 
 @app.post("/settings")
 async def update_settings(request: Request):
+    if not trusted_settings_request(request):
+        return JSONResponse({"error": "Untrusted settings request"}, status_code=403)
     try:
-        return settings.update(await request.json())
+        changes = await request.json()
+        if isinstance(changes, dict) and "model" in changes and changes["model"] not in assistant.llm.models:
+            raise ValueError("Unknown model")
+        return await asyncio.to_thread(settings.update, changes)
     except (ValueError, TypeError):
         return JSONResponse({"error": "Invalid run settings"}, status_code=400)
+    except OSError:
+        logging.exception("Run settings could not be saved")
+        return JSONResponse({"error": "Could not save Run settings"}, status_code=500)
 
 
 def chat_maintenance(handler):
