@@ -233,3 +233,23 @@ PY
 ```
 
 The cache publisher refuses to overwrite an existing directory. To refresh the cache, export `SANDBOX_WHEEL_CACHE` with a new directory path before publishing and launching the app.
+
+
+### Memory and chat-saving policies
+
+- **Extended RAG** is a master switch above the per-turn Memory retrieval permission.
+  Off skips automatic hybrid/RRF search and Jina reranking and hides historical memory
+  tools (including their approval requests). Profile, notebook and current-chat context
+  stay available.
+- **Defer Observer until shutdown** checkpoints completed turns immediately under
+  `New Chat N` (or the chat's existing title). In standard mode, leaving a chat
+  finalizes it immediately; in deferred mode, leaving only checkpoints it. Explicit
+  Save checkpoints in both modes. Normal close processes all pending chats sequentially
+  with the same resident Observer.
+- Each checkpoint retains `notSaved=1` and unprocessed user input until summary and
+  profile processing succeed. On startup, pending records are retried before the API
+  opens; failures remain flagged for retry. An interrupted, unfinished generation is
+  not a committed turn. Current-chat memory compaction remains independent.
+- Startup waits for recovery (set `ASSISTANT_STARTUP_TIMEOUT` in seconds to bound
+  the wait; 0 means no launcher deadline). Keep the terminal running until shutdown
+  completes. If the process is killed, the last successful checkpoint remains saved.

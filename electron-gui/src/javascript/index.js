@@ -170,6 +170,7 @@ async function saveCurrentChat(option) {
         setBusy(true);
 
         try {
+            await settingsChain;
             const form = new FormData();
             if (snapshotChatId) form.append("chat_id", snapshotChatId);
 
@@ -432,7 +433,7 @@ async function loadChat(chatId, title, snippet) {
                     if (saved === null && isBusy(true)) return;
                 } catch (err) {
                     console.error("Auto-save before navigation failed:", err);
-                    // proceed with navigation anyway
+                    return;
                 }
             }
 
@@ -497,7 +498,7 @@ newBtn.addEventListener("click", async () => {
 
     if (!isHistory && !isEmpty()) {
         try { await saveCurrentChat(1); }
-        catch (err) { console.error("Auto-save before new chat failed:", err); }
+        catch (err) { console.error("Auto-save before new chat failed:", err); return; }
     }
 
     resetChat();
@@ -877,6 +878,7 @@ async function sendMessage() {
 
 
     try {
+        await settingsChain;
         const form = new FormData();
         form.append("query", query);
         form.append("websearch", isSearching);
@@ -934,6 +936,7 @@ async function sendMessage() {
 
             try {
                 const packet = JSON.parse(data);
+                if (packet.save_error) alert(packet.save_error);
 
                 if (packet.approval_request) showApprovalCard(packet.approval_request, generationId);
                 if (packet.approval_resolved) removeApprovalCard(packet.approval_resolved.id);
@@ -1051,6 +1054,7 @@ async function sendMessage() {
             }
 
             const summaryBlock = await sumRes.json();
+            await loadSidebarHistory();
             if (generationId === currentGenerationId && requestTitleRevision === titleRevision) {
                 setChatHeading(summaryBlock.title || "New chat", summaryBlock.snippet || "No summary available.");
             }
@@ -1823,6 +1827,24 @@ async function loadModels() {
 }
 headerMenuBtn.addEventListener("click", loadModels);
 loadModels();
+
+const ragToggle = document.getElementById("hm-rag");
+const deferObserverToggle = document.getElementById("hm-defer-observer");
+let settingsChain = Promise.resolve();
+function updateRunSettings() {
+    const changes = {extended_rag: ragToggle.checked, defer_observer: deferObserverToggle.checked};
+    settingsChain = settingsChain.catch(() => {}).then(async () => {
+        const response = await fetch(API + "/settings", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify(changes)
+        });
+        if (!response.ok) throw new Error("Run settings update failed");
+    });
+    settingsChain.catch(error => { console.error(error); alert(error.message); });
+}
+ragToggle.addEventListener("change", updateRunSettings);
+deferObserverToggle.addEventListener("change", updateRunSettings);
 
 // Capabilities stay in UI memory, never in chat text or model tool results.
 const approvalCards = new Map();

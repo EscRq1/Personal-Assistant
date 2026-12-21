@@ -9,6 +9,7 @@ import asyncio
 from queue import Queue, Empty
 from datetime import datetime
 from contextlib import asynccontextmanager
+from functools import wraps
 
 from fastapi import FastAPI, Request, UploadFile
 from starlette.exceptions import HTTPException
@@ -28,6 +29,8 @@ from tools.current_chat_search import set_current_chat, clear_current_chat
 from tools.estimate_tokens import estimate_tokens
 
 from pathlib import Path
+from run_settings import settings
+import chat_finalization
 from sandbox_uploads import (
     AskBodyLimitMiddleware,
     UploadError,
@@ -63,6 +66,9 @@ async def lifespan(app: FastAPI):
         removed = await asyncio.to_thread(manager.reconcile)
         if removed:
             print(f"{Fore.YELLOW}[Sandbox] Reconciled {len(removed)} stale execution container(s).")
+        # The router is already running but no assistant model has been loaded.
+        # Recovery runs before FastAPI accepts requests.
+        await asyncio.to_thread(process_pending_chats, release_observer=True)
         try:
             yield
         finally:
@@ -190,7 +196,8 @@ class Main:
         self.current_chat_id = None
 
         # Protect finalization / metadata read-modify-write operations.
-        self.finalize_lock = threading.Lock()
+        self.finalize_lock = threading.RLock()
+        self.finalizing = False
 
         # Protect the active generation context used by /stop.
         self.generation_lock = threading.Lock()
@@ -544,7 +551,7 @@ class Main:
             # compaction. Either generation or compaction may own the backend,
             # never both.
             with self.generation_lock:
-                if self.generation_context is not None:
+                if self.generation_context is not None or self.finalizing:
                     # An active user generation always wins. Compaction stays
                     # queued until that generation completely unwinds.
                     return
@@ -789,27 +796,14 @@ class Main:
 
         
 
-            if not isinstance(parsed, dict):
-                return {
-                    "title": "Chat",
-                    "snippet": "Processing...",
-                }
-
-            return {
-                "title": str(
-                    parsed.get("title") or "Chat"
-                ),
-                "snippet": str(
-                    parsed.get("snippet") or "Processing..."
-                ),
-            }
-
-        except (json.JSONDecodeError, TypeError, ValueError) as e:
-            print(f"[Summary] Invalid JSON from Observer: {e}")
-            return {
-                "title": "Chat",
-                "snippet": "Processing...",
-            }
+            if not isinstance(parsed, dict) or not all(
+                isinstance(parsed.get(key), str) and parsed[key].strip()
+                for key in ("title", "snippet")
+            ):
+                raise ValueError("Observer summary is missing title or snippet")
+            return {key: parsed[key].strip() for key in ("title", "snippet")}
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            raise RuntimeError("Invalid Observer summary") from exc
 
     # ============================================================
     # Profile extraction
@@ -897,13 +891,11 @@ class Main:
             data = json.loads(raw)
 
         except Exception:
-            print(
-                f"{Fore.BLACK}"
-                "[Observer]: Invalid JSON, ignored."
-            )
-            return
+            raise RuntimeError("Invalid Observer profile JSON")
 
-        facts = data.get("facts", [])
+        if not isinstance(data, dict) or not isinstance(data.get("facts"), list):
+            raise RuntimeError("Invalid Observer profile facts")
+        facts = data["facts"]
 
         if not facts:
             print(
@@ -944,13 +936,11 @@ class Main:
             if field not in ALLOWED_PROFILE_FIELDS:
                 continue
 
-            if self.memory.merge_profile_fact(
-                field,
-                value,
-                confidence,
-            ):
+            if self.memory.merge_profile_fact(field, value, confidence):
                 merged_any = True
 
+        # Re-persist even if a prior failed attempt changed the in-memory cache.
+        self.memory._save_profile()
         if merged_any:
             print(
                 f"{Fore.CYAN}"
@@ -1144,7 +1134,7 @@ class Main:
         # 2. Retrieve context
         # --------------------------------------------------------
 
-        if ctx.memory_access and estimate_tokens(user_input) <= 2000:
+        if ctx.extended_rag and ctx.memory_access and estimate_tokens(user_input) <= 2000:
             context_data = self.memory.get_raw_context(
                 user_input,
                 k=20,
@@ -1391,8 +1381,6 @@ def _run_async_generation(async_generator, output_queue, ctx, on_finished=None):
             output_queue.put(("cancelled", None))
         except Exception as exc:
             output_queue.put(("error", exc))
-        finally:
-            output_queue.put(("done", _GENERATION_FINISHED))
 
     try:
         asyncio.run(consume())
@@ -1404,6 +1392,7 @@ def _run_async_generation(async_generator, output_queue, ctx, on_finished=None):
                 on_finished(ctx)
         finally:
             ctx.generation_done.set()
+            output_queue.put(("done", _GENERATION_FINISHED))
 
 
 
@@ -1561,6 +1550,8 @@ async def ask(request: Request):
     # Reserve before reading uploads: /stop and chat navigation must see this
     # request during parsing/import, not only after inference has started.
     with assistant.generation_lock:
+        if assistant.finalizing:
+            return JSONResponse({"error": "Chat saving/finalization is in progress."}, status_code=409)
         if assistant.compaction_active:
             return JSONResponse({"error": "Memory compaction is in progress. Retry after it finishes."}, status_code=409)
         if assistant.generation_context is not None:
@@ -1691,7 +1682,8 @@ async def _ask_reserved(request: Request, ctx):
     def enabled(value):
         return value is True or (isinstance(value, str) and value.lower() == "true")
     ctx.web_access = enabled(raw_search)
-    ctx.memory_access = enabled(options.get("memory_access", False))
+    ctx.extended_rag = settings.snapshot()["extended_rag"]
+    ctx.memory_access = ctx.extended_rag and enabled(options.get("memory_access", False))
     ctx.desktop_access = enabled(options.get("desktop_access", False))
 
     if not isinstance(query, str) or (chat_id is not None and not isinstance(chat_id, str)):
@@ -1865,6 +1857,13 @@ async def _ask_reserved(request: Request, ctx):
             finished_ctx.applied_updates.clear()
             finished_ctx.update_ids.clear()
             finished_ctx.update_event.clear()
+        try:
+            payload, code = persist_session()
+            if code != 200:
+                raise RuntimeError(str(payload))
+        except Exception:
+            logging.exception("Turn checkpoint failed; retry on explicit save")
+            finished_ctx.stream_queue.put(("token", {"save_error": "Chat checkpoint failed. Use Save to retry."}))
         should_start_compaction = False
 
         with assistant.generation_lock:
@@ -1960,268 +1959,64 @@ def serialize_turns(turns):
     )
 
 def persist_session(chat_id=None):
-    """Persist the current runtime transcript without finalizing the session."""
+    return chat_finalization.persist_session(assistant, chat_id, get_current_chat_turns,
+        serialize_turns, normalize_pin_value, bind_saved_chat)
 
-    with assistant.finalize_lock:
-        if (
-            chat_id
-            and assistant.current_chat_id
-            and chat_id != assistant.current_chat_id
-        ):
-            return {
-                "status": "error",
-                "message": "Requested chat_id does not match the active chat.",
-            }, 409
 
-        turns = get_current_chat_turns()
+def finalize_saved_chat(saved_id):
+    return chat_finalization.finalize_saved_chat(assistant, saved_id, extract_turns, build_summary_transcript)
 
-        messages_to_save = []
 
-        for turn in turns:
-            for message in turn["turn"]:
-                if not isinstance(message, dict):
-                    continue
+def process_pending_chats(*, release_observer=False):
+    return chat_finalization.process_pending_chats(
+        assistant, extract_turns, build_summary_transcript, release_observer=release_observer)
 
-                role = message.get("role")
-                content = message.get("content", "")
-
-                if (
-                    role in {"user", "assistant"}
-                    and isinstance(content, str)
-                ):
-                    messages_to_save.append({
-                        "role": role,
-                        "content": content,
-                    })
-
-        if not messages_to_save:
-            return {
-                "status": "ignored",
-                "message": "No memory to save",
-            }, 200
-
-        full_transcript = serialize_turns(turns)
-
-        effective_chat_id = (
-            chat_id
-            or assistant.current_chat_id
-            or ""
-        ).strip() or None
-
-        existing_meta = {}
-
-        if effective_chat_id:
-            try:
-                existing = assistant.memory.history.get(
-                    ids=[effective_chat_id],
-                    include=["metadatas"],
-                )
-
-                if existing.get("ids") and existing.get("metadatas"):
-                    existing_meta = dict(
-                        existing["metadatas"][0] or {}
-                    )
-                else:
-                    effective_chat_id = None
-
-            except Exception as e:
-                print(
-                    "[Persist]: Could not load existing metadata: "
-                    f"{e}"
-                )
-                effective_chat_id = None
-
-        now = datetime.now().isoformat(timespec="microseconds")
-
-        compacted_data = assistant.compacted_short_term_memory
-
-        if not compacted_data:
-            compacted_data = existing_meta.get(
-                "compacted_data",
-                "",
-            )
-
-        if isinstance(compacted_data, list):
-            compacted_data = "".join(compacted_data)
-
-        if not isinstance(compacted_data, str):
-            compacted_data = str(compacted_data)
-
-        metadata = {
-            # Preserve the existing summary during a normal save.
-            "title": str(
-                existing_meta.get("title")
-                or "Chat"
-            ),
-            "snippet": str(
-                existing_meta.get("snippet")
-                or "No summary available"
-            ),
-            "pinned": normalize_pin_value(
-                existing_meta.get("pinned", 0)
-            ),
-            "created_at": str(
-                existing_meta.get("created_at")
-                or existing_meta.get("timestamp")
-                or now
-            ),
-            "updated_at": now,
-            "timestamp": now,
-            "compacted_data": compacted_data,
-            "last_compacted_turn": int(
-                assistant.last_compacted_turn
-            ),
-        }
-
-        # Keep the currently displayed summary synchronized with
-        # whatever metadata is already stored.
-        assistant.summary = {
-            "title": metadata["title"],
-            "snippet": metadata["snippet"],
-        }
-
-        if effective_chat_id:
-            if not assistant.memory.update_history(
-                chat_id=effective_chat_id,
-                text=full_transcript,
-                metadata=metadata,
-            ):
-                return {
-                    "status": "error",
-                    "message": "Failed to update stored chat",
-                }, 500
-
-            saved_id = effective_chat_id
-
-        else:
-            saved_id = assistant.memory.add_history(
-                full_transcript,
-                metadata,
-            )
-
-        previous_sandbox_context = (
-            assistant.current_chat_id
-            or assistant.sandbox_context_id
-        )
-        bind_saved_chat(previous_sandbox_context, saved_id)
-        assistant.current_chat_id = saved_id
-
-        return {
-            "status": "success",
-            "chat_id": saved_id,
-        }, 200
-
-        # Invalidate any worker associated with the old chat and clear all
-        # transient memory state. stop_memory_compaction() is called by the
-        # async /save and /shutdown handlers before entering this sync method.
 
 def finalize_session(chat_id=None):
-    """Persist, generate final metadata, update profile, then reset."""
-
+    """Checkpoint the chat; finalize now or leave it pending for shutdown."""
     payload, status_code = persist_session(chat_id)
-
     if status_code != 200:
         return payload, status_code
-
-    if payload.get("status") == "ignored":
-        assistant.reset_chat_state()
-        return payload, status_code
-
-    saved_id = payload["chat_id"]
-
-    turns = get_current_chat_turns()
-    summary_transcript = build_summary_transcript(turns)
-
-    generated = assistant.make_chat_summary(summary_transcript)
-
-    if not isinstance(generated, dict):
-        generated = {}
-
-    try:
-        existing = assistant.memory.history.get(
-            ids=[saved_id],
-            include=["metadatas"],
-        )
-
-        existing_meta = dict(
-            existing["metadatas"][0] or {}
-        ) if (
-            existing.get("ids")
-            and existing.get("metadatas")
-        ) else {}
-
-    except Exception as e:
-        print(
-            "[Finalize]: Could not reload saved metadata: "
-            f"{e}"
-        )
-        existing_meta = {}
-
-    now = datetime.now().isoformat(timespec="microseconds")
-
-    metadata = dict(existing_meta)
-
-    metadata["title"] = str(
-        generated.get("title")
-        or metadata.get("title")
-        or "Chat"
-    )
-
-    metadata["snippet"] = str(
-        generated.get("snippet")
-        or metadata.get("snippet")
-        or "No summary available"
-    )
-
-    metadata["pinned"] = normalize_pin_value(
-        metadata.get("pinned", 0)
-    )
-
-    metadata["created_at"] = str(
-        metadata.get("created_at")
-        or metadata.get("timestamp")
-        or now
-    )
-
-    metadata["updated_at"] = now
-    metadata["timestamp"] = now
-
-    assistant.summary = {
-        "title": metadata["title"],
-        "snippet": metadata["snippet"],
-    }
-
-    # Only metadata needs to change here.
-    # The transcript was already persisted by persist_session().
-    assistant.memory.update_history(
-        chat_id=saved_id,
-        text=serialize_turns(turns),
-        metadata=metadata,
-    )
-
-    session_user_text = "\n\n".join(
-        assistant.pending_profile_inputs
-    ).strip()
-
-    if session_user_text:
+    if payload.get("status") != "ignored" and not settings.snapshot()["defer_observer"]:
         try:
-            assistant.auto_update_profile(session_user_text)
-        except Exception as e:
-            print(
-                "[Observer]: Final profile update failed: "
-                f"{e}"
-            )
-
+            finalize_saved_chat(payload["chat_id"])
+        except Exception:
+            logging.exception("Chat saved, but Observer finalization remains pending")
+            payload["observer_pending"] = True
     assistant.reset_chat_state()
-
-    print(
-        " [System] Session finalized and "
-        "archived to Long-Term Memory."
-    )
-
     return payload, status_code
 
+
+@app.get("/settings")
+def get_settings():
+    return settings.snapshot()
+
+
+@app.post("/settings")
+async def update_settings(request: Request):
+    try:
+        return settings.update(await request.json())
+    except (ValueError, TypeError):
+        return JSONResponse({"error": "Invalid run settings"}, status_code=400)
+
+
+def chat_maintenance(handler):
+    @wraps(handler)
+    async def guarded(*args, **kwargs):
+        with assistant.generation_lock:
+            if assistant.finalizing:
+                return JSONResponse({"status": "error", "message": "Another chat save is running."}, status_code=409)
+            assistant.finalizing = True
+        try:
+            return await handler(*args, **kwargs)
+        finally:
+            with assistant.generation_lock:
+                assistant.finalizing = False
+    return guarded
+
+
 @app.post("/save")
+@chat_maintenance
 async def save_session_to_long_term(
     request: Request,
 ):
@@ -2264,6 +2059,7 @@ async def save_session_to_long_term(
     )
 
 @app.post("/finilize")
+@chat_maintenance
 async def finilize_current_chat(
     request: Request,
 ):
@@ -2354,6 +2150,7 @@ def get_history():
                     )
                 ),
                 "timestamp": timestamp,
+                "notSaved": bool(meta.get("notSaved", 0)),
             })
 
         # Pinned first.
@@ -2479,6 +2276,7 @@ def clear():
 
 
 @app.post("/shutdown")
+@chat_maintenance
 async def shutdown_session(
     request: Request,
 ):
@@ -2521,10 +2319,11 @@ async def shutdown_session(
             status_code=409,
         )
 
-    payload, status_code = await asyncio.to_thread(
-        finalize_session,
-        chat_id,
-    )
+    payload, status_code = await asyncio.to_thread(persist_session, chat_id)
+    if status_code != 200:
+        return JSONResponse(content=payload, status_code=status_code)
+
+    failed = await asyncio.to_thread(process_pending_chats)
 
     try:
         await asyncio.to_thread(
@@ -2558,10 +2357,11 @@ async def shutdown_session(
 
     return JSONResponse(
         content={
-            "status": "success",
+            "status": "partial" if failed else "success",
             "save": payload,
+            "observer_pending": failed,
         },
-        status_code=status_code,
+        status_code=500 if failed else status_code,
     )
 
 

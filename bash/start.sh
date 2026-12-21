@@ -84,8 +84,11 @@ log "Starting backend (FastAPI) on http://$API_HOST:$API_PORT"
 python "$BACKEND_DIR/main.py" &
 BACKEND_PID=$!
 
-log "Waiting for backend to accept connections on port $API_PORT (max 180s)..."
-for _ in $(seq 1 180); do
+log "Waiting for backend startup and pending Observer recovery on port $API_PORT..."
+startup_timeout=${ASSISTANT_STARTUP_TIMEOUT:-0}
+startup_start=$SECONDS
+while :; do
+  if (( startup_timeout > 0 && SECONDS - startup_start >= startup_timeout )); then break; fi
   if port_up; then log "Backend is up."; break; fi
   if ! kill -0 "$BACKEND_PID" 2>/dev/null; then
     err "Backend process exited early."
@@ -94,7 +97,7 @@ for _ in $(seq 1 180); do
   fi
   sleep 1
 done
-port_up || { err "Backend did not come up in 180s."; exit 1; }
+port_up || { err "Backend did not come up before startup timeout."; exit 1; }
 
 # ---------------------------------------------------------------- frontend
 log "Starting frontend (Electron) in $FRONTEND_DIR/"

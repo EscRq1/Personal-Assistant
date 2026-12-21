@@ -142,6 +142,25 @@
                             </label>
                         </div>
                     </div>
+                    <div class="hm-card">
+                        <div class="hm-card-title">Memory &amp; chat saving</div>
+                        <div class="hm-field">
+                            <label class="switch tool-toggle">
+                                <input type="checkbox" id="hm-rag" checked aria-label="Extended RAG">
+                                <span class="slider round"></span>
+                                <span class="switch-text">Extended RAG</span>
+                            </label>
+                        </div>
+                        <p class="hm-card-desc">Off: profile, notebook and current chat only; no historical retrieval or reranking.</p>
+                        <div class="hm-field">
+                            <label class="switch tool-toggle">
+                                <input type="checkbox" id="hm-defer-observer" aria-label="Defer Observer until shutdown">
+                                <span class="slider round"></span>
+                                <span class="switch-text">Defer Observer until shutdown</span>
+                            </label>
+                        </div>
+                        <p class="hm-card-desc">Save chats immediately. Generate titles, summaries and profile facts together at shutdown.</p>
+                    </div>
                 </div>
 
                 <!-- Close (X) button. It is intentionally OUTSIDE #header-menu:

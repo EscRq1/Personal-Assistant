@@ -896,6 +896,7 @@ class MemoryManager:
                 f"{Fore.RED}"
                 f"[Profile Save Error]: {e}"
             )
+            raise
 
     # ============================================================
     # History
@@ -917,11 +918,12 @@ class MemoryManager:
             metadatas=[metadata],
         )
 
-        self.sync_turn_index(
-            chat_id=doc_id,
-            document=text,
-            metadata=metadata,
-        )
+        try:
+            self.sync_turn_index(chat_id=doc_id, document=text, metadata=metadata)
+        except Exception as exc:
+            # Canonical history is already durable. Index repair is separate;
+            # do not create duplicate chats by treating this as a failed save.
+            print(f"[MEMORY INDEX] Chat {doc_id} saved; index repair needed: {exc}")
 
         return doc_id
 
@@ -955,11 +957,10 @@ class MemoryManager:
                 metadatas=[metadata],
             )
 
-            self.sync_turn_index(
-                chat_id=chat_id,
-                document=text,
-                metadata=metadata,
-            )
+            try:
+                self.sync_turn_index(chat_id=chat_id, document=text, metadata=metadata)
+            except Exception as exc:
+                print(f"[MEMORY INDEX] Chat {chat_id} saved; index repair needed: {exc}")
             return True
 
         except Exception as exc:
@@ -968,6 +969,15 @@ class MemoryManager:
                 f"[Update History Error]: {exc}"
             )
             return False
+
+    def update_turn_metadata(self, chat_id, metadata):
+        """Keep historical candidate labels in sync without re-embedding turns."""
+        result = self.memory_turns.get(where={"chat_id": chat_id}, include=["metadatas"])
+        ids = result.get("ids") or []
+        if ids:
+            updates = [dict(meta, title=str(metadata.get("title", "")))
+                       for meta in result["metadatas"]]
+            self.memory_turns.update(ids=ids, metadatas=updates)
 
     def get_history_metadata(
         self,
@@ -1043,6 +1053,7 @@ class MemoryManager:
                 return False
 
             meta["title"] = new_title
+            meta["manual_title"] = True
 
             meta["pinned"] = self.normalize_pin_value(
                 meta.get("pinned", 0)

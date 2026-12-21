@@ -19,6 +19,12 @@ function createWindow() {
 
     win.loadFile(path.join(__dirname, '../html/index.html'));
 
+    win.on('close', (event) => {
+        if (allowQuit) return;
+        event.preventDefault();
+        void finalizeAndQuit();
+    });
+
     win.on('closed', () => {
         win = null;
     });
@@ -37,7 +43,7 @@ function postJson(pathname, payload = {}, transport = net) {
         request.setHeader('Content-Type', 'application/json');
 
         let finished = false;
-        const timeout = setTimeout(() => {
+        const timeout = pathname === "/shutdown" ? null : setTimeout(() => {
             if (finished) return;
             finished = true;
             request.abort();
@@ -116,6 +122,7 @@ ipcMain.handle('approval-decision', async (event, decision) => {
 async function finalizeAndQuit() {
     if (shutdownStarted) return;
     shutdownStarted = true;
+    if (win) win.setTitle("Saving chats and finalizing memory…");
 
     try {
         // One Python request performs save -> final summary/profile update -> prune.

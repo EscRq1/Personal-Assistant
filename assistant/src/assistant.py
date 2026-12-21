@@ -1994,6 +1994,7 @@ class ExecutionContext:
         self.desktop_access = False
         self.web_access = False
         self.memory_access = False
+        self.extended_rag = True
         self.model = None
         self.swarm = None
         self.last_swarm_result = None
