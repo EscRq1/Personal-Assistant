@@ -6,7 +6,7 @@
       "model": "/path/to/Qwen3.8-FN-NVFP4-DQ6_K.basalt",
       "gpu": "0,1,2",
       "gpu-mode": "peer",
-      "max-running": 4,
+      "max-running": 9,
       "max-context": 65536,
       "kv": "int8",
       "vision": "dynamic"

@@ -43,9 +43,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({"data": [{"id": n, "status": {"value": "loaded" if n == resident
                                                             else "unloaded"}} for n in names]})
         if path == "/props":
-            return self.reply({"total_slots": 4})
+            return self.reply({"total_slots": 9})
         if path == "/slots":
-            return self.reply([{"id": i, "is_processing": False} for i in range(4)])
+            return self.reply([{"id": i, "is_processing": False} for i in range(9)])
         self.reply({}, 404)
 
     def do_POST(self):

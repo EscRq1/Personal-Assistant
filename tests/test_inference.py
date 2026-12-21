@@ -84,7 +84,7 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(pid, router.process.pid)
                 cancel = threading.Event()
                 cfg = AgentConfig.load()
-                with resources.shared_agent_batch("assistant", 4, 2, cancel):
+                with resources.shared_agent_batch("assistant", 9, 2, cancel):
                     with self.assertRaises(RuntimeError):
                         resources.acquire("observer")
                     client = SharedModelClient(cfg, cfg.workers[0], self.root / "log",
@@ -96,7 +96,7 @@ class EngineTests(unittest.TestCase):
                     finally:
                         client.close()
                 with self.assertRaises(RuntimeError):
-                    with resources.shared_agent_batch("assistant", 5, 2, cancel):
+                    with resources.shared_agent_batch("assistant", 10, 2, cancel):
                         self.fail("too few slots")
                 resources.acquire("observer")
                 self.assertEqual(pid != router.process.pid, name == "strata")

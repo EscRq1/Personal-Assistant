@@ -25,7 +25,7 @@ def live_tools():
     except (OSError, ValueError, TypeError):
         # Invalid worker settings must not prevent ordinary assistant startup.
         # Starting a session still validates the actual operator configuration.
-        config = AgentConfig(workers=(WorkerSpec(1), WorkerSpec(2), WorkerSpec(3)))
+        config = AgentConfig(workers=tuple(WorkerSpec(slot) for slot in range(1, 9)))
     schemas = worker_control_tools(config)
     for schema in schemas:
         if schema["function"]["name"] == "inspect_worker":
@@ -172,11 +172,18 @@ class LiveSwarm(WorkerPool):
                     handlers = {"delegate_worker": self._dispatch, "inspect_worker": self._inspect,
                         "review_worker": self._review_worker, "interrupt_worker": self._interrupt,
                         "collect_worker": self._collect, "workers_status": self._status}
+                    if name == "delegate_worker":
+                        self.progress.set("orchestrator", "dispatching worker", len(self.tasks),
+                                          self.config.orchestrator.max_tasks)
                     value = handlers[name](args)
                 self._checkpoint_board()
                 future.set_result(value)
             except Exception as exc:
                 future.set_result({"error": "swarm_control_failed", "message": str(exc)[:4000]})
+            finally:
+                if self.progress.snapshot("orchestrator").get("phase") != "orchestrating":
+                    self.progress.set("orchestrator", "orchestrating", len(self.tasks),
+                                      self.config.orchestrator.max_tasks)
 
     def snapshot(self):
         board = self._board(detailed=False)

@@ -193,9 +193,11 @@ class WorkerPool(WorkerRuntime):
                         with clients_lock:
                             clients.append(client)
                     progress.set("orchestrator", "attaching worker slots", 0,
-                                 self.config.orchestrator.max_tasks)
-                    for client in clients:
+                                 worker_count)
+                    for index, client in enumerate(clients, 1):
                         client.attach(cancel)
+                        progress.set("orchestrator", "attaching worker slots", index, worker_count)
+                    progress.set("orchestrator", "orchestrating", 0, self.config.orchestrator.max_tasks)
                     self.pool = ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="shared-worker")
                     self._serve_commands()
                     status = self.session_report["status"]

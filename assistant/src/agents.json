@@ -4,7 +4,7 @@
     "slots": 9,
     "drain_timeout": 30
   },
-  "max_agents": 3,
+  "max_agents": 8,
   "max_iterations": 64,
   "default_iterations": 16,
   "heartbeat_interval": 5,

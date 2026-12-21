@@ -83,7 +83,7 @@ class OrchestratorConfig:
 @dataclass(frozen=True)
 class SharedModelConfig:
     alias: str = "assistant"
-    slots: int = 4
+    slots: int = 9
     drain_timeout: int = 30
 
     @classmethod
@@ -100,7 +100,7 @@ class AgentConfig:
     workers: tuple[WorkerSpec, ...]
     shared_model: SharedModelConfig = field(default_factory=SharedModelConfig)
     orchestrator: OrchestratorConfig = field(default_factory=OrchestratorConfig)
-    max_agents: int = 3
+    max_agents: int = 8
     max_iterations: int = 64
     default_iterations: int = 16
     heartbeat_interval: int = 5

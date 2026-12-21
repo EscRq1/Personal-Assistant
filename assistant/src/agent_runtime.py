@@ -110,10 +110,16 @@ class ProgressReporter:
 
     def emit(self, summary=None):
         with self.lock:
+            def describe(name, state):
+                phase = state["phase"]
+                if name == "orchestrator":
+                    if phase == "attaching worker slots":
+                        return f"{name}: {phase} {state['used']}/{state['allocated']}"
+                    return f"{name}: {phase}"
+                return (f"{name}: {phase} {state['used']}/{state['allocated']} "
+                        f"({int(time.monotonic() - state['activity'])}s since activity)")
             summary = summary or "; ".join(
-                f"{name}: {s['phase']} {s['used']}/{s['allocated']} "
-                f"({int(time.monotonic() - s['activity'])}s since activity)"
-                for name, s in sorted(self.states.items()))
+                describe(name, state) for name, state in sorted(self.states.items()))
             agents = {name: {"phase": s["phase"], "status": s["status"], "done": s["done"],
                              "iterations_used": s["used"], "iterations_allocated": s["allocated"]}
                       for name, s in sorted(self.states.items())}

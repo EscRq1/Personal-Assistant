@@ -67,7 +67,7 @@ A minimal preset for the default worker configuration looks like this. Replace t
 ```ini
 [assistant]
 model = /path/to/assistant.gguf
-parallel = 4
+parallel = 9
 slots = true
 jinja = true
 
@@ -93,7 +93,7 @@ Create `strata_models.json` alongside your generated profiles. This catalog maps
 }
 ```
 
-Set `"parallel": 4` in the main **native profile** if the model supports four simultaneous conversations. Then return to the Personal Assistant repository.
+Set `"parallel": 9` in the main **native profile** if the model supports nine simultaneous conversations. Then return to the Personal Assistant repository.
 
 ```bash
 ./setup.sh --strata --configure-only \
@@ -118,7 +118,7 @@ The launcher expects `bin/basalt` under `BASALT_DIR`. Use compatible `.basalt` p
       "alias": "Flash-Next",
       "model": "models/flash-next.basalt",
       "gpu": "0",
-      "max-running": 4
+      "max-running": 9
     },
     {
       "alias": "observer",
@@ -188,7 +188,7 @@ The integration includes additional configuration examples under `config/example
 
 ## Workers, memory and cancellation
 
-The default worker configuration reserves four slots for one main conversation and up to three workers. The backend checks `/props` and `/slots` before delegation. If ordinary chat works but delegation fails, compare the observed slot count with `shared_model.slots` in `agents.json`.
+The default worker configuration reserves nine slots for one main conversation and up to eight workers. The backend checks `/props` and `/slots` before delegation. If ordinary chat works but delegation fails, compare the observed slot count with `shared_model.slots` in `agents.json`.
 
 | Event | Runtime behaviour |
 | --- | --- |
