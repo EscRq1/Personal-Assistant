@@ -9,6 +9,7 @@ from pathlib import Path
 import requests
 
 from llama_server_manager import LlamaRouterManager
+from swarm_sessions import ScheduledSessions, StrataSessions
 from router_process import RouterProcess, executable
 
 
@@ -46,6 +47,7 @@ def status(row):
 
 
 class NativeRouter(RouterProcess):
+    session_type = ScheduledSessions
     native = True
 
     def __init__(self, root, config):
@@ -185,6 +187,7 @@ class BasaltRouterManager(NativeRouter):
 
 
 class StrataRouterManager(NativeRouter):
+    session_type = StrataSessions
     name = "strata"
 
     def __init__(self, root, config):

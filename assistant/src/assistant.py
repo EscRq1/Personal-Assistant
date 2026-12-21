@@ -233,7 +233,8 @@ class Controller:
             try:
                 response = requests.post(
                     self.chat_endpoint,
-                    json=self.router.payload(payload),
+                    json=(self.router.sessions.request(payload) if owner == "assistant"
+                          else self.router.payload(payload)),
                     stream=True,
                     timeout=self.request_timeout,
                 )
@@ -669,7 +670,6 @@ class Controller:
                     json.dumps(state, ensure_ascii=False)})
             payload = {
                 "model": ctx.model or self.assistant_model,
-                "id_slot": 0,
                 "messages": inference_messages,
 
                 "temperature": target_temp,

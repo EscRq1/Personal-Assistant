@@ -13,7 +13,7 @@ import socket
 import threading
 import time
 import uuid
-from urllib.parse import urlsplit, urlencode
+from urllib.parse import urlsplit
 
 _clients = set()
 _registry_lock = threading.Lock()
@@ -27,7 +27,7 @@ def stop_shared_clients():
 
 
 class SharedModelClient:
-    def __init__(self, config, spec, log_path, *, router_url, router=None):
+    def __init__(self, config, spec, log_path, *, router_url, router):
         self.router = router
         self.config, self.spec, self.log_path = config, spec, log_path
         self.url = router_url.rstrip("/")
@@ -65,44 +65,7 @@ class SharedModelClient:
             _clients.discard(self)
 
     def wait_idle(self, cancel, timeout):
-        """Confirm this physical slot drained before replacing an interrupted client."""
-        parts = urlsplit(self.url)
-        connection_type = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-        deadline = time.monotonic() + timeout
-        query = {"model": self.model}
-        if self.router:
-            query = self.router.payload(query)
-        path = parts.path.rstrip("/") + "/slots?" + urlencode(query)
-        while not cancel.is_set():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Interrupted shared slot did not drain; it cannot be reused")
-            connection = connection_type(parts.hostname, parts.port, timeout=min(5, remaining))
-            try:
-                connection.request("GET", path)
-                response = connection.getresponse()
-                if response.status != 200:
-                    raise RuntimeError(f"Slot drain check HTTP {response.status}")
-                slots = json.loads(response.read())
-                if isinstance(slots, dict):
-                    slots = slots.get("slots", slots.get("data"))
-                if self.router and self.router.native:
-                    # Local worker ids are not physical slots. Only a drained
-                    # pool proves that this interrupted request has finished.
-                    if (isinstance(slots, list) and len(slots) >= self.config.shared_model.slots
-                            and all(s.get("is_processing") is False for s in slots)):
-                        return
-                    cancel.wait(min(0.1, max(0, deadline - time.monotonic())))
-                    continue
-                slot = next((s for s in slots if s.get("id") == self.spec.slot), None)
-                if slot is None:
-                    raise RuntimeError("Interrupted slot is missing from server status")
-                if slot.get("is_processing") is False:
-                    return
-            finally:
-                connection.close()
-            cancel.wait(min(0.1, max(0, deadline - time.monotonic())))
-        raise InterruptedError("Slot drain check cancelled")
+        self.router.sessions.wait_idle(timeout, cancel, self.spec.slot)
 
     def _messages(self, messages, max_tokens):
         """Bound old agent history, preserving initial instructions and tool pairs.
@@ -135,7 +98,7 @@ class SharedModelClient:
         with self._request_lock:
             if cancel.is_set():
                 raise InterruptedError("Shared request cancelled")
-            payload = {"model": self.model, "id_slot": self.spec.slot,
+            payload = {"model": self.model,
                 "messages": self._messages(messages, max_tokens), "tools": tools,
                 "tool_choice": "auto", "parallel_tool_calls": False,
                 "stream": True, "cache_prompt": True, "max_tokens": max_tokens}
@@ -146,8 +109,7 @@ class SharedModelClient:
             # Pass both the API-level value and the template kwarg so an
             # embedded Qwen template sees the explicitly selected role effort.
             payload["reasoning_effort"] = policy.reasoning_effort if policy.enable_thinking else "none"
-            if self.router:
-                payload = self.router.payload(payload)
+            payload = self.router.sessions.request(payload, self.spec.slot)
             parts = urlsplit(self.url)
             if parts.scheme not in {"http", "https"} or not parts.hostname:
                 raise ValueError("Router URL must be http(s)")

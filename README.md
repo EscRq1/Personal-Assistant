@@ -188,7 +188,9 @@ The integration includes additional configuration examples under `config/example
 
 ## Workers, memory and cancellation
 
-The default worker configuration reserves nine slots for one main conversation and up to eight workers. The backend checks `/props` and `/slots` before delegation. If ordinary chat works but delegation fails, compare the observed slot count with `shared_model.slots` in `agents.json`.
+Logical slot 0 belongs to the main conversation. The default `agents.json` allows up to eight workers. A four-slot model can run three of those workers without changing the file. One-slot models can still chat. Set `max_agents` to lower the worker limit and keep each worker ID unique and below `shared_model.slots`. The `workers_status` board lists the engine capacity and leased worker IDs under `sessions`.
+
+The router owns slot discovery, request routing and drain checks. The [engine guide](docs/Inference_Engines.md) explains when dynamic context allocation is available.
 
 | Event | Runtime behaviour |
 | --- | --- |

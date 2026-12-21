@@ -115,7 +115,6 @@ class WorkerPool(WorkerRuntime):
         self.pool = None
         self._closing = False
         self.integration = None
-        worker_count = min(self.config.max_agents, len(self.config.workers))
         self.session_report = {"status": "partial", "result": "", "artifacts": [],
                                "blockers": [], "next_step": ""}
         self.assistant_messages = []
@@ -168,8 +167,11 @@ class WorkerPool(WorkerRuntime):
         watcher.start()
         try:
             lease = self.resources.shared_agent_batch(self.config.shared_model.alias,
-                self.config.shared_model.slots, self.config.shared_model.drain_timeout, cancel)
-            with lease:
+                2, self.config.shared_model.drain_timeout, cancel)
+            with lease as sessions:
+                self.sessions = sessions
+                workers = sessions.workers(self.config.workers, self.config.max_agents)
+                worker_count = len(workers)
                 shared_ready = True
                 try:
                     if cancel.is_set():
@@ -181,10 +183,10 @@ class WorkerPool(WorkerRuntime):
                     self.snapshots.mkdir(mode=0o700)
                     checkpoint(self.journal / "session.json", {
                         "model": self.config.shared_model.alias,
-                        "worker_slots": [spec.slot for spec in self.config.workers[:worker_count]],
+                        "worker_slots": [spec.slot for spec in workers],
                         "task_limit": self.config.orchestrator.max_tasks,
                         "batch_timeout": self.config.batch_timeout})
-                    for index, spec in enumerate(self.config.workers[:worker_count], 1):
+                    for index, spec in enumerate(workers, 1):
                         folder = self.journal / "clients" / f"worker{index}"
                         folder.mkdir(parents=True, mode=0o700)
                         client = self.client_factory(self.config, spec, folder / "client.log",
@@ -540,7 +542,7 @@ class WorkerPool(WorkerRuntime):
                 "verification_status": result.get("verification_status"),
                 "iterations": result.get("iterations"), "snapshot_complete": result.get("snapshot_complete")}
 
-        return {"batch_budget": self._budget(),
+        return {"batch_budget": self._budget(), "sessions": self.sessions.status(),
             "waiting_for_approval": [name for name, item in self.tasks.items()
                 if item.get("result") is None and self.progress.snapshot(name).get("phase") == "waiting_for_approval"],
             "workers": {name: {"slot": slot["client"].spec.slot,
@@ -594,6 +596,10 @@ class WorkerPool(WorkerRuntime):
             prior = self._finished(source_task)
             if not prior["result"].get("snapshot_complete"):
                 raise ValueError("Source task has no complete saved snapshot")
+        with self.sessions.reserve(slot["client"].spec.slot, self.cancel) as submit:
+            return self._schedule(submit, worker_id, slot, task, source_task, prior)
+
+    def _schedule(self, submit, worker_id, slot, task, source_task, prior):
         self.task_sequence += 1
         task_id = f"agent{self.task_sequence}"
         current_snapshot = self.snapshots / task_id
@@ -648,8 +654,15 @@ class WorkerPool(WorkerRuntime):
         self.progress.set(task_id, "queued", 0, task.iterations)
         with self._supervision_lock:
             self._watched_tasks[task_id] = entry
-        entry["future"] = self.pool.submit(self._run_worker, self.ctx, entry["cancel"], self.workspaces,
-            task_id, task, session, journal, slot["client"], self.progress)
+        try:
+            entry["future"] = submit(self.pool, self._run_worker, self.ctx, entry["cancel"],
+                self.workspaces, task_id, task, session, journal, slot["client"], self.progress)
+        except BaseException:
+            with self._supervision_lock:
+                self._watched_tasks.pop(task_id, None)
+            self.tasks.pop(task_id)
+            slot["task_id"] = None
+            raise
         entry["future"].add_done_callback(lambda future: self._notify("worker_done", task_id))
         self._checkpoint_board()
         return {"accepted": True, "task_id": task_id, "worker_id": worker_id, "iterations": task.iterations,

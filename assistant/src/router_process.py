@@ -10,6 +10,8 @@ from pathlib import Path
 
 import requests
 
+from swarm_sessions import Sessions
+
 
 def executable(path):
     if not path.is_file() or not os.access(path, os.X_OK):
@@ -32,11 +34,13 @@ def _session_members(sid):
 
 
 class RouterProcess:
+    session_type = Sessions
     native = False
     name = "router"
     host = "127.0.0.1"
 
     def __init__(self, root, config):
+        self.sessions = self.session_type(self)
         self.root = root
         self.models_preset = config
         self.port = int(os.getenv("ASSISTANT_ROUTER_PORT", "8080"))
