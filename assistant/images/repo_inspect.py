@@ -42,7 +42,35 @@ def definition(node):
     return text(name)
 
 
-def syntax(session, op, query, stats, exclude, source_budget):
+# Syntax-only hints. Keep the list conservative and make every omission reversible.
+COMMON_TARGETS = {
+    "python": {"print", "len", "str", "int", "bool", "float", "list", "dict", "set",
+               "tuple", "range", "enumerate", "isinstance", "json.loads", "json.dumps"},
+    "javascript": {"console.log", "console.debug", "JSON.parse", "JSON.stringify"},
+    "c": {"printf", "fprintf", "puts"},
+}
+COMMON_METHODS = {
+    "python": {"append", "extend", "join", "strip", "lower", "upper", "split"},
+    "javascript": {"push", "join", "trim", "toLowerCase", "toUpperCase"},
+}
+
+
+def common_call(lang, target, short):
+    if lang in ("typescript", "tsx"):
+        lang = "javascript"
+    elif lang == "cpp":
+        lang = "c"
+    if target in COMMON_TARGETS.get(lang, ()):
+        return True
+    if target.startswith(("self.", "cls.", "super().", "this.", "super.")):
+        return False
+    return target.endswith("." + short) and short in COMMON_METHODS.get(lang, ())
+
+
+def syntax(session, args, stats, lang, source_budget):
+    op, query = args["operation"], args.get("query", "")
+    exclude = set(args.get("exclude_calls", []))
+    focused = args.get("callee_filter", "focused") == "focused"
     root = session.root
     if root.has_error:
         stats["partial_parses"] += 1
@@ -70,7 +98,8 @@ def syntax(session, op, query, stats, exclude, source_budget):
             matches = (op == "callers" and short == query) or (
                 op == "callees" and scope and scope[-1] == query)
             if matches:
-                if op == "callees" and (target in exclude or short in exclude):
+                if op == "callees" and (target in exclude or short in exclude
+                                        or (focused and common_call(lang, target, short))):
                     stats["filtered"] += 1
                 else:
                     yield [node.start_point.row+1, ".".join(scope) or "<module>", target]
@@ -134,7 +163,6 @@ def preview(data, node, budget):
 
 def scan(path, args, stats, session, budget):
     op, query = args["operation"], args.get("query", "")
-    exclude = set(args.get("exclude_calls", []))
     for p in files(path, stats):
         if session.files_left <= 0 or session.remaining < 0:
             stats["scan_limit"] = True
@@ -182,7 +210,7 @@ def scan(path, args, stats, session, budget):
             if session.root is None:
                 session.root = parser_for(lang).parse(data).root_node
             source_budget = budget - 320 - len(encode(str(p))) if args.get("include_source") else None
-            for row in syntax(session, op, query, stats, exclude, source_budget):
+            for row in syntax(session, args, stats, lang, source_budget):
                 yield [str(p), *row]
 
 
@@ -204,14 +232,15 @@ def inspect_one(args, session, budget):
     rows = []
     result = dict(operation=op, rows=rows, next_offset=None, files=0, skipped=0,
                   partial_parses=0, scan_limit=False)
-    if args.get("exclude_calls"):
+    if op == "callees":
+        result["callee_filter"] = args.get("callee_filter", "focused")
         result["filtered"] = 0
     if op == "read":
         result["path"] = str(path)
     for i, row in enumerate(scan(path, args, result, session, budget)):
         if i < offset:
             continue
-        if len(rows) >= args.get("limit", 20):
+        if len(rows) >= args.get("limit", 50):
             result["next_offset"] = i
             break
         rows.append(row[1:] if op == "read" else row)
@@ -227,13 +256,15 @@ def inspect_one(args, session, budget):
     return result
 
 
-BATCH_BYTES = 9600
+PAGE_BYTES = 8_000
+SOURCE_BYTES = 12_000
+BATCH_BYTES = 24_000
 
 
 def inspect(args):
     session = Scan()
     if args["operation"] != "batch":
-        return inspect_one(args, session, 6400 if args.get("include_source") else 3200)
+        return inspect_one(args, session, SOURCE_BYTES if args.get("include_source") else PAGE_BYTES)
     items = args["operations"]
     if not 1 <= len(items) <= 6:
         return {"error": "Expected 1 to 6 operations"}
@@ -247,4 +278,4 @@ def inspect(args):
 
 
 if __name__ == "__main__":
-    sys.stdout.buffer.write(encode(inspect(json.loads(sys.argv[1]))) + b"\n")
+    sys.stdout.buffer.write(encode(inspect(json.loads(sys.argv[1]))))

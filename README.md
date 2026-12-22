@@ -197,7 +197,7 @@ Rebuild the sandbox image using the Docker command in setup, restart the backend
 | --- | --- |
 | `outline`, `imports` | Declarations with ranges or import statements |
 | `definition`, `references` | Candidate definitions or identifier occurrences for a bare name |
-| `callers`, `callees` | Call sites with scope and target. Optional `exclude_calls` on callees filters exact targets or bare names and reports the filtered count |
+| `callers`, `callees` | Call sites with scope and target. Callees default to focused filtering and report how many calls were hidden |
 | `read` | Numbered lines from a file. Use offset 40 and limit 10 for lines 41–50 |
 | `tree`, `search` | File paths or literal matches with line numbers |
 | `batch` | One to six independent operations in one sandbox invocation, returned in order |
@@ -216,9 +216,13 @@ For example, this retrieves a definition, filters its calls and reads two ranges
 }
 ```
 
-Use workspace-relative paths. Pages default to 20 rows and accept 1–100. Use `next_offset` to continue the same query. With `include_source`, definition rows append an object with `source` and `read_offset`. If the latter is non-null, use it as the offset of a new `read` on that file. Source previews contain whole lines. Use a targeted shell command for very long lines.
+Use `operation: "batch"` with an `operations` array. Set `path`, `query`, `offset` or `limit` on the batch to supply defaults. Each item can override them. Paths always start at the workspace root, including overrides. For compatibility the backend accepts `action` or `op` for `operation`, infers batch from `operations`, and accepts a single operation object or a JSON-encoded array. Conflicting aliases and nested batches are rejected.
 
-Single queries return up to 3,200 bytes, or 6,400 with source. A batch shares 9,600 bytes and passes unused space to later queries. Adjacent lookups of the same file reuse its contents and syntax tree within the call. Invalid arguments reject the batch before execution. A missing file produces an error for that item only. Narrow the path or retry separately if `scan_limit` is true. A call can visit 10,000 files and read 64 MiB. Recursive scans skip links and common generated directories. Content queries skip binary files and files over 2 MiB.
+For `callees`, the default `callee_filter: "focused"` hides common calls such as Python `print`, `len`, `json.loads` and collection methods such as `items.append`. Filtering uses names and can hide user-defined calls. Use `callee_filter: "all"` to disable automatic filtering. Optional `exclude_calls` applies in either mode and accepts exact targets or bare names. The `filtered` count reflects matches skipped during the scan, including any traversal before the requested page.
+
+Use workspace-relative paths. Pages default to 50 rows and accept 1–100. Use `next_offset` to continue the same query. With `include_source`, definition rows append an object with `source` and `read_offset`. If the latter is non-null, use it as the offset of a new `read` on that file. Source previews contain whole lines. Use a targeted shell command for very long lines.
+
+Single queries return up to 8,000 bytes, or 12,000 with source. A batch shares 24,000 bytes and passes unused space to later queries. Inspection JSON gets first use of the sandbox output allowance. Regular shell commands retain the even split between stdout and stderr. Adjacent lookups of the same file reuse its contents and syntax tree within the call. Invalid arguments reject the batch before execution. A missing file produces an error for that item only. Narrow the path or retry separately if `scan_limit` is true. A call can visit 10,000 files and read 64 MiB. Recursive scans skip links and common generated directories. Content queries skip binary files and files over 2 MiB.
 
 Tree-sitter supports Python, JavaScript/JSX, TypeScript/TSX, C and C++. Verify dynamic calls, aliases and overloaded names in source. The inspection helper runs inside the sandbox without importing project code.
 

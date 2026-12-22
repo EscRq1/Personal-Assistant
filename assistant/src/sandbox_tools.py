@@ -205,7 +205,7 @@ def bind_saved_chat(previous_context: str, chat_id: str) -> None:
             _manager.bind_context(previous_context, chat_id)
 
 
-def sandbox_exec(args: dict[str, Any], ctx: ToolContext | None) -> dict[str, Any]:
+def sandbox_exec(args: dict[str, Any], ctx: ToolContext | None, *, repo_output: bool = False) -> dict[str, Any]:
     if not isinstance(args, dict) or set(args) - {"command", "timeout"}:
         return {"error": "invalid_arguments", "message": "Only command and timeout are accepted."}
     
@@ -233,8 +233,15 @@ def sandbox_exec(args: dict[str, Any], ctx: ToolContext | None) -> dict[str, Any
         payload = result.to_dict()
 
 
+        # The inspector returns one bounded JSON document. Give it first use
+        # of the shared allowance. Regular commands keep the even split.
+        remaining = manager.config.model_output_bytes
         for field in ("stdout", "stderr"):
-            payload[field], truncated = cap_text(payload[field], manager.config.model_output_bytes // 2)
+            limit = remaining if repo_output else manager.config.model_output_bytes // 2
+            payload[field], truncated = cap_text(payload[field], limit)
+            if len(payload[field].encode()) > limit:  # too little room for the truncation marker
+                payload[field] = ""
+            remaining -= len(payload[field].encode())
             payload[field + "_truncated"] |= truncated
         return payload
     

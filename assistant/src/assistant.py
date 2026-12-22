@@ -1498,8 +1498,10 @@ class Controller:
             command = repo_command(args)
         except ValueError as exc:
             return {"error": "invalid_arguments", "message": str(exc)}
-        result = self.sandbox_exec(command=command)
-        if result.get("exit_code") == 0 and not result.get("stdout_truncated"):
+        result = execute_sandbox_tool({"command": command}, _execution_context.get(), repo_output=True)
+        if result.get("stdout_truncated"):
+            return {"error": "inspection_truncated", "message": "Retry with fewer operations or a smaller limit."}
+        if result.get("exit_code") == 0:
             try:
                 return json.loads(result["stdout"])
             except (KeyError, ValueError):
