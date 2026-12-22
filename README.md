@@ -188,19 +188,39 @@ The integration includes additional configuration examples under `config/example
 
 ## Repository inspection
 
-Rebuild the sandbox image after this update using the Docker command in setup. Start a new sandbox session so it uses the rebuilt image. The main assistant can call `repo_inspect` on files in its original workspace. Use `swarm_exec` for the combined worker candidate. Workers retain their existing shell tools and do not receive the inspection tool.
+Rebuild the sandbox image using the Docker command in setup, restart the backend and start a fresh sandbox session. Extract uploaded archives before searching. The main assistant explores its original workspace. Use `swarm_exec` for the combined worker candidate. Workers retain their shell tools.
+
+- Use `sandbox_exec` for discovery, regex searches, targeted text reads and history. For example, run `rg --files assistant/src | head -60` or `rg -n 'cancel_event|stop_active_generation' assistant/src/main.py`. Ripgrep respects ignore files by default. Limit output before returning it to the model.
+- Use `repo_inspect` for syntax queries. Keep reading on the main conversation and give workers focused implementation or test assignments with relevant findings.
 
 | Operation | Result |
 | --- | --- |
-| `tree`, `search` | File paths or literal matches with line numbers |
 | `outline`, `imports` | Declarations with ranges or import statements |
 | `definition`, `references` | Candidate definitions or identifier occurrences for a bare name |
-| `callers`, `callees` | Candidate call sites with containing scope and target |
-| `read` | Numbered lines from one file |
+| `callers`, `callees` | Call sites with scope and target. Optional `exclude_calls` on callees filters exact targets or bare names and reports the filtered count |
+| `read` | Numbered lines from a file. Use offset 40 and limit 10 for lines 41–50 |
+| `tree`, `search` | File paths or literal matches with line numbers |
+| `batch` | One to six independent operations in one sandbox invocation, returned in order |
 
-Use a workspace-relative `path` and set `query` for literal and symbol searches. For lines 41–50, use `offset: 40` and `limit: 10`. Pages default to 20 rows with an approximately 3.2 KB output budget. Continue with `next_offset`. Narrow the path if `scan_limit` is true. Scans skip links, common generated directories, binary data and files over 2 MiB. Each scan stops at 10,000 files or 64 MiB of input.
+For example, this retrieves a definition, filters its calls and reads two ranges.
 
-Syntax queries use Tree-sitter for Python, JavaScript/JSX, TypeScript/TSX, C and C++. Results are syntactic candidates. Verify dynamic calls, aliases and overloaded names in source. The helper runs inside the existing sandbox and never imports project code.
+```json
+{
+  "operation": "batch",
+  "operations": [
+    {"operation": "definition", "path": "assistant/src/main.py", "query": "process_query", "include_source": true},
+    {"operation": "callees", "path": "assistant/src/main.py", "query": "process_query", "exclude_calls": ["append", "json.loads"]},
+    {"operation": "read", "path": "assistant/src/main.py", "offset": 40, "limit": 10},
+    {"operation": "read", "path": "assistant/src/assistant.py", "offset": 120, "limit": 8}
+  ]
+}
+```
+
+Use workspace-relative paths. Pages default to 20 rows and accept 1–100. Use `next_offset` to continue the same query. With `include_source`, definition rows append an object with `source` and `read_offset`. If the latter is non-null, use it as the offset of a new `read` on that file. Source previews contain whole lines. Use a targeted shell command for very long lines.
+
+Single queries return up to 3,200 bytes, or 6,400 with source. A batch shares 9,600 bytes and passes unused space to later queries. Adjacent lookups of the same file reuse its contents and syntax tree within the call. Invalid arguments reject the batch before execution. A missing file produces an error for that item only. Narrow the path or retry separately if `scan_limit` is true. A call can visit 10,000 files and read 64 MiB. Recursive scans skip links and common generated directories. Content queries skip binary files and files over 2 MiB.
+
+Tree-sitter supports Python, JavaScript/JSX, TypeScript/TSX, C and C++. Verify dynamic calls, aliases and overloaded names in source. The inspection helper runs inside the sandbox without importing project code.
 
 ## Batch dispatch
 

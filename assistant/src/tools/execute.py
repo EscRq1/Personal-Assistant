@@ -102,6 +102,7 @@ def execute_tool(
             result,
             ensure_ascii=False,
             default=str,
+            separators=(",", ":") if name == "repo_inspect" else None,
         )
 
     except Exception as exc:

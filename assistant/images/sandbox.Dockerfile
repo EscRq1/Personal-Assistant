@@ -2,7 +2,7 @@
 FROM python:3.12-slim-bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    bash git grep findutils coreutils sed diffutils patch procps passwd \
+    bash git grep ripgrep findutils coreutils sed diffutils patch procps passwd \
     build-essential cmake ninja-build pkg-config gdb binutils \
     curl ca-certificates xz-utils \
     libfontconfig1 libfreetype6 libgraphite2-3 libharfbuzz0b \
