@@ -2005,6 +2005,8 @@ class ExecutionContext:
                     stage[name] = value[name]
             if isinstance(value.get("agents"), dict):
                 stage["agents"] = deepcopy(value["agents"])
+            if isinstance(value.get("telemetry"), dict):
+                stage["telemetry"] = deepcopy(value["telemetry"])
 
         with self._stage_lock:
             if stage == self._backend_stage:

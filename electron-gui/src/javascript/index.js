@@ -857,6 +857,14 @@ async function sendMessage() {
     let assistantTextElement = null;
     let thinkingBubble = null;
     let workingBubble = null;
+    let swarmGraph = null;
+
+    function ensureSwarmGraph() {
+        if (swarmGraph) return swarmGraph;
+        if (!window.SwarmGraph) return null;
+        swarmGraph = window.SwarmGraph.create(ensureWorkingBubble().bubble.parentElement);
+        return swarmGraph;
+    }
 
     function ensureWorkingBubble() {
         if (workingBubble) return workingBubble;
@@ -961,9 +969,20 @@ async function sendMessage() {
                     const tool =
                         typeof stage.tool === "string" ? stage.tool.trim() : "";
 
+                    const hasSwarmState = stage.agents && typeof stage.agents === "object" &&
+                        !Array.isArray(stage.agents) && Object.keys(stage.agents).length > 0;
+                    if (hasSwarmState) {
+                        const graph = ensureSwarmGraph();
+                        if (graph) graph.update(stage);
+                    }
+
                     const bubble = ensureThinkingBubble();
                     bubble.setStage(summary, tool);
-                    bubble.appendStage(summary, tool);
+                    // The graph owns repetitive workers_status updates. Keep the
+                    // final batch summary, but do not append every heartbeat.
+                    const isSwarmHeartbeat = hasSwarmState && tool === "workers_status" &&
+                        stage.done !== true;
+                    if (!isSwarmHeartbeat) bubble.appendStage(summary, tool);
                 }
 
                 if (Array.isArray(packet.sandbox_files)) {
@@ -1036,6 +1055,7 @@ async function sendMessage() {
 
         // Also removes it if the stream ended without producing a token.
         if (thinkingBubble) thinkingBubble.finish();
+        if (swarmGraph) swarmGraph.finish();
         if (workingBubble) workingBubble.stop();
         loading.remove();
         finishGeneration(generationId);
@@ -1066,6 +1086,7 @@ async function sendMessage() {
         flushAssistantRender();
         if (workingBubble) workingBubble.stop();
         if (thinkingBubble) thinkingBubble.finish();
+        if (swarmGraph) swarmGraph.finish();
 
         if (
             !requestAccepted &&

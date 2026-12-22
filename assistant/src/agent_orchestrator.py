@@ -22,6 +22,7 @@ from worker_chat import BRIEF, CHAT_TOOL
 from agent_protocol import TASK_SCHEMA
 from agent_protocol import assignment, workspace_path
 from agent_runtime import WorkerRuntime, BatchCancellation, ProgressReporter, active_batch
+from swarm_telemetry import SwarmTelemetry
 from agent_workspace import checkpoint, copy_snapshot, manifest, merge_snapshot
 from sandbox.session import SessionState
 
@@ -99,7 +100,19 @@ class WorkerPool(WorkerRuntime):
         self._supervision_lock = threading.RLock()
         self._watched_tasks = {}
         self._completed_durations = []
-        progress = ProgressReporter(ctx, batch_id, on_event=self._notify)
+        progress = None
+        telemetry = None
+
+        def telemetry_changed():
+            # The callback can run before progress is assigned during startup.
+            if progress is not None:
+                progress.emit()
+
+        telemetry = SwarmTelemetry(ctx, batch_id)
+        progress = ProgressReporter(ctx, batch_id, on_event=self._notify, telemetry=telemetry)
+        telemetry.on_change = telemetry_changed
+        self.telemetry = telemetry
+        self.chat.on_change = telemetry.message
         cancel = BatchCancellation(ctx.cancel_event)
         workspaces = None
         self.workspaces = None
