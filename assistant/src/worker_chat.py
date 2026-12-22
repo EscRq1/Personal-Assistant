@@ -32,8 +32,9 @@ CHAT_TOOL = tool(
 
 
 class WorkerChat:
-    def __init__(self):
+    def __init__(self, on_change=None):
         self.lock = threading.Lock()
+        self.on_change = on_change
         self.journal = None
         self.active = {}
         self.inbox = {}
@@ -52,6 +53,14 @@ class WorkerChat:
         if self.journal is not None:
             checkpoint(self.journal / "peer_messages.json", self.log)
 
+    def _changed(self, message):
+        if self.on_change is not None:
+            try:
+                self.on_change(message.copy())
+            except Exception:
+                # A UI telemetry failure must not affect peer messaging.
+                pass
+
     def close(self, name):
         with self.lock:
             self.active.pop(name, None)
@@ -60,6 +69,7 @@ class WorkerChat:
             if pending:
                 for msg in pending:
                     msg["delivery"] = "undelivered"
+                    self._changed(msg)
                 self._save()
 
     def receive(self, name):
@@ -81,6 +91,7 @@ class WorkerChat:
                 self.inbox[name] = []
                 for msg in data["messages"]:
                     msg["delivery"] = "presented"
+                    self._changed(msg)
                 self._save()
             return data
 
@@ -125,6 +136,7 @@ class WorkerChat:
             self.inbox[target].append(msg)
             self.sent[sender] += 1
             self._save()
+            self._changed(msg)
             return {"queued": True, "id": msg["id"], "to": target}
 
     def summary(self):

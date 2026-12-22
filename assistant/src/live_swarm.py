@@ -65,6 +65,8 @@ class LiveSwarm(WorkerPool):
         self.result = None
         self.ctx = ctx
         self.thread = threading.Thread(target=self._serve, name="live-swarm", daemon=True)
+        self._control_lock = threading.Lock()
+        self._control_sequence = 0
 
     def start(self):
         self.resources.select_model(self.config.shared_model.alias)
@@ -198,16 +200,44 @@ class LiveSwarm(WorkerPool):
         return board
 
     def command(self, name, args):
+        # Only real control tools belong in the dashboard history. Snapshot and
+        # journal commands are internal synchronization, not model tool calls.
+        telemetry = getattr(self, "telemetry", None)
+        call = None
+        if telemetry is not None and name in CONTROL_NAMES:
+            with self._control_lock:
+                self._control_sequence += 1
+                sequence = self._control_sequence
+            call = {"id": f"orchestrator-control-{sequence}",
+                    "function": {"name": name, "arguments": json.dumps(args, default=str)}}
+            try:
+                telemetry.tool_start("orchestrator", call, args)
+            except Exception:
+                call = None
+
         future = Future()
-        self.commands.put((name, args, future))
-        while not future.done():
-            if self.ended.wait(0.02) and not future.done():
-                return {"session_ended": True, "result": self.result}
-        value = future.result()
-        if name == "finish_swarm" and value.get("accepted"):
-            self.thread.join()
-            return self.result
-        return value
+        value = None
+        error = None
+        try:
+            self.commands.put((name, args, future))
+            while not future.done():
+                if self.ended.wait(0.02) and not future.done():
+                    value = {"session_ended": True, "result": self.result}
+                    return value
+            value = future.result()
+            if name == "finish_swarm" and value.get("accepted"):
+                self.thread.join()
+                value = self.result
+            return value
+        except Exception as exc:
+            error = exc
+            raise
+        finally:
+            if call is not None:
+                try:
+                    telemetry.tool_finish("orchestrator", call, value, error)
+                except Exception:
+                    pass
 
     def _wait_events(self, seconds):
         # Let /append wake waits without cancelling unaffected workers.

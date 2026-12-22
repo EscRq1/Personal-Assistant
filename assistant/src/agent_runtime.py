@@ -33,9 +33,14 @@ PROGRESS_SCHEMA = {
 
 class ProgressReporter:
     """One aggregate heartbeat so concurrent agents do not hide each other's state."""
-    def __init__(self, ctx, batch_id, on_event=None):
+    def __init__(self, ctx, batch_id, on_event=None, telemetry=None):
         self.ctx, self.batch_id = ctx, batch_id
+        self.telemetry = telemetry
+        self._published_telemetry_revision = -1
+        self._emission_sequence = 0
+        self._published_sequence = 0
         self.lock = threading.RLock()
+        self._publish_lock = threading.Lock()
         self.states = {}
         self.done = False
         self.status = "running"
@@ -50,7 +55,7 @@ class ProgressReporter:
                 "tool_calls": 0, "summary": "", "next_step": "", "last_tool": "", "stream_events": 0})
             state.update(phase=phase, used=used, allocated=allocated, activity=now,
                          phase_started=now, done=False, status="running")
-            self.emit()
+        self.emit()
 
     def finish(self, name, status, used, allocated, done=True, *, overwrite=False):
         with self.lock:
@@ -61,13 +66,13 @@ class ProgressReporter:
                 "tool_calls": 0, "summary": "", "next_step": "", "last_tool": "", "stream_events": 0})
             state.update(phase=status, used=used, allocated=allocated, activity=now,
                          phase_started=now, done=done, status=status)
-            self.emit()
+        self.emit()
 
     def finish_batch(self, status, done=True, summary=None):
         with self.lock:
             self.done, self.status = done, status
-            self.emit(summary or ("Workers stopped; returning results to assistant" if done else
-                      "Worker cleanup failed; backend restart required"))
+        self.emit(summary or ("Workers stopped; returning results to assistant" if done else
+                  "Worker cleanup failed; backend restart required"))
 
     def activity(self, name):
         with self.lock:
@@ -84,7 +89,7 @@ class ProgressReporter:
                 state["last_tool"] = summary[:2000]
             else:
                 state.update(summary=summary[:2000], next_step=next_step[:2000])
-            self.emit()
+        self.emit()
         if needs_attention and self.on_event:
             self.on_event("worker_attention", name)
 
@@ -110,7 +115,13 @@ class ProgressReporter:
                 "progress_version": state["last_progress"]}
 
     def emit(self, summary=None):
+        # Build a consistent state snapshot, then publish without holding the
+        # reporter or telemetry locks. Mailbox callbacks run while WorkerChat's
+        # lock is held, so retaining either lock here could deadlock a worker.
         with self.lock:
+            self._emission_sequence += 1
+            sequence = self._emission_sequence
+
             def describe(name, state):
                 phase = state["phase"]
                 if name == "orchestrator":
@@ -124,11 +135,23 @@ class ProgressReporter:
             agents = {name: {"phase": s["phase"], "status": s["status"], "done": s["done"],
                              "iterations_used": s["used"], "iterations_allocated": s["allocated"]}
                       for name, s in sorted(self.states.items())}
-            # Hold the reporter lock through queue publication. Otherwise a stale
-            # heartbeat could overtake a worker's done=True event.
-            self.ctx.backend_stage = {"tool": "workers_status", "batch_id": self.batch_id,
+            stage = {"tool": "workers_status", "batch_id": self.batch_id,
                 "summary": summary or "Preparing delegation batch " + self.batch_id[:8],
                 "done": self.done, "status": self.status, "agents": agents}
+
+        telemetry = self.telemetry.snapshot() if self.telemetry is not None else None
+        with self._publish_lock:
+            with self.lock:
+                # A slower heartbeat must not overwrite a newer terminal or
+                # telemetry update. The newest emission publishes the state.
+                if sequence < self._published_sequence:
+                    return
+                self._published_sequence = sequence
+                if (telemetry is not None and
+                        telemetry["revision"] != self._published_telemetry_revision):
+                    stage["telemetry"] = telemetry
+                    self._published_telemetry_revision = telemetry["revision"]
+            self.ctx.backend_stage = stage
 
 
 @contextmanager
@@ -186,6 +209,7 @@ class WorkerRuntime:
                  workspace_factory=AgentWorkspaces, manager=None):
         self.config, self.resources = config, resources
         self.chat = WorkerChat()
+        self.telemetry = None
         self.client_factory = client_factory or partial(SharedModelClient, router=getattr(resources, "router", None))
         self.workspace_factory, self.manager = workspace_factory, manager
 
@@ -217,7 +241,20 @@ class WorkerRuntime:
             result.update(status=status, stop_reason=reason)
             result["blockers"].append(message)
 
+        def start_tool(call):
+            if progress.telemetry is None:
+                return
+            function = call.get("function") or {}
+            try:
+                arguments = json.loads(function.get("arguments", "{}"))
+            except (TypeError, ValueError):
+                arguments = function.get("arguments", {})
+            progress.telemetry.tool_start(name, call, arguments)
+
         def record_tool(call, value):
+            if progress.telemetry is not None:
+                function = call.get("function") or {}
+                progress.telemetry.tool_finish(name, call, value)
             encoded = json.dumps(value, ensure_ascii=False)
             if len(encoded) > 16000:
                 encoded = json.dumps({"truncated": True, "output": encoded[:15000]})
@@ -300,10 +337,12 @@ class WorkerRuntime:
                         break
                     if len(calls) != 1:
                         for call in calls:
+                            start_tool(call)
                             record_tool(call, {"error": "Call exactly one action tool OR finish_task per round; no calls executed."})
                         continue
                     call = calls[0]
                     function = call.get("function") or {}
+                    start_tool(call)
                     if function.get("name") == "finish_task":
                         try:
                             arguments = json.loads(function.get("arguments", "{}"))
