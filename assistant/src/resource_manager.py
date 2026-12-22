@@ -498,55 +498,22 @@ class ResourceManager:
             if cancel.is_set():
                 raise InterruptedError("Shared delegation cancelled")
             self.acquire(GPUResource.ASSISTANT, cancel=cancel)
-            # Strata resolves the profile alias to its server model ID during load.
-            model_id = self.router.payload({"model": alias})["model"] if self.router else alias
-            with requests.Session() as http:
-                http.trust_env = False
-                with http.get(self.router_url + "/props", params={"model": model_id}, timeout=10) as response:
-                    response.raise_for_status()
-                    props = response.json()
-                actual = props.get("total_slots")
-                if type(actual) is not int or actual < required_slots:
-                    raise RuntimeError(f"Assistant exposes {actual!r} slots. Configure at least {required_slots} "
-                                       "in the active engine profile or reduce worker count in agents.json")
-                slots = self._shared_slots(http, model_id, 10)
-                if len(slots) < required_slots or any(item.get("is_processing") is not False for item in slots):
-                    raise RuntimeError("Shared assistant slots must be observable and idle before delegation")
-                self._shared_agents_active = True
-                self.lock.release()
+            sessions = self.router.sessions
+            sessions.open(alias, required_slots, cancel)
+            self._shared_agents_active = True
+        try:
+            yield sessions
+        finally:
+            with self.lock:
                 try:
-                    yield
+                    sessions.close(drain_timeout)
+                except BaseException:
+                    self._agent_cleanup_failed = True
+                    raise
                 finally:
-                    self.lock.acquire()
-                    try:
-                        deadline = time.monotonic() + drain_timeout
-                        while True:
-                            remaining = deadline - time.monotonic()
-                            slots = self._shared_slots(http, model_id, max(0.1, min(5, remaining)))
-                            if len(slots) >= required_slots and all(
-                                    item.get("is_processing") is False for item in slots):
-                                break
-                            if remaining <= 0:
-                                raise TimeoutError("Shared inference slots did not drain; restart the backend/router")
-                            time.sleep(min(0.05, max(0, remaining)))
-                    except BaseException:
-                        self._agent_cleanup_failed = True
-                        raise
-                    finally:
-                        self._shared_agents_active = False
-                        self.current_owner = (GPUResource.OBSERVER if self.assistant_model == self.observer_model
-                                  else GPUResource.ASSISTANT)
-
-    def _shared_slots(self, http, alias, timeout):
-        with http.get(self.router_url + "/slots", params={"model": alias}, timeout=timeout) as response:
-            response.raise_for_status()
-            value = response.json()
-        if isinstance(value, dict):
-            value = value.get("slots", value.get("data"))
-        if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
-            raise RuntimeError("Unexpected shared /slots response; enable slot monitoring in the active engine")
-        return value
-
+                    self._shared_agents_active = False
+                    self.current_owner = (GPUResource.OBSERVER if self.assistant_model == self.observer_model
+                                          else GPUResource.ASSISTANT)
 
 
 resource_manager = ResourceManager()

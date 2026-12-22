@@ -4,6 +4,7 @@ from .desktop_tools import DESKTOP_TOOL_SCHEMAS
 from user_approvals import ASK_DESKTOP_SCHEMA, ASK_WEB_SCHEMA, ASK_MEMORY_SCHEMA
 from package_requests import REQUEST_PACKAGE_SCHEMA
 from sandbox_tools import SANDBOX_EXEC_SCHEMA, SANDBOX_INSTALL_SCHEMA
+from repo_tool import REPO_SCHEMA
 
 SUMMARY_PROMPT = {
         "summary": {
@@ -14,6 +15,7 @@ SUMMARY_PROMPT = {
 
 
 TOOLS = [
+    REPO_SCHEMA,
     SANDBOX_EXEC_SCHEMA,
     SANDBOX_INSTALL_SCHEMA,
     ASK_DESKTOP_SCHEMA,

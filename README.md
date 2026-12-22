@@ -186,9 +186,56 @@ With the multi-engine backend installed, use any engine flag with the following 
 
 The integration includes additional configuration examples under `config/examples/` and a lifecycle guide in `docs/Inference_Engines.md`.
 
+## Repository inspection
+
+Rebuild the sandbox image after this update using the Docker command in setup. Start a new sandbox session so it uses the rebuilt image. The main assistant can call `repo_inspect` on files in its original workspace. Use `swarm_exec` for the combined worker candidate. Workers retain their existing shell tools and do not receive the inspection tool.
+
+| Operation | Result |
+| --- | --- |
+| `tree`, `search` | File paths or literal matches with line numbers |
+| `outline`, `imports` | Declarations with ranges or import statements |
+| `definition`, `references` | Candidate definitions or identifier occurrences for a bare name |
+| `callers`, `callees` | Candidate call sites with containing scope and target |
+| `read` | Numbered lines from one file |
+
+Use a workspace-relative `path` and set `query` for literal and symbol searches. For lines 41–50, use `offset: 40` and `limit: 10`. Pages default to 20 rows with an approximately 3.2 KB output budget. Continue with `next_offset`. Narrow the path if `scan_limit` is true. Scans skip links, common generated directories, binary data and files over 2 MiB. Each scan stops at 10,000 files or 64 MiB of input.
+
+Syntax queries use Tree-sitter for Python, JavaScript/JSX, TypeScript/TSX, C and C++. Results are syntactic candidates. Verify dynamic calls, aliases and overloaded names in source. The helper runs inside the existing sandbox and never imports project code.
+
+## Batch dispatch
+
+For read-heavy analysis, the main assistant traces the repository first. For independent writing or testing, it can submit several tasks in one `delegate_workers` call.
+
+```json
+{
+  "shared_context": "Use Python 3.12. The public parser API is parse(text) and raises ValueError for invalid input.",
+  "assignments": [
+    {"task": "Write parser edge-case tests in tests/test_parser.py.", "iterations": 8},
+    {"task": "Document the parser input format in docs/parser.md.", "iterations": 5}
+  ]
+}
+```
+
+Each item also accepts `worker_id`, `source_task`, `acceptance`, `preflight` and `resume_from`. Omit worker IDs for automatic placement. The scheduler validates assignments, available slots and task limits and acquires all leases before launching work. Ordinary assignments share one frozen candidate snapshot and manifest. Each gets its own writable workspace. A startup failure after some launches returns accepted IDs and zero-based `unstarted_indices`. Retry only unstarted work. Single-task `delegate_worker` still works.
+
+Batching saves assistant round trips. Worker prompts still require prefill, so keep assignments short and avoid simultaneous large reads.
+
+## Worker communication
+
+Both dispatch tools accept an optional `shared_context` of up to 6,000 characters. Each new worker in that call receives the briefing once. Other workers see updates to the active task list, including a 320-character preview of each assignment. A worker can request a longer description using `peer_assignment(task_id)`. Keep private information out of task text and peer messages.
+
+Direct messages use task IDs like `agent2`. A replacement on the same slot gets a new ID and cannot inherit pending messages. For example, the API worker can call `ask_worker(task_id="agent2", question="Which field do the tests expect?")`. The recipient sees the question on its next model round and can call `reply_worker(question_id=1, answer="Use user_id.")`. Each tool call consumes one normal worker round. Workers continue independently and never block on an answer.
+
+- Each task can send eight questions and replies combined. Each message allows 640 characters. A recipient can have four queued messages. Only the intended recipient may reply to a question, once.
+- Only the recipient gets message text automatically. The main assistant sees recent IDs, endpoints and delivery state on the board. It can call `worker_messages` with optional `task_id` and `after` filters, following `next_after` for six-message pages.
+- A message marked `presented` was included in the recipient's round preparation. This does not guarantee a model response. A task that finishes or is interrupted before another round leaves queued messages marked `undelivered`. Messages never restart a task.
+- The published swarm folder includes `orchestrator/peer_messages.json` if messages were sent. The log contains explicit exchanges. No extra inference calls, shared writable workspaces or cross-worker transcript access are introduced.
+
 ## Workers, memory and cancellation
 
-The default worker configuration reserves nine slots for one main conversation and up to eight workers. The backend checks `/props` and `/slots` before delegation. If ordinary chat works but delegation fails, compare the observed slot count with `shared_model.slots` in `agents.json`.
+Logical slot 0 belongs to the main conversation. The default `agents.json` allows up to eight workers. A four-slot model can run three of those workers without changing the file. One-slot models can still chat. Set `max_agents` to lower the worker limit and keep each worker ID unique and below `shared_model.slots`. The `workers_status` board lists the engine capacity and leased worker IDs under `sessions`.
+
+The router owns slot discovery, request routing and drain checks. The [engine guide](docs/Inference_Engines.md) explains when dynamic context allocation is available.
 
 | Event | Runtime behaviour |
 | --- | --- |

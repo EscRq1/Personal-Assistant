@@ -1140,6 +1140,7 @@ function createThinkingBubble(parent) {
         ["memory_call",     "../../assets/brain-solid-full.svg"],
         ["search_current_chat",     "../../assets/brain-solid-full.svg"],
         ["get_chat_turn",     "../../assets/file-pen-solid-full.svg"],
+        ["repo_inspect",    "../../assets/gears-solid-full.svg"],
         ["sandbox_exec",    "../../assets/gears-solid-full.svg"],
         ["sandbox_install", "../../assets/cubes-solid-full.svg"],
         ["write_notebook",  "../../assets/file-pen-solid-full.svg"],

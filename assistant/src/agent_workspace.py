@@ -164,7 +164,7 @@ class AgentWorkspaces:
             copy_snapshot(self.parent.workspace, self.original, manager.config, cancel)
         self.before = manifest(self.original)
 
-    def fork(self, name, resume_from=None, *, source=None):
+    def fork(self, name, resume_from=None, *, source=None, source_manifest=None):
         manager = self.manager
         custom_source = source is not None
         source = source if custom_source else self.original
@@ -196,7 +196,8 @@ class AgentWorkspaces:
             journal = self.root / name
             journal.mkdir(mode=0o700)
             if custom_source:
-                self.baselines[name] = manifest(source)
+                # A dispatch group shares one immutable source. Reuse its hashes.
+                self.baselines[name] = manifest(source) if source_manifest is None else source_manifest
             if prior is not None:
                 checkpoint(journal / "continuation.json", {
                     "resume_from": resume_from, "prior_status": prior.get("status"),

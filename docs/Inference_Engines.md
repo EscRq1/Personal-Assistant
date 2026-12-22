@@ -42,7 +42,7 @@ Every catalog needs a lowercase `observer` alias. The first other alias becomes 
 
 ### llama.cpp
 
-Keep your existing `models.ini`, including the `[observer]` section. The app starts `build/bin/llama-server` with the preset and a one-model limit. It uses the [llama.cpp model management API](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md). For the shipped worker configuration, expose at least nine slots with slot monitoring enabled. The original four-GPU visibility default remains. Use `LLAMA_CUDA_VISIBLE_DEVICES` to change it.
+Keep your existing `models.ini`, including the `[observer]` section. The app starts `build/bin/llama-server` with the preset and a one-model limit. It uses the [llama.cpp model management API](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md). Enable slot monitoring and expose nine slots to run all eight workers. The original four-GPU visibility default remains. Use `LLAMA_CUDA_VISIBLE_DEVICES` to change it.
 
 ### Strata
 
@@ -84,7 +84,19 @@ For a machine with three RTX 5060 Ti cards and an RTX 3060, start with the three
 - `ResourceManager.acquire()` serializes changes of GPU owner and consults the server about loaded models. The inference engine is released before Jina starts. Native control requests allow up to 600 seconds by default, adjustable with `ASSISTANT_LOAD_TIMEOUT`. The new engines inherit CUDA visibility unless their own `STRATA_CUDA_VISIBLE_DEVICES` or `BASALT_CUDA_VISIBLE_DEVICES` is set. Check native profile environment overrides too.
 - `RouterProcess` starts a dedicated session whose leader PID equals its PGID. Graceful shutdown sends TERM and escalates to KILL if needed. On Linux, it checks for surviving processes in the same session, including workers in separate groups. Both [Strata](https://github.com/Niko1221/Strata/blob/eb6613fa60b2cf8ce565bd240950988ff67baf22/terminal/serve/lifeline.py) and [Basalt](https://github.com/jesdga95/basalt/blob/2b42b327e67deb95cd03e1c3a9a112e4c1fcfd3c/serve/engine/lifeline.py) have their own child-lifetime handling. A separately daemonized server is outside this ownership model.
 - During decode, Stop shuts down the response socket. With no workers, the new engines also have to report idle slots to keep the process. A stuck request or prefill abort triggers process recovery and reloads the active alias. A cancelled native cold load ends the owned process and leaves loading to the next request. Appended prompts keep the existing update and restart flow.
-- Workers share one resident model. The lease reads `/props` and `/slots` and refuses undersized pools. The default `agents.json` needs nine slots. Strata and Basalt choose their own physical slots. An interrupted worker waits for the whole pool to drain before replacement. A busy sibling can therefore delay replacement or leave that worker unavailable until the session ends. Ordinary chat remains usable with one slot.
+- Workers share one resident model. A swarm needs at least two observable, idle slots. The router reads `/props` and `/slots` and limits the eligible workers by the available IDs and `max_agents`. Chat works independently of swarm admission.
+
+## Session allocation
+
+The assistant owns logical slot 0. Each dispatch holds a positive slot through workspace preparation, inference and tool calls. Finishing a task returns its reservation even if its report awaits collection. On interruption, the client must also pass a drain check before reuse. A failed final drain blocks model switching until recovery.
+
+| Adapter | Request mapping | Interrupted worker |
+| --- | --- | --- |
+| llama.cpp | Explicit `id_slot` for main and workers | Check that slot |
+| Basalt and standard Strata | Leave physical scheduling to the server | Wait for the entire pool to drain |
+| Strata with the Nano pool extension | Send `nano_worker` on workers and `nano_reserved` on main requests | Wait for the entire pool to drain |
+
+Only Strata checks for a positive `nano_worker_ctx` on `/health`. The extension supplies the worker size. Each new main request gets a budget of `max_context - active_workers * nano_worker_ctx`. Admission keeps 4,096 tokens above the last reported main usage. A larger future prompt can still exceed the remaining budget. No live stream is resized. The worker's configured `context_size` is a history trimming hint. Other engines retain their native context policies. No alias flag or changes to model weights are required.
 
 ## Verification
 

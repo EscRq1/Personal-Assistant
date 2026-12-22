@@ -11,12 +11,14 @@ import logging
 import threading
 import time
 import uuid
+from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor, wait
 from copy import deepcopy
 from dataclasses import asdict
 from collections import deque
 from statistics import median
 
+from worker_chat import BRIEF, CHAT_TOOL
 from agent_protocol import TASK_SCHEMA
 from agent_protocol import assignment, workspace_path
 from agent_runtime import WorkerRuntime, BatchCancellation, ProgressReporter, active_batch
@@ -34,17 +36,21 @@ def worker_control_tools(config):
 
     task = deepcopy(TASK_SCHEMA)
     task["properties"]["iterations"]["maximum"] = config.max_iterations
+    batch_item = deepcopy(task)
+    batch_item["properties"].update(worker_id={"type": "string"}, source_task={"type": "string"})
     return [
-        function("delegate_worker", "Start ONE assisting model on a background assignment and return immediately "
-                 "so you can continue your own work with your current conversation and tools. Use one helper "
-                 "for tests, review, documentation or local analysis while you implement another module or "
-                 "use the desktop; a large decomposable task is not required. Add helpers when useful, or "
-                 "delegate most implementation and focus entirely on coordinating a large task. No separate "
-                 "orchestrator takes over. After dispatch, you can do independent work instead of immediately waiting. "
-                 "Give the helper a goal, relevant files/context, expected output/checks and allowed edit scope; "
-                 "it sees a workspace snapshot, not this conversation or later edits. Choose explicit iterations. "
-                 "Default source is the current candidate; source_task continues a finished helper's saved branch.", {
+        deepcopy(CHAT_TOOL),
+        function("delegate_workers", "Dispatch independent work in ONE call. Use disjoint edit scopes. "
+                 "Each item has task and iterations, optionally worker_id or a finished source_task. "
+                 "Omit worker_id for automatic placement. Check accepted task IDs before retrying.", {
+                     "shared_context": BRIEF,
+                     "assignments": {"type": "array", "items": batch_item, "minItems": 1,
+                                     "maxItems": max(1, min(config.max_agents, len(config.workers)))}},
+                 ("assignments",)),
+        function("delegate_worker", "Start one background task. Give a goal, edit boundaries and checks. "
+                 "Use delegate_workers for multiple assignments. Default source is the current candidate.", {
                      "worker_id": {"type": "string", "description": "worker1, worker2, etc.; omit for any idle worker"},
+                     "shared_context": BRIEF,
                      "assignment": task,
                      "source_task": {"type": "string", "description": "Optional finished task ID, e.g. agent1"}},
                  ("assignment",)),
@@ -115,7 +121,6 @@ class WorkerPool(WorkerRuntime):
         self.pool = None
         self._closing = False
         self.integration = None
-        worker_count = min(self.config.max_agents, len(self.config.workers))
         self.session_report = {"status": "partial", "result": "", "artifacts": [],
                                "blockers": [], "next_step": ""}
         self.assistant_messages = []
@@ -168,8 +173,11 @@ class WorkerPool(WorkerRuntime):
         watcher.start()
         try:
             lease = self.resources.shared_agent_batch(self.config.shared_model.alias,
-                self.config.shared_model.slots, self.config.shared_model.drain_timeout, cancel)
-            with lease:
+                2, self.config.shared_model.drain_timeout, cancel)
+            with lease as sessions:
+                self.sessions = sessions
+                workers = sessions.workers(self.config.workers, self.config.max_agents)
+                worker_count = len(workers)
                 shared_ready = True
                 try:
                     if cancel.is_set():
@@ -177,14 +185,15 @@ class WorkerPool(WorkerRuntime):
                     workspaces = self.workspace_factory(self.manager or get_manager(), context_id, batch_id, cancel)
                     self.workspaces = workspaces
                     self.integration, self.journal = workspaces.fork("orchestrator")
+                    self.chat.journal = self.journal
                     self.snapshots = workspaces.root / "dispatch-snapshots"
                     self.snapshots.mkdir(mode=0o700)
                     checkpoint(self.journal / "session.json", {
                         "model": self.config.shared_model.alias,
-                        "worker_slots": [spec.slot for spec in self.config.workers[:worker_count]],
+                        "worker_slots": [spec.slot for spec in workers],
                         "task_limit": self.config.orchestrator.max_tasks,
                         "batch_timeout": self.config.batch_timeout})
-                    for index, spec in enumerate(self.config.workers[:worker_count], 1):
+                    for index, spec in enumerate(workers, 1):
                         folder = self.journal / "clients" / f"worker{index}"
                         folder.mkdir(parents=True, mode=0o700)
                         client = self.client_factory(self.config, spec, folder / "client.log",
@@ -408,7 +417,6 @@ class WorkerPool(WorkerRuntime):
         if decision == "interrupt":
             # Existing cancellation, drain, export and slot-recovery path.
             return self._interrupt({"task_id": task_id, "reason": reason.strip()})
-        self._checkpoint_board()
         return {"accepted": True, "task_id": task_id, "decision": decision,
                 "recheck_seconds": seconds}
 
@@ -466,6 +474,7 @@ class WorkerPool(WorkerRuntime):
                 if review:
                     review["pending"] = False
             item["cancel"].set()
+            self.chat.close(task_id)
             self.slots[item["worker_id"]]["client"].close()
             wait([item["future"]], timeout=max(0, self.config.orchestrator.interrupt_timeout))
             self._harvest()
@@ -540,7 +549,7 @@ class WorkerPool(WorkerRuntime):
                 "verification_status": result.get("verification_status"),
                 "iterations": result.get("iterations"), "snapshot_complete": result.get("snapshot_complete")}
 
-        return {"batch_budget": self._budget(),
+        return {"peer_messages": self.chat.summary(), "batch_budget": self._budget(), "sessions": self.sessions.status(),
             "waiting_for_approval": [name for name, item in self.tasks.items()
                 if item.get("result") is None and self.progress.snapshot(name).get("phase") == "waiting_for_approval"],
             "workers": {name: {"slot": slot["client"].spec.slot,
@@ -569,44 +578,99 @@ class WorkerPool(WorkerRuntime):
             checkpoint(self.journal / "scheduler.json", self._board(detailed=True))
 
     def _dispatch(self, arguments):
-        if set(arguments) - {"worker_id", "assignment", "source_task"}:
+        if set(arguments) - {"worker_id", "assignment", "source_task", "shared_context"}:
             raise ValueError("Unknown delegate_worker arguments")
+        return self._dispatch_group([arguments], arguments.get("shared_context", ""))["accepted"][0]
+
+    def _dispatch_many(self, arguments):
+        items = arguments.get("assignments")
+        if (set(arguments) - {"assignments", "shared_context"} or not isinstance(items, list)
+                or not 1 <= len(items) <= min(self.config.max_agents, len(self.config.workers))):
+            raise ValueError("Provide a nonempty assignments list within the configured worker limit")
+        requests = []
+        for item in items:
+            if not isinstance(item, dict):
+                raise ValueError("Each assignment must be an object")
+            spec = dict(item)
+            requests.append({"worker_id": spec.pop("worker_id", None),
+                             "source_task": spec.pop("source_task", None), "assignment": spec})
+        return self._dispatch_group(requests, arguments.get("shared_context", ""))
+
+    def _dispatch_group(self, requests, brief):
+        """Preflight all items on the command thread, then submit without waiting for generations."""
         self._harvest()
-        if len(self.tasks) >= self.config.orchestrator.max_tasks:
-            raise ValueError("Operator task budget exhausted; integrate useful results and report partial")
-        task = assignment(arguments.get("assignment"), self.config.max_iterations, self.config.default_iterations)
-        worker_id = arguments.get("worker_id")
-        if worker_id is None:
-            worker_id = next((name for name, slot in self.slots.items()
-                              if slot["task_id"] is None and not slot.get("unavailable")), None)
-        if worker_id not in self.slots:
-            raise ValueError("No matching idle worker; inspect workers_status")
-        slot = self.slots[worker_id]
-        if slot.get("unavailable"):
-            raise ValueError("Selected worker client failed; assign a healthy idle worker")
-        if slot["task_id"] is not None:
-            raise ValueError("Selected worker is busy; use another idle worker")
-        source_task = arguments.get("source_task")
-        prior = None
-        if source_task is not None:
-            if task.resume_from:
-                raise ValueError("Choose source_task or resume_from")
-            prior = self._finished(source_task)
-            if not prior["result"].get("snapshot_complete"):
-                raise ValueError("Source task has no complete saved snapshot")
-        self.task_sequence += 1
-        task_id = f"agent{self.task_sequence}"
-        current_snapshot = self.snapshots / task_id
+        if not isinstance(brief, str) or len(brief) > 6000:
+            raise ValueError("shared_context must be text of at most 6000 characters")
+        if len(self.tasks) + len(requests) > self.config.orchestrator.max_tasks:
+            raise ValueError("Batch exceeds remaining task budget")
+        free = [name for name, slot in self.slots.items()
+                if slot["task_id"] is None and not slot.get("unavailable")]
+        if len(requests) > len(free):
+            raise ValueError(f"Only {len(free)} idle workers. Submit fewer assignments.")
+        # Claim explicit IDs first so an earlier automatic placement cannot steal one.
+        for request in requests:
+            name = request.get("worker_id")
+            if name is not None:
+                if name not in free:
+                    raise ValueError("Unknown, unavailable, busy or duplicate worker ID")
+                free.remove(name)
+        plan = []
+        for request in requests:
+            name = request.get("worker_id")
+            if name is None:
+                name = free.pop(0)
+            task = assignment(request.get("assignment"), self.config.max_iterations,
+                              self.config.default_iterations)
+            source = request.get("source_task")
+            prior = None
+            if source is not None:
+                if task.resume_from:
+                    raise ValueError("Choose source_task or resume_from")
+                prior = self._finished(source)
+                if not prior["result"].get("snapshot_complete"):
+                    raise ValueError("Source task has no complete saved snapshot")
+            plan.append((name, self.slots[name], task, source, prior))
+
+        accepted = []
+        with ExitStack() as leases:
+            submits = [leases.enter_context(self.sessions.reserve(slot["client"].spec.slot, self.cancel))
+                       for _, slot, *_ in plan]
+            snapshot = self._capture_candidate()
+            # Publish the roster before the first generation. Never recycle IDs after partial starts.
+            ids = [f"agent{self.task_sequence+i+1}" for i in range(len(plan))]
+            self.task_sequence += len(ids)
+            self.chat.register({key: item[2].task for key, item in zip(ids, plan)}, brief)
+            for index, (submit, item) in enumerate(zip(submits, plan)):
+                try:
+                    if self.cancel.is_set():
+                        raise InterruptedError("Dispatch cancelled")
+                    accepted.append(self._schedule(submit, snapshot, ids[index], *item))
+                except Exception as exc:
+                    for unused in ids[index:]:
+                        self.chat.close(unused)
+                    if not accepted:
+                        raise
+                    # Earlier tasks are live. Never instruct the caller to resubmit them.
+                    return {"accepted": accepted, "unstarted_indices": list(range(index, len(plan))),
+                            "error": "partial_dispatch", "message": str(exc)[:500]}
+        return {"accepted": accepted}
+
+    def _capture_candidate(self):
+        current_snapshot = self.snapshots / uuid.uuid4().hex
         current_snapshot.mkdir(mode=0o700)
         with self.workspaces.manager._session_lock(self.integration):
             if self.integration.state != SessionState.READY:
                 raise RuntimeError("Coordinator sandbox is not ready")
             self.workspaces.manager.workspaces.validate(self.integration.id, self.integration.workspace)
             copy_snapshot(self.integration.workspace, current_snapshot, self.workspaces.manager.config, self.cancel)
-        current = manifest(current_snapshot)
+        return current_snapshot, manifest(current_snapshot)
+
+    def _schedule(self, submit, snapshot, task_id, worker_id, slot, task, source_task, prior):
+        current_snapshot, current = snapshot
         source = self.workspaces.root / source_task / "workspace" if prior else (
             None if task.resume_from else current_snapshot)
-        session, journal = self.workspaces.fork(task_id, task.resume_from, source=source)
+        session, journal = self.workspaces.fork(task_id, task.resume_from, source=source,
+            source_manifest=current if source is current_snapshot else None)
         merge_base = self.workspaces.baselines.get(task_id, current)
         if prior:
             merge_base = dict(prior["merge_base"])
@@ -618,7 +682,7 @@ class WorkerPool(WorkerRuntime):
             stored_base = previous / "merge_base.json"
             merge_base = json.loads(stored_base.read_text()) if stored_base.is_file() else manifest(previous.parent / "original")
         if prior or task.resume_from:
-            inherited = manifest(source if prior else previous / "workspace")
+            inherited = self.workspaces.baselines[task_id]
             # Carry unintegrated edits from a continued branch. For files that
             # are already identical in the candidate, fast-forward from that
             # inherited state; unrelated candidate edits still conflict.
@@ -648,10 +712,17 @@ class WorkerPool(WorkerRuntime):
         self.progress.set(task_id, "queued", 0, task.iterations)
         with self._supervision_lock:
             self._watched_tasks[task_id] = entry
-        entry["future"] = self.pool.submit(self._run_worker, self.ctx, entry["cancel"], self.workspaces,
-            task_id, task, session, journal, slot["client"], self.progress)
+        try:
+            entry["future"] = submit(self.pool, self._run_worker, self.ctx, entry["cancel"],
+                self.workspaces, task_id, task, session, journal, slot["client"], self.progress)
+        except BaseException:
+            with self._supervision_lock:
+                self._watched_tasks.pop(task_id, None)
+            self.tasks.pop(task_id)
+            slot["task_id"] = None
+            raise
+        entry["future"].add_done_callback(lambda future: self.chat.close(task_id))
         entry["future"].add_done_callback(lambda future: self._notify("worker_done", task_id))
-        self._checkpoint_board()
         return {"accepted": True, "task_id": task_id, "worker_id": worker_id, "iterations": task.iterations,
                 "source": source_task or ("resume_from" if task.resume_from else "integrated_candidate")}
 

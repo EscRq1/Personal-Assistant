@@ -40,7 +40,7 @@ def probe(router, resource, alias, stream):
         params = {"model": payload["model"]}
         result = router.http.get(router.url + "/props", params=params, timeout=10)
         result.raise_for_status()
-        slots = resource._shared_slots(router.http, payload["model"], 10)
+        slots = router.sessions.slots(model=payload["model"])
         print(f"Advertised slots {result.json().get('total_slots')}, observed {len(slots)}")
     resource.acquire("none")
     if any(resource._is_loaded(name) for name in router.aliases):

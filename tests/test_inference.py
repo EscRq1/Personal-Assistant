@@ -84,7 +84,7 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(pid, router.process.pid)
                 cancel = threading.Event()
                 cfg = AgentConfig.load()
-                with resources.shared_agent_batch("assistant", 9, 2, cancel):
+                with resources.shared_agent_batch("assistant", 9, 2, cancel) as sessions, sessions.reserve(1, cancel):
                     with self.assertRaises(RuntimeError):
                         resources.acquire("observer")
                     client = SharedModelClient(cfg, cfg.workers[0], self.root / "log",
