@@ -7,11 +7,8 @@ from sandbox_tools import SANDBOX_EXEC_SCHEMA, SANDBOX_INSTALL_SCHEMA
 from repo_tool import REPO_SCHEMA
 
 SUMMARY_PROMPT = {
-        "summary": {
-            "type": "string",
-            "description": "A short, human-readable description of what this specific tool call is about to do. Describe the concrete action and its target, not the generic purpose of the tool. Use a concise present-participle phrase (3–12 words), such as 'Searching the web for NASA satellite datasets', 'Retrieving previous discussion about GPU configuration', 'Executing Python code to analyze CSV data', or 'Checking database schema constraints'. Avoid vague descriptions, internal tool names, unnecessary details, and claims that the action has already succeeded."
-        }
-    }
+    "summary": {"type": "string", "description": "UI label, e.g. Checking parser tests."}
+}
 
 
 TOOLS = [
@@ -28,8 +25,7 @@ TOOLS = [
         "function": {
             "name": "web_call",
             "description": (
-                "Retrieve current or externally verifiable information "
-                "from the public web."
+                "Search the public web for current or verifiable facts. Check source quality and dates."
             ),
             "parameters": {
                 "type": "object",
@@ -37,8 +33,7 @@ TOOLS = [
                     "request": {
                         "type": "string",
                         "description": (
-                            "Describe the information you need from the web. "
-                            "Do not formulate the search-engine query yourself."
+                            "Specific topic and relevant dates or versions in plain language."
                         )
                     }
                 },
@@ -52,35 +47,9 @@ TOOLS = [
         "function": {
             "name": "memory_call",
             "description": (
-                "Search previous conversations and persistent user memory for "
-                "information that is NOT already available in the current conversation "
-                "or provided context.\n\n"
-
-                "Use this tool ONLY when the information needed to answer the user's "
-                "request is missing, incomplete, ambiguous, or insufficient in the "
-                "current context.\n\n"
-
-                "Do NOT use this tool when the required information is already present "
-                "in the current conversation, system-provided context, retrieved RAG "
-                "context, tool results, or the user's latest message.\n\n"
-
-                "Do NOT use this tool merely because the topic is personal or relates "
-                "to something the user may have discussed previously.\n\n"
-
-                "If the provided RAG context already contains the requested information, "
-                "use that information directly and do not call memory_call.\n\n"
-
-                "If the provided information is partially sufficient but an important "
-                "detail is missing, use memory_call specifically to retrieve that detail.\n\n"
-
-                "You control the maximum amount of selected historical memory returned "
-                "by choosing max_memory_tokens. Choose the smallest budget that is likely "
-                "to contain enough information. Use a small budget for a specific fact "
-                "or decision, a medium budget for broader discussion or technical context, "
-                "and a large budget when full implementation details, long code, or "
-                "multiple historical turns may be needed. If the result is insufficient "
-                "or truncated, call memory_call again with a larger budget or a more "
-                "specific request."
+                "Retrieve missing or ambiguous details from prior conversations. Use visible context and "
+                "supplied memories first. For earlier turns in this chat use search_current_chat. If "
+                "results are incomplete, narrow the request or raise the budget."
             ),
             "parameters": {
                 "type": "object",
@@ -88,19 +57,13 @@ TOOLS = [
                     "request": {
                         "type": "string",
                         "description": (
-                            "Describe the specific missing historical information you need. "
-                            "Ask only for information that is not already available in "
-                            "the current context."
+                            "Specific past fact, decision or event needed."
                         )
                     },
                     "max_memory_tokens": {
                         "type": "integer",
                         "description": (
-                            "Maximum token budget for the selected historical memory "
-                            "returned by this tool. Choose based on how much historical "
-                            "detail is needed. Smaller values are appropriate for specific "
-                            "facts or decisions; larger values are appropriate for long "
-                            "technical discussions, source code, or several relevant turns."
+                            "Return budget. Use less for one fact, more for code or multiple turns."
                         ),
                         "minimum": 500,
                         "maximum": 30000,
@@ -117,30 +80,9 @@ TOOLS = [
         "function": {
             "name": "write_notebook",
             "description": (
-                "Update the assistant's persistent global notebook. "
-                "The notebook is a small, long-term memory maintained by the "
-                "assistant itself for information that may remain useful across "
-                "future conversations.\n\n"
-
-                "Provide the COMPLETE replacement contents of the notebook, "
-                "not an individual note or an append operation. "
-                "The previous notebook contents will be replaced entirely.\n\n"
-
-                "Only store information that is likely to remain useful across "
-                "future conversations. Do not store temporary reasoning, "
-                "speculation, unsupported assumptions, transient task details, "
-                "or information that is already adequately represented by "
-                "user_profile or conversational memory.\n\n"
-
-                "Keep the notebook concise and information-dense. "
-                "Prefer stable facts, important project context, architectural "
-                "decisions, persistent preferences, recurring constraints, and "
-                "other information that would materially improve future responses.\n\n"
-
-                "HARD LIMIT: The complete notebook MUST NOT exceed 2048 tokens. "
-                "If the existing notebook is already near the limit, rewrite it "
-                "by removing outdated or lower-value information rather than "
-                "adding more content. Never intentionally exceed this limit."
+                "Replace the entire persistent notebook. Retain useful existing notes and add durable "
+                "decisions, constraints or preferences missing from profile and history. Remove stale "
+                "details. Exclude guesses, temporary reasoning and one-off tasks."
             ),
             "parameters": {
                 "type": "object",
@@ -148,9 +90,7 @@ TOOLS = [
                     "notes": {
                         "type": "string",
                         "description": (
-                            "The complete replacement contents of the persistent "
-                            "assistant notebook. Keep it concise, information-dense, "
-                            "and strictly within the 2048-token hard limit."
+                            "Full replacement. Limit 2,048 estimated tokens (8,192 characters). Omitted notes are lost."
                         )
                     }
                 },
@@ -160,22 +100,12 @@ TOOLS = [
         }
     },
     {
-    "type": "function",
-    "function": {
-        "name": "search_current_chat",
-        "description": (
-            "Search the complete current conversation for earlier turns "
-            "that are relevant to the request. Use this when information "
-            "was discussed earlier in THIS chat but is outside the visible "
-            "recent context. The tool searches the current chat only; it "
-            "does not search previous conversations or persistent memory. "
-            "Use a concise natural-language description of what you need. "
-            "The result preserves chronological turn boundaries and turn "
-            "indices. You control how much context to retrieve by choosing "
-            "max_tokens. Prefer a smaller budget for a specific lookup and "
-            "a larger budget when you need broader surrounding discussion. "
-            "If the result is truncated, you can call the tool again with "
-            "a larger max_tokens value or with a more specific request."
+        "type": "function",
+        "function": {
+            "name": "search_current_chat",
+            "description": (
+                "Find earlier turns in this chat by topic. Results preserve chronological indices. "
+                "If truncated, narrow the query, increase tokens or use get_chat_turn."
             ),
             "parameters": {
                 "type": "object",
@@ -183,16 +113,13 @@ TOOLS = [
                     "request": {
                         "type": "string",
                         "description": (
-                            "Describe the specific information, decision, "
-                            "discussion, or earlier detail you need to find "
-                            "in the current conversation."
+                            "Topic or detail to locate."
                         )
                     },
                     "tokens": {
                         "type": "integer",
                         "description": (
-                            "Maximum number of tokens of conversation context to return. "
-                            "Choose the budget based on how much context you expect to need."
+                            "Total return budget in tokens."
                         ),
                         "minimum": 500,
                         "maximum": 30000,
@@ -208,11 +135,7 @@ TOOLS = [
     "function": {
         "name": "get_chat_turn",
         "description": (
-            "Retrieve a specific turn from the current conversation by its "
-            "index. Use this when search_current_chat identified a relevant "
-            "turn index (via matched_turns or skipped_turns) but did not "
-            "return its full content. The index is 0-based and refers to "
-            "the turn position in the current chat."
+            "Read one turn from this chat, including matches omitted by search_current_chat."
             ),
             "parameters": {
                 "type": "object",
@@ -220,16 +143,13 @@ TOOLS = [
                     "turn_index": {
                         "type": "integer",
                         "description": (
-                            "The 0-based index of the turn to retrieve. "
-                            "This index comes from search_current_chat results."
+                            "Zero-based index from matched_turns or skipped_turns."
                         )
                     },
                     "max_tokens": {
                         "type": "integer",
                         "description": (
-                            "Maximum number of tokens to return. "
-                            "If the turn is longer, it will be truncated. "
-                            "Default is 8000."
+                            "Truncate the turn to this token budget."
                         ),
                         "minimum": 500,
                         "maximum": 30000,

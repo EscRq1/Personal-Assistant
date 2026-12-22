@@ -36,63 +36,51 @@ def worker_control_tools(config):
 
     task = deepcopy(TASK_SCHEMA)
     task["properties"]["iterations"]["maximum"] = config.max_iterations
+    worker_id = {"type": "string", "description": "Idle slot such as worker1. Omit for automatic placement."}
+    source_task = {"type": "string", "description": "Finished task in this swarm, e.g. agent1. Excludes resume_from."}
     batch_item = deepcopy(task)
-    batch_item["properties"].update(worker_id={"type": "string"}, source_task={"type": "string"})
+    batch_item["properties"].update(worker_id=worker_id, source_task=source_task)
     return [
         deepcopy(CHAT_TOOL),
-        function("delegate_workers", "Dispatch independent work in ONE call. Use disjoint edit scopes. "
-                 "Each item has task and iterations, optionally worker_id or a finished source_task. "
-                 "Omit worker_id for automatic placement. Check accepted task IDs before retrying.", {
+        function("delegate_workers", "Start independent tasks together. After partial launch retry only the "
+                                     "assignments listed in unstarted_indices (zero-based).", {
                      "shared_context": BRIEF,
                      "assignments": {"type": "array", "items": batch_item, "minItems": 1,
                                      "maxItems": max(1, min(config.max_agents, len(config.workers)))}},
                  ("assignments",)),
-        function("delegate_worker", "Start one background task. Give a goal, edit boundaries and checks. "
-                 "Use delegate_workers for multiple assignments. Default source is the current candidate.", {
-                     "worker_id": {"type": "string", "description": "worker1, worker2, etc.; omit for any idle worker"},
-                     "shared_context": BRIEF,
-                     "assignment": task,
-                     "source_task": {"type": "string", "description": "Optional finished task ID, e.g. agent1"}},
+        function("delegate_worker", "Start one task from the current candidate or a saved snapshot. "
+                                    "Returns immediately.", {
+                     "worker_id": worker_id, "shared_context": BRIEF,
+                     "assignment": task, "source_task": source_task},
                  ("assignment",)),
-        function("review_worker", "Review one background helper's health alert while retaining your main task. "
-                 "Resolve the pending review after inspect_worker. "
-                 "Continue with a concrete reason and a bounded reassessment deadline, or interrupt "
-                 "to preserve files before continuation/splitting. Use the review_id returned by inspection.", {
+        function("review_worker", "Resolve a health alert after inspect_worker. Use its review_id. Explain "
+                                  "why to continue until reassessment or interrupt to save progress.", {
                      "task_id": {"type": "string"}, "review_id": {"type": "integer", "minimum": 1},
                      "decision": {"type": "string", "enum": ["continue", "interrupt"]},
                      "reason": {"type": "string", "minLength": 1, "maxLength": 2000},
                      "recheck_seconds": {"type": "integer", "minimum": 1,
                                          "maximum": max(1, config.orchestrator.status_wait_seconds)}},
                  ("task_id", "review_id", "decision", "reason")),
-        function("workers_status", "Check or wait for your workers. Set wait_seconds=0 for a "
-                 "status check while you have independent main work to do. Wait when their output blocks "
-                 "your next step or you are focusing on coordination; omitting wait_seconds uses a long "
-                 "interruptible wait with no main-model inference. Completion, attention and health events "
-                 "wake it. Collect finished results and reuse idle workers without waiting for the whole pool.", {
+        function("workers_status", "Set wait_seconds=0 for a quick check. When blocked, omit it to wait "
+                                   "until completion, attention, a health event or timeout. Reuse idle "
+                                   "slots as tasks finish.", {
                      "wait_seconds": {"type": "integer", "minimum": 0,
                                       "maximum": config.orchestrator.status_wait_seconds}}),
-        function("interrupt_worker", "Redirect assistance after a user update or changed plan: stop only "
-                 "the affected helper assignment, drain its inference/tools, and save "
-                 "its partial workspace and progress. Do not cancel the session. Once snapshot_complete "
-                 "is true, continue or split its remaining work using delegate_worker(source_task=task_id). "
-                 "A pending interruption is not yet safe to fork; wait for worker_done.", {
+        function("interrupt_worker", "Stop only this task and save partial progress. Wait for "
+                                     "snapshot_complete before using its task_id as source_task for "
+                                     "continuation or splitting.", {
                      "task_id": {"type": "string"}, "reason": {"type": "string", "maxLength": 2000}},
                  ("task_id", "reason")),
-        function("inspect_worker", "Inspect one worker while your main work or other workers continue. "
-                 "Read live timing, phase, tool progress, and reported milestones. "
-                 "For a finished task, omit path for its immutable file listing and changes. Supply a "
-                 "relative path for up to 12000 bytes. Live file reads use a safe snapshot only when "
-                 "the sandbox is idle; a busy sandbox returns progress without blocking.", {
+        function("inspect_worker", "Check progress or read a relative file (up to 12,000 bytes). A busy "
+                                   "sandbox returns progress only. Omit path on finished tasks for the "
+                                   "saved file list and changes.", {
                      "task_id": {"type": "string"}, "path": {"type": "string"}}, ("task_id",)),
-        function("collect_worker", "Review one finished helper without waiting for other helpers. "
-                 "Use reference for test/review findings you will act on yourself, or integrate to merge "
-                 "its file changes into "
-                 "your candidate only when no conflicting edits exist. reference or discard records "
-                 "a reason without copying files. Resolve conflicts with swarm_exec and inspect_worker "
-                 "or delegate a focused repair. Final completion requires every task to be reviewed.", {
+        function("collect_worker", "Review a finished task. Use integrate for conflict-free changes to the "
+                                   "candidate. Resolve conflicts via swarm_exec. Use reference for findings "
+                                   "or discard to reject work without copying files.", {
                      "task_id": {"type": "string"},
                      "action": {"type": "string", "enum": ["integrate", "reference", "discard"]},
-                     "reason": {"type": "string", "description": "Required for reference/discard"}},
+                     "reason": {"type": "string", "description": "Required for reference or discard."}},
                  ("task_id", "action")),
     ]
 

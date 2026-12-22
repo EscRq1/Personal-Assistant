@@ -32,27 +32,22 @@ def live_tools():
             schema["function"]["parameters"]["properties"]["journal"] = {
                 "type": "string", "enum": ["assignment", "progress", "transcript", "preflight",
                                             "acceptance", "result", "continuation"],
-                "description": "Read the latest 12000 bytes of a backend worker journal instead of a workspace file."}
+                "description": "Read the last 12,000 bytes of this journal instead of a file."}
     from sandbox_tools import SANDBOX_EXEC_SCHEMA
     tool = deepcopy(SANDBOX_EXEC_SCHEMA)
     tool["function"]["name"] = "swarm_exec"
     tool["function"]["description"] = (
-        "Work directly alongside your helpers on their integrated candidate: inspect files, repair "
-        "conflicts or run combined checks. Ordinary sandbox_exec operates on your own "
-        "parent workspace. Inspect/collect worker results here; originals are never auto-overwritten.")
+        "Run Bash in the combined candidate to verify results or repair conflicts. Leaves the original "
+        "workspace unchanged.")
     schemas.append(tool)
     schemas.append({"type": "function", "function": {"name": "refresh_candidate",
-        "description": "Make scripts you have just written or changed available for NEW helper assignments "
-            "by merging your parent workspace edits into the worker candidate with conflict "
-            "detection before dispatching tasks that need newly edited scripts. Does not change running worker snapshots.",
+        "description": "Merge later parent edits into the candidate with conflict checks before new "
+                       "dispatches. Running snapshots stay unchanged.",
         "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}})
     schemas.append({"type": "function", "function": {"name": "finish_swarm",
-        "description": "Close the current helper session after reviewing its results, whether you used one "
-            "background assistant or a full pool. You remain the main assistant and can keep working, "
-            "start another helper session or give the final answer. Drain and publish the candidate. "
-            "With cancel_running=true, preserve partial "
-            "work and stop unfinished tasks. Otherwise all workers must finish and be reviewed first. "
-            "Returns candidate_workspace and saved journals for inspection/adoption with sandbox_exec.",
+        "description": "Close this session and publish candidate_workspace and journals for inspection via "
+                       "sandbox_exec. Normally all tasks must finish and be reviewed. cancel_running=true "
+                       "stops unfinished tasks and saves partial work. Your conversation continues.",
         "parameters": {"type": "object", "properties": {
             "cancel_running": {"type": "boolean", "default": False}}, "additionalProperties": False}}})
     return schemas

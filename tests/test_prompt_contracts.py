@@ -1,0 +1,89 @@
+"""Check model-facing prompts and schemas without a running engine."""
+import itertools
+import json
+from pathlib import Path
+import sys
+import threading
+from types import SimpleNamespace
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "assistant/src"))
+import model_prompts as prompts
+from agent_protocol import FINISH_SCHEMA
+from agent_runtime import PROGRESS_SCHEMA
+from live_swarm import CONTROL_NAMES, live_tools
+from package_requests import REQUEST_PACKAGE_SCHEMA
+from repo_tool import normalize
+from sandbox_tools import SANDBOX_EXEC_SCHEMA
+from tools.tool_registry import TOOLS
+from user_approvals import TOOL_ACCESS, filter_desktop_tools
+from worker_chat import PEER_TOOLS
+
+
+def index(tools):
+    return {t["function"]["name"]: t["function"] for t in tools}
+
+
+class PromptContracts(unittest.TestCase):
+    def test_nested_required_fields(self):
+        def check(node):
+            if isinstance(node, list):
+                for child in node:
+                    check(child)
+            elif isinstance(node, dict):
+                for key in node.get("required", []):
+                    self.assertIn(key, node.get("properties", {}))
+                for child in node.values():
+                    check(child)
+
+        check(TOOLS + live_tools() + PEER_TOOLS + [PROGRESS_SCHEMA, FINISH_SCHEMA])
+        params = index(TOOLS)["repo_inspect"]["parameters"]
+        self.assertIn("summary", params["required"])
+        self.assertEqual(params["properties"]["operations"]["items"]["required"], ["operation"])
+        batch = normalize({"operation": "batch", "path": "main.py",
+                           "operations": [{"operation": "outline"}, {"operation": "read", "limit": 5}]})
+        self.assertEqual([op["path"] for op in batch["operations"]], ["main.py", "main.py"])
+
+    def test_role_boundaries(self):
+        controls = index(live_tools())
+        self.assertEqual(set(controls), CONTROL_NAMES)
+        worker = index([SANDBOX_EXEC_SCHEMA, REQUEST_PACKAGE_SCHEMA, PROGRESS_SCHEMA,
+                        FINISH_SCHEMA, *PEER_TOOLS])
+        self.assertTrue(set(controls).isdisjoint(worker))
+        self.assertIn("worker_messages", controls)
+        for name in ("ask_worker", "reply_worker", "peer_assignment"):
+            self.assertIn(name, worker)
+            self.assertNotIn(name, index(TOOLS))
+        for name in ("request_package", "sandbox_exec"):
+            self.assertNotIn("summary", worker[name]["parameters"]["properties"])
+            self.assertIn("summary", index(TOOLS)[name]["parameters"]["required"])
+
+    def test_access_choices(self):
+        for flags in itertools.product([False, True], repeat=3):
+            ctx = SimpleNamespace(cancel_event=threading.Event(), extended_rag=True)
+            for kind, allowed in zip(TOOL_ACCESS, flags):
+                setattr(ctx, kind + "_access", allowed)
+            available = set(index(filter_desktop_tools(TOOLS, ctx)))
+            for kind, (actual, ask) in TOOL_ACCESS.items():
+                allowed = getattr(ctx, kind + "_access")
+                self.assertEqual(available & (actual | {ask}), actual if allowed else {ask})
+
+    def test_context_and_compaction(self):
+        data = ["PROFILE1", "NOTES2", "HISTORY3", "CURRENT4"]
+        context = prompts.assistant_context("TIME", *data)
+        for item in data:
+            self.assertEqual(context.count(item), 1)
+        self.assertNotIn("None", prompts.assistant_context("TIME", None, "", None, ""))
+        self.assertIn("NEW1", prompts.compact_history("NEW1"))
+        updated = prompts.compact_history("NEW1", "PRIOR2")
+        self.assertLess(updated.index("PRIOR2"), updated.index("NEW1"))
+
+    def test_observer_examples(self):
+        def example(text):
+            return json.JSONDecoder().raw_decode(text[text.index("{"):])[0]
+
+        self.assertEqual(set(example(prompts.chat_summary("sample"))), {"title", "snippet"})
+        facts = prompts.profile_facts("sample", {"Location", "Career_Goal"})
+        self.assertIn("Career_Goal, Location", facts)
+        self.assertEqual(set(example(facts)["facts"][0]), {"field", "value", "confidence"})
+        self.assertIn("selected", example(prompts.SELECT_MEMORY))

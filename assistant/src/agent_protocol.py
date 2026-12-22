@@ -106,7 +106,8 @@ def completion(value):
 
 FINISH_SCHEMA = {"type": "function", "function": {
     "name": "finish_task",
-    "description": "End your task with a structured report. Report partial/blocked honestly. The backend independently checks artifacts and acceptance criteria. Call this tool alone.",
+    "description": "Report results and workspace-relative artifacts. Use partial for unfinished work or "
+                   "blocked if unable to proceed. Include next steps for either.",
     "parameters": {"type": "object", "properties": {
         "status": {"type": "string", "enum": ["completed", "partial", "blocked"]},
         "result": {"type": "string", "maxLength": 16000},
@@ -118,17 +119,17 @@ FINISH_SCHEMA = {"type": "function", "function": {
 
 CHECK_SCHEMA = {"type": "object", "properties": {
     "type": {"type": "string", "enum": ["command", "file"]},
-    "command": {"type": "string", "description": "For command checks: Bash command that must exit zero."},
-    "path": {"type": "string", "description": "For file checks: workspace-relative regular file."},
+    "command": {"type": "string", "description": "Command check: Bash must exit zero."},
+    "path": {"type": "string", "description": "File check: workspace-relative regular file."},
     "min_bytes": {"type": "integer", "minimum": 0},
-    "magic_hex": {"type": "string", "description": "Optional file prefix in hexadecimal; PDF is 25504446."},
+    "magic_hex": {"type": "string", "description": "File prefix in hex, e.g. 25504446 for PDF."},
     "timeout": {"type": "integer", "minimum": 1, "maximum": 300}},
     "required": ["type"], "additionalProperties": False}
 
 TASK_SCHEMA = {"type": "object", "properties": {
     "task": {"type": "string", "minLength": 1, "maxLength": 16000},
     "iterations": {"type": "integer", "minimum": 1,
-        "description": "Choose a per-agent generation budget from task complexity: estimated tool actions + final report + retry headroom. One action tool per round. Backend ceiling applies."},
+        "description": "Rounds for one action each, retries and a final report."},
     "preflight": {"type": "array", "maxItems": 8, "items": CHECK_SCHEMA},
     "acceptance": {"type": "array", "maxItems": 8, "items": CHECK_SCHEMA},
     "resume_from": {"type": "object", "properties": {

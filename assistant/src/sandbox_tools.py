@@ -132,27 +132,18 @@ SANDBOX_EXEC_SCHEMA: dict[str, Any] = {
     "function": {
         "name": "sandbox_exec",
         "description": (
-            "Run a Bash command in the current chat's copied /workspace. Use rg --files, rg -n, ls, find, grep or sed for bounded reads and searches, "
-            "edit files, run Python/pytest or git. Files persist between calls; each command "
-            "gets a fresh non-root container, so shell variables, /tmp and background processes "
-            "do not persist. No network or host file access. Only files imported by the backend "
-            "are available. Shell composition is supported; default timeout is 30 seconds. "
-            "Use request_package to request user-approved Python dependencies; runtime pip is offline. "
-            "After installation python uses /workspace/.venv; use python -m pytest for tests."
-            "LaTeX: Full TeX Live is installed locally."
-            "Use: latex-compile --outdir /workspace/output /workspace/document.tex"
-            "The helper defaults to XeLaTeX, creates the output directory, handles"
-            "repeat compilation passes, and retains logs. Optional engines:"
-            "--engine pdflatex or --engine lualatex."
-
-            "Keep source files and outputs under /workspace across tool calls."
-            "No Tectonic cache setup or package downloads are needed."
-            "On failure, inspect the compilation log before changing the document."
+            "Run Bash in a fresh non-root container without network or host access. Only /workspace "
+            "persists across calls, including imported files and outputs. Shell state, /tmp and processes "
+            "expire. Use rg, sed, Git or Python for bounded reads, edits and checks. Default timeout 30s. "
+            "Use request_package for dependencies, then python -m pytest in the workspace environment. TeX "
+            "Live: latex-compile --outdir /workspace/output /workspace/document.tex runs XeLaTeX with "
+            "repeat passes. Optional --engine pdflatex or lualatex. Check logs on failure. Tesseract OCR "
+            "is installed."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "command": {"type": "string", "description": "Bash command; cwd is /workspace."},
+                "command": {"type": "string", "description": "Bash command in /workspace."},
                 "timeout": {"type": "integer", "minimum": 1, "maximum": 300},
             },
             "required": ["command"],
@@ -166,15 +157,9 @@ SANDBOX_INSTALL_SCHEMA: dict[str, Any] = {
     "function": {
         "name": "sandbox_install",
         "description": (
-            "Install approved Python wheels into this chat's persistent /workspace/.venv. "
-            "Runs offline in the same isolated sandbox; no internet downloads. Packages must "
-            "already be in the operator's approved cache. Names, extras and version constraints "
-            "are accepted, for example requests or requests>=2. Use sandbox_exec afterwards. "
-            "If package_not_approved is returned, request user approval through request_package "
-            "when available, otherwise report the dependency to the parent assistant. "
-            "Reset removes this environment. Default installation timeout is 120 seconds."
-            "If you require an OCR, your preinstalled module is TesseractOCR."
-            "Install pytesseract package to use it in the sandbox"
+            "Install cached Python wheels offline into /workspace/.venv until reset. Accepts package "
+            "names, extras and version constraints. For uncached requirements use request_package if "
+            "available. Default timeout 120s."
         ),
         "parameters": {
             "type": "object",

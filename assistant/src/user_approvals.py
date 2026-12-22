@@ -103,9 +103,9 @@ approvals = ApprovalBroker()
 ASK_DESKTOP_SCHEMA = {
     'type': 'function', 'function': {
         'name': 'ask_desktop_access',
-        'description': 'Ask the user to allow desktop observation and input for this turn. Waits for their decision. A denial does not authorize desktop use. Do not repeat a denied request unless the user asks.',
+        'description': "Request permission to view and control the desktop this turn.",
         'parameters': {'type': 'object', 'properties': {
-            'reason': {'type': 'string', 'description': 'Explain the intended desktop task to the user.'}
+            'reason': {'type': 'string', 'description': "Describe the intended desktop actions to the user."}
         }, 'required': ['reason'], 'additionalProperties': False},
     },
 }
@@ -127,9 +127,9 @@ def ask_desktop_access(ctx, reason):
 def access_schema(kind):
     return {"type": "function", "function": {
         "name": TOOL_ACCESS[kind][1],
-        "description": f"Ask the user to allow {kind} access for this turn. Waits for approval. Do not repeat a denied request unless the user asks.",
+        "description": f"Request {kind} access for this turn.",
         "parameters": {"type": "object", "properties": {
-            "reason": {"type": "string", "description": "Explain why this capability is needed."}
+            "reason": {"type": "string", "description": "Tell the user why access is needed."}
         }, "required": ["reason"], "additionalProperties": False},
     }}
 

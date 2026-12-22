@@ -19,11 +19,14 @@ SCRIPT = Path(__file__).resolve().parent.parent / 'scripts' / 'download_sandbox_
 REQUEST_PACKAGE_SCHEMA = {
     'type': 'function', 'function': {
         'name': 'request_package',
-        'description': 'Install Python requirements into the current sandbox. First tries the approved offline wheel cache without asking. Only requirements unavailable in that cache require user approval to download wheels and dependencies from PyPI. Wait for the result, then use sandbox_exec. No manual commands are needed.',
+        'description': "Install Python requirements in this sandbox. Cached wheels install offline. "
+                       "Missing wheels and dependencies need user approval for PyPI download. Check the "
+                       "result before importing.",
         'parameters': {'type': 'object', 'properties': {
             'packages': {'type': 'array', 'items': {'type': 'string'},
-                         'description': '1–20 Python requirements, e.g. pandas or requests>=2. URLs, paths, indexes and markers are forbidden.'},
-            'reason': {'type': 'string', 'description': 'Why these packages are needed.'},
+                         'description': "1–20 requirements like requests>=2. No URLs, paths, indexes or "
+                                        "markers."},
+            'reason': {'type': 'string', 'description': "User-facing reason for the dependencies."},
         }, 'required': ['packages', 'reason'], 'additionalProperties': False},
     },
 }
