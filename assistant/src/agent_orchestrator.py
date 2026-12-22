@@ -83,6 +83,12 @@ def worker_control_tools(config):
                      "action": {"type": "string", "enum": ["integrate", "reference", "discard"]},
                      "reason": {"type": "string", "description": "Required for reference or discard."}},
                  ("task_id", "action")),
+        function("collect_workers", "Review multiple finished tasks together. Use collect_worker when collecting only one task.", {
+            "task_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1,
+                         "description": "Finished task IDs, for example agent1, agent2."},
+            "action": {"type": "string", "enum": ["integrate", "reference", "discard"]},
+            "reason": {"type": "string", "description": "Required for reference or discard."}
+        }, ("task_ids", "action")),
     ]
 
 
@@ -801,6 +807,31 @@ class WorkerPool(WorkerRuntime):
         checkpoint(self.workspaces.root / task_id / "result.json", item["result"])
         self._checkpoint_board()
         return {"reviewed": True, "task_id": task_id, "disposition": item["disposition"], **value}
+
+    def _collect_many(self, arguments):
+        if set(arguments) - {"task_ids", "action", "reason"}:
+            raise ValueError("Unknown collect_workers arguments")
+        task_ids = arguments.get("task_ids")
+        if (not isinstance(task_ids, list) or not task_ids or
+                any(not isinstance(task_id, str) or not task_id for task_id in task_ids)):
+            raise ValueError("task_ids must be a nonempty array of task ID strings")
+        if len(set(task_ids)) != len(task_ids):
+            raise ValueError("task_ids must not contain duplicates")
+        results = []
+        for index, task_id in enumerate(task_ids):
+            try:
+                result = self._collect({"task_id": task_id, "action": arguments.get("action"),
+                                        "reason": arguments.get("reason", "")})
+                results.append({"task_id": task_id, **result})
+            except Exception as exc:
+                results.append({"task_id": task_id, "error": str(exc)[:4000]})
+                # Stop later integrations after a failure so the candidate is not
+                # changed by requests following the failed operation.
+                if arguments.get("action") == "integrate":
+                    results.extend({"task_id": remaining, "skipped": True}
+                                   for remaining in task_ids[index + 1:])
+                    break
+        return {"results": results}
 
     def _status(self, arguments):
         if set(arguments) - {"wait_seconds"}:

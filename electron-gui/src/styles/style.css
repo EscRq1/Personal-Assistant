@@ -1353,6 +1353,11 @@ input:checked + .slider:before {
     transition: stroke .15s ease, stroke-width .15s ease;
 }
 .swarm-edge.control { stroke-dasharray: 2 5; }
+.swarm-edge.control.active { stroke: var(--swarm-blue); stroke-dasharray: 7 4; animation: swarm-control-flow .8s linear infinite; }
+.swarm-edge-hit { fill: none; stroke: transparent; stroke-width: 3; cursor: pointer; pointer-events: stroke; }
+.swarm-edge-group:hover .swarm-edge, .swarm-edge-group:focus-within .swarm-edge { stroke: #fff; }
+@keyframes swarm-control-flow { to { stroke-dashoffset: -11; } }
+@media (prefers-reduced-motion: reduce) { .swarm-edge.control.active { animation: none; } }
 .swarm-edge.pending { stroke: var(--swarm-amber); stroke-width: 1.8; stroke-dasharray: 6 4; }
 .swarm-edge.reply { stroke: var(--swarm-blue); stroke-width: 1.6; stroke-dasharray: none; }
 .swarm-edge.delivered { stroke: var(--swarm-green); stroke-width: 1.4; stroke-dasharray: none; }

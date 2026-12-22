@@ -248,6 +248,8 @@ class Controller:
                       f"effective_ceiling={ctx.agent_control.effective_effort_ceiling} "
                       f"selected={policy.get('reasoning_effort', 'off')} "
                       f"budget={policy['thinking_budget_tokens']}")
+            if owner == "assistant":
+                self._audit_update_prompt(ctx, payload)
             ctx.begin_llm(payload["model"])
 
             try:
@@ -353,23 +355,72 @@ class Controller:
                     ("done", None),
                 )
 
+    def _audit_update_prompt(self, ctx, payload):
+        import hashlib
+        import json
+        import os
+        if os.environ.get("ASSISTANT_PROMPT_AUDIT", "1") == "0":
+            return
+        def digest(value):
+            data = json.dumps(value, ensure_ascii=False, separators=(",", ":"),
+                              default=str).encode("utf-8")
+            return hashlib.sha256(data).digest()
+        messages = payload.get("messages") or []
+        current = [(m.get("role"), digest(m)) for m in messages]
+        meta = digest({k: payload.get(k) for k in
+                       ("tools", "tool_choice", "reasoning_effort", "thinking_budget_tokens", "model")})
+        old, oldmeta = getattr(ctx, "_update_prompt_audit", ([], None))
+        common = 0
+        for a, b in zip(old, current):
+            if a != b:
+                break
+            common += 1
+        first = current[common][0] if common < len(current) else "-"
+        print(f"[message-audit] prev={len(old)} input={len(current)} "
+              f"common={common} first_changed_role={first} "
+              f"settings_changed={int(oldmeta is not None and oldmeta != meta)}", flush=True)
+        ctx._update_prompt_audit = (current, meta)
+
     async def _interrupt_for_update(self, ctx):
+        # PROMPT_UPDATE_REPAIR_V1: interrupt the stream, preserve its server.
+        import math
+        import os
         while not ctx.update_event.is_set():
             if ctx.cancel_event.is_set():
                 return
             await asyncio.sleep(0.02)
-        # Wait until the worker has entered inference before attempting abort.
         while not ctx.llm_active.is_set():
             if ctx.cancel_event.is_set():
                 return
             await asyncio.sleep(0.02)
-        ctx.abort_response_socket()
-        for _ in range(25):
-            if ctx.llm_done.is_set():
+
+        # HTTP disconnect acknowledgement can take several seconds during a
+        # native prefill chunk. A local thread ending is NOT a native BDONE.
+        # Routers own admission synchronization; never wait for all workers.
+        try:
+            grace = float(os.environ.get("ASSISTANT_UPDATE_GRACE_SECONDS", "30"))
+            if not math.isfinite(grace) or grace <= 0:
+                raise ValueError
+        except ValueError:
+            grace = 30.0
+        deadline = asyncio.get_running_loop().time() + grace
+        print(f"[UPDATE] disconnect requested; grace={grace:g}s", flush=True)
+        while not ctx.llm_done.is_set():
+            if ctx.cancel_event.is_set():
                 return
             ctx.abort_response_socket()
-            await asyncio.sleep(0.02)
-        # Prefill may require a router restart. The stream is drained before it.
+            if asyncio.get_running_loop().time() >= deadline:
+                break
+            await asyncio.sleep(0.05)
+        if ctx.llm_done.is_set():
+            print("[UPDATE] local stream ended; retaining router", flush=True)
+            return
+        if ctx.cancel_event.is_set():
+            return
+
+        # Last resort only: no response/socket acknowledgement. Preserve the
+        # existing recovery path for backends that cannot interrupt prefill.
+        print("[UPDATE] local stream unresponsive; forcing router recovery", flush=True)
         ctx.router_restart_required.set()
         if ctx.swarm is not None:
             ctx.swarm.quiesce()
