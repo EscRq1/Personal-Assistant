@@ -2316,7 +2316,9 @@ class ExecutionContext:
         clean = "".join(c if c.isprintable() else " " for c in str(summary))[:limit]
         # IDs correlate requests and results without printing raw tool arguments.
         safe_id = "".join(c if c.isprintable() else " " for c in str(call_id or ""))[:100]
-        print(f"[TASK][{source}][{name}][{status}] {safe_id} {clean}".strip(), flush=True)
+        line = f"[TASK][{source}][{name}][{status}] {safe_id} {clean}".strip()
+        # Burgundy truecolor; reset immediately so subsequent logs retain their own colors.
+        print(f"\033[38;2;165;42;69m{line}\033[0m", flush=True)
         if name == "begin_task" and status == "ok":
             self.backend_stage = {
                 "tool": "begin_task",
