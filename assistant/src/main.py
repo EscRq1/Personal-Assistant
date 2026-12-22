@@ -32,6 +32,7 @@ from tools.estimate_tokens import estimate_tokens
 from pathlib import Path
 from run_settings import settings
 import chat_finalization
+from agent_control import rebind_task_context, delete_task_context
 from sandbox_uploads import (
     AskBodyLimitMiddleware,
     UploadError,
@@ -1796,8 +1797,11 @@ def serialize_turns(turns):
     )
 
 def persist_session(chat_id=None):
+    def bind_context(previous, saved):
+        bind_saved_chat(previous, saved)
+        rebind_task_context(previous, saved)
     return chat_finalization.persist_session(assistant, chat_id, get_current_chat_turns,
-        serialize_turns, normalize_pin_value, bind_saved_chat)
+        serialize_turns, normalize_pin_value, bind_context)
 
 
 def finalize_saved_chat(saved_id):
@@ -2295,6 +2299,7 @@ async def delete(request: Request):
         )
     try:
         destroyed = await asyncio.to_thread(delete_context, chat_id)
+        await asyncio.to_thread(delete_task_context, chat_id)
         if destroyed:
             logging.getLogger(__name__).info("Sandbox session %s deleted with chat %s", destroyed, chat_id)
     except Exception:

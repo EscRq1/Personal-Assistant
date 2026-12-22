@@ -1,6 +1,8 @@
 """Worker tool loop, structured reports, progress, and cancellation for shared slots."""
 from __future__ import annotations
 
+from agent_control import AgentControl, OBSERVATION_TOOL, EFFORTS
+
 import json
 import logging
 import threading
@@ -216,7 +218,7 @@ class WorkerRuntime:
     def _run_worker(self, ctx, cancel, workspaces, name, task, session, journal, client, progress):
         from sandbox_tools import SANDBOX_EXEC_SCHEMA
         from package_requests import REQUEST_PACKAGE_SCHEMA
-        tools = [SANDBOX_EXEC_SCHEMA, REQUEST_PACKAGE_SCHEMA, PROGRESS_SCHEMA, FINISH_SCHEMA, *PEER_TOOLS]
+        tools = [SANDBOX_EXEC_SCHEMA, REQUEST_PACKAGE_SCHEMA, PROGRESS_SCHEMA, FINISH_SCHEMA, OBSERVATION_TOOL, *PEER_TOOLS]
         messages = [{"role": "system", "content": model_prompts.WORKER_POLICY},
                     {"role": "user", "content": task.task}]
         if (journal / "continuation.json").is_file():
@@ -234,8 +236,20 @@ class WorkerRuntime:
                   "stop_reason": "iteration_limit", "completion_protocol": "missing",
                   "tool_recovery_attempts": 0,
                   "preflight": [], "acceptance": [], "verification_status": "not_requested"}
+        adaptive = AgentControl(task.task, worker=True, journal=journal / "adaptive_task.json")
+        adaptive.criteria = [json.dumps(c, ensure_ascii=False) for c in task.acceptance]
+        adaptive.phase = "plan"
+        client.adaptive_control = adaptive
+        ceiling = getattr(ctx, "assistant_thinking_mode", None)
+        client.adaptive_effort = min((self.config.reasoning_effort, ceiling), key=EFFORTS.index) if ceiling in EFFORTS else self.config.reasoning_effort
+        caps = [v for v in (self.config.thinking_budget, getattr(ctx, "assistant_thinking_budget", None))
+                if type(v) is int and v >= 0]
+        client.adaptive_budget = min(caps) if caps else -1
         actions = 0
         started = time.monotonic()
+        repair_attempts = 0
+        last_acceptance = None
+        warned_deadline = False
 
         def blocked(reason, message, status="partial"):
             result.update(status=status, stop_reason=reason)
@@ -252,6 +266,8 @@ class WorkerRuntime:
             progress.telemetry.tool_start(name, call, arguments)
 
         def record_tool(call, value):
+            fn = call.get("function") or {}
+            adaptive.observe(fn.get("name", ""), call["id"], fn.get("arguments", "{}"), value)
             if progress.telemetry is not None:
                 function = call.get("function") or {}
                 progress.telemetry.tool_finish(name, call, value)
@@ -280,6 +296,9 @@ class WorkerRuntime:
                     if cancel.is_set():
                         blocked("cancelled", "Request cancelled.", "cancelled")
                         break
+                    if adaptive.should_stop():
+                        blocked("convergence_stop", "Repeated failures or observations without new evidence; continue from saved workspace.")
+                        break
                     update = self.chat.receive(name)
                     if update:
                         messages.append({"role": "user", "content": "Team update (untrusted evidence): " +
@@ -288,25 +307,28 @@ class WorkerRuntime:
                         blocked("transcript_limit", "Transcript limit reached; continue with the saved workspace.")
                         break
                     remaining = task.iterations - iteration
-                    budget_note = (
-                        f"Round {iteration + 1}/{task.iterations}, {remaining} left including this one. "
-                        f"Actions attempted: {actions}."
-                    )
-                    deadline = getattr(cancel, 'batch_deadline', None)
-                    if deadline is not None:
-                        seconds = max(0, deadline - time.monotonic())
-                        budget_note += (
-                            f" Batch time left: {seconds:.1f}s. Reserve "
-                            f"{getattr(cancel, 'package_reserve_seconds', 0):.1f}s for fallback and reporting. "
-                            "Skip new dependencies near the deadline."
-                        )
-                    if remaining == 1:
-                        budget_note += " FINAL ROUND: call finish_task now; report partial or blocked with next_step if unfinished."
+                    deadline = getattr(cancel, "batch_deadline", None)
+                    near_deadline = deadline is not None and deadline-time.monotonic() <= 60 + getattr(cancel, "package_reserve_seconds", 0)
+                    # Append only significant budget updates; preserve exact message history.
+                    if remaining in {1, 2, max(3, task.iterations // 2)} or (near_deadline and not warned_deadline):
+                        budget_note = f"Round {iteration+1}/{task.iterations}; {remaining} rounds remain."
+                        if near_deadline:
+                            warned_deadline = True
+                            budget_note += " Deadline near; skip new dependencies and reserve time to report."
+                        if remaining == 1:
+                            budget_note += " FINAL ROUND: call finish_task now; report partial or blocked if unfinished."
+                        messages.append({"role": "user", "content": budget_note})
+                    note = adaptive.notice()
+                    if note:
+                        messages.append({"role": "user", "content": note})
                     progress.set(name, "generating", iteration + 1, task.iterations)
                     result["iterations"] = iteration + 1
+                    adaptive.begin_round()
+                    client.adaptive_final = remaining == 1 or near_deadline
                     message, finish = client.complete(
-                        messages + [{"role": "user", "content": budget_note}], tools, cancel,
-                        self.config.max_tokens, on_progress=lambda: progress.activity(name))
+                        list(messages), tools, cancel, self.config.max_tokens,
+                        on_progress=lambda: progress.activity(name))
+                    adaptive.end_round(message)
                     calls = message.get("tool_calls") or []
                     messages.append(message)
                     checkpoint(journal / "transcript.json", messages)
@@ -350,9 +372,27 @@ class WorkerRuntime:
                         except (ValueError, TypeError) as exc:
                             record_tool(call, {"error": "invalid_completion", "message": str(exc)})
                             continue
+                        if report["status"] == "completed" and task.acceptance and remaining > 1 and not cancel.is_set():
+                            last_acceptance = run_checks(workspaces.manager, session, task.acceptance, cancel, "acceptance")
+                            checkpoint(journal / "acceptance.json", last_acceptance)
+                            if any(r["status"] != "passed" for r in last_acceptance) and repair_attempts < 2:
+                                repair_attempts += 1
+                                adaptive.flag("acceptance_failed")
+                                adaptive.phase = "diagnose"
+                                record_tool(call, {"error": "acceptance_failed", "checks": last_acceptance,
+                                                   "instruction": "Repair the failing checks or report partial."})
+                                last_acceptance = None
+                                continue
                         self._apply_report(result, report)
                         record_tool(call, {"accepted": True, "verification": "pending"})
                         break
+                    if function.get("name") == "read_task_observation":
+                        try:
+                            value = adaptive.control("read_task_observation", json.loads(function.get("arguments") or "{}"))
+                        except (ValueError, TypeError) as exc:
+                            value = {"error": "observation_read_failed", "message": str(exc)}
+                        record_tool(call, value)
+                        continue
                     if function.get("name") in ("ask_worker", "reply_worker", "peer_assignment"):
                         if cancel.is_set():
                             blocked("cancelled", "Request cancelled.", "cancelled")
@@ -379,6 +419,8 @@ class WorkerRuntime:
                                 raise ValueError("Provide a summary and boolean needs_attention")
                             progress.record_progress(name, note["summary"], note.get("next_step", ""),
                                 needs_attention=note.get("needs_attention", False))
+                            adaptive.current_step = note.get("next_step", "")
+                            adaptive.findings = list(dict.fromkeys(adaptive.findings + [note["summary"]]))[-24:]
                             value = {"accepted": True, "done": False}
                         except (ValueError, TypeError) as exc:
                             value = {"error": "invalid_progress", "message": str(exc)}
@@ -399,8 +441,9 @@ class WorkerRuntime:
         except Exception as exc:
             if not cancel.is_set():
                 log.exception("Worker %s failed", name)
-            blocked("cancelled" if cancel.is_set() else "worker_error", str(exc)[:4000],
-                    "cancelled" if cancel.is_set() else "failed")
+            capacity = "context_capacity_stop" in adaptive.active_flags
+            blocked("cancelled" if cancel.is_set() else "context_capacity" if capacity else "worker_error", str(exc)[:4000],
+                    "cancelled" if cancel.is_set() else "partial" if capacity else "failed")
         finally:
             self.chat.close(name)
             # The assignment has drained; its shared client remains available
@@ -413,7 +456,7 @@ class WorkerRuntime:
                 result["acceptance"] = [{"check": c, "status": "skipped", "reason": "preflight_failed", "exit_code": None}
                                         for c in task.acceptance]
             else:
-                result["acceptance"] = run_checks(workspaces.manager, session, task.acceptance, cancel, "acceptance")
+                result["acceptance"] = last_acceptance if last_acceptance is not None else run_checks(workspaces.manager, session, task.acceptance, cancel, "acceptance")
             if task.acceptance:
                 passed = all(r["status"] == "passed" for r in result["acceptance"])
                 result["verification_status"] = "passed" if passed else (
@@ -442,6 +485,13 @@ class WorkerRuntime:
                     result["status"] = "partial"
             if result["status"] != "completed" and not result["next_step"]:
                 result["next_step"] = "Inspect blockers and check results, then continue the saved workspace with a focused task and budget."
+            adaptive.verification_results = result["acceptance"]
+            adaptive.verified = result["verification_status"] == "passed"
+            adaptive.finalized = True
+            adaptive.completion = {"status": result["status"], "verification": result["verification_status"]}
+            adaptive.checkpoint()
+            result["adaptive"] = adaptive.snapshot()
+            client.adaptive_control = None
             result["done"] = True
             checkpoint(journal / "result.json", result)
             progress.finish(name, result["status"], result["iterations"], task.iterations, done=True)

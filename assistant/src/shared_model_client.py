@@ -37,6 +37,10 @@ class SharedModelClient:
         self._socket = self._connection = None
         self._stopped = False
         self.failed = False
+        self.adaptive_control = None
+        self.adaptive_effort = None
+        self.adaptive_budget = None
+        self.adaptive_final = False
         with _registry_lock:
             _clients.add(self)
 
@@ -99,9 +103,14 @@ class SharedModelClient:
             if cancel.is_set():
                 raise InterruptedError("Shared request cancelled")
             payload = {"model": self.model,
-                "messages": self._messages(messages, max_tokens), "tools": tools,
+                "messages": (self.adaptive_control.prepare(messages, tools, self.spec.context_size,
+                    reserve=max_tokens if max_tokens > 0 else 4096) if self.adaptive_control else
+                    self._messages(messages, max_tokens)), "tools": tools,
                 "tool_choice": "auto", "parallel_tool_calls": False,
                 "stream": True, "cache_prompt": True, "max_tokens": max_tokens}
+            if self.adaptive_control and self.adaptive_control.context_estimate + (max_tokens if max_tokens > 0 else 4096) > self.spec.context_size:
+                self.adaptive_control.flag("context_capacity_stop")
+                raise ValueError("Worker context capacity estimate exceeded; continue from saved transcript/workspace with a focused assignment.")
             policy = self.config
             payload["chat_template_kwargs"] = {
                 "enable_thinking": policy.enable_thinking,
@@ -109,6 +118,13 @@ class SharedModelClient:
             # Pass both the API-level value and the template kwarg so an
             # embedded Qwen template sees the explicitly selected role effort.
             payload["reasoning_effort"] = policy.reasoning_effort if policy.enable_thinking else "none"
+            if self.adaptive_control:
+                decision = self.adaptive_control.decision(self.adaptive_effort or policy.reasoning_effort,
+                    self.adaptive_budget, enabled=policy.enable_thinking, final=self.adaptive_final)
+                payload.update(decision)
+                payload["chat_template_kwargs"] = {
+                    "enable_thinking": policy.enable_thinking and decision["reasoning_effort"] != "none",
+                    "reasoning_effort": decision["reasoning_effort"]}
             payload = self.router.sessions.request(payload, self.spec.slot)
             parts = urlsplit(self.url)
             if parts.scheme not in {"http", "https"} or not parts.hostname:
@@ -157,6 +173,8 @@ class SharedModelClient:
                     event = json.loads(data)
                     if event.get("error"):
                         raise RuntimeError("Shared inference error: " + str(event["error"]))
+                    if self.adaptive_control:
+                        self.adaptive_control.usage(event.get("usage"))
                     if not event.get("choices"):
                         continue
                     choice = event["choices"][0]

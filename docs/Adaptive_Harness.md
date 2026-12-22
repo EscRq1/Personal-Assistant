@@ -1,0 +1,99 @@
+# Adaptive execution harness
+
+The controller is shared Python code, not another model or resident slot. The main assistant remains in slot 0. Worker delegation is optional and unchanged. Observer requests are not adaptive; they keep their existing dedicated policies.
+
+## Main graph
+
+```mermaid
+flowchart TD
+    U[User request / update] --> I[Adaptive inference within menu ceilings]
+    I --> D{Model response}
+    D -->|Direct answer| F[Finalize]
+    D -->|Ordinary tool| T[Existing tool dispatch]
+    D -->|begin_task| P[Structured objective, plan, criteria]
+    P --> C[Checkpoint and choose next effort]
+    T --> S[Observe output / evaluate signals]
+    S -->|Complexity threshold| P2[Promote to structured mode]
+    P2 --> C
+    S -->|Normal progress or repair| C
+    C --> K[Append evidence / compact old observations if necessary]
+    K --> I
+    D -->|complete_task| V[Optional sandbox acceptance checks]
+    V -->|Failed| S
+    V -->|Passed or partial| C
+    S -->|Convergence stop / user iteration ceiling| R[Final response without tools]
+    R --> F
+```
+
+A direct answer does not need to call a router or task tool. The first inference uses the selected ceiling for unknown requests; high-precision trivial greetings and acknowledgements downshift to low/256; short, plain definition requests downshift to medium/2048. The model calls `begin_task` alone for a substantive task. The controller also promotes tool-based work automatically when observed complexity crosses configured thresholds. Promotion does not spawn workers. The three task control tools count against the existing tool-round limit.
+
+Optional structured checks are command/file checks in the original main sandbox using the existing worker acceptance-check implementation. Do not use main acceptance checks for an unadopted worker candidate. Commands must run with sandbox restrictions; they cannot grant new capabilities. A passing check does not prove all prose criteria are met. An incomplete structured task is recorded as unverified, and unmet executable checks produce a warning.
+
+## Inference policy
+
+The control menu is still the authority. The menu effort and thinking-token budget are per-inference upper bounds, not a whole-turn token budget. A worker also respects its configured `reasoning_effort`, `enable_thinking`, and optional `thinking_budget` in agents.json. The tighter worker/menu ceiling wins. Existing worker slot and iteration configuration is unchanged.
+
+| Phase | Proposed effort | Proposed thinking tokens |
+|---|---|---:|
+| Routine action | low | 256 |
+| Explore | low | 768 |
+| Plan | high | 4096 |
+| Implement | medium | 2048 |
+| Diagnose | high | 4096 |
+| Recover | xhigh | 8192 |
+| Verify | low | 512 |
+| Finalize | low | 512 |
+
+These are proposals, clamped to user limits; e.g. high + 8192 yields recover at high + 8192, explore at low + 768, and verify at low + 512. A zero budget requests no reasoning; -1 means no user budget ceiling. No separate classification inference. Engine/model support for effort and budget fields is required; the controller does not forcibly interrupt internal reasoning at a token boundary. Existing engines and runtime endpoints are unchanged.
+
+## Signals and progress
+
+`Thresholds` in `assistant/src/agent_control.py` defines the initial defaults:
+
+| Signal | Default trigger |
+|---|---|
+| round_threshold | 5 model rounds |
+| tool_call_threshold | 8 observed tool results |
+| generated_token_threshold | 6000 generated tokens (estimated if SSE usage absent) |
+| consecutive_failures | 2 consecutive tool failures |
+| repeated_action / repeated_observation | same call / same call and exact result twice |
+| stagnation | 4 rounds without a new successful observation |
+| elapsed_threshold | 180 seconds on a tool-based turn |
+| path_threshold | 6 distinct explicit path arguments (not verified modified files) |
+| convergence_stop | 8 rounds without new successful evidence AND repeated observations or consecutive failures |
+| context_compacted / context_pressure | estimated prompt exceeds 24k tokens |
+| context_capacity_stop | worker estimated input and response reserve exceed per-worker context hint |
+
+Other flags distinguish failed sandbox execution/repository inspection, timeouts, denied approvals, cancellation, truncated outputs, repository scan limits, failed acceptance, user changes, invalid control operations and unverified completion. Historical flags remain available even if a current failure is resolved. The controller deduplicates notices and reduces repeated unchanged calls; progress reports alone do not establish actual successful execution. Thresholds are tunable in code and are not statistically calibrated. Main convergence stop does not override an active swarm's existing drain protocol.
+
+The health score is an operational heuristic, not a calibrated probability that the answer is correct. Evidence includes command exit status, changed observations, validation results and tool errors; neither arbitrary output changes nor positive exit status imply semantic correctness.
+
+## Context and cache
+
+- Reuse stable histories and append board updates only when meaningful state changes.
+- Worker budget and deadline reminders are appended at milestones instead of replaced every round.
+- Preserve initial instructions, user turns, assistant calls, paired tool messages and recent evidence.
+- At 24k estimated tokens, compact older large eligible observations to stable head/tail previews with IDs. Original in-turn observations remain recoverable through `read_task_observation`. Existing worker output caps still apply.
+- No extra model-based summarization and no engine KV allocation/reset commands. A one-time compaction necessarily invalidates the suffix's KV cache. Matching prefix components are a diagnostic, not a KV hit rate. Tool schema changes and existing desktop image retirement can also invalidate engine cache.
+- Main context is a soft threshold; worker context is checked against its configured size with an approximate count and response reserve. Token estimates are not exact model tokenization.
+
+## Persistent task state
+
+Structured and tool-based main tasks checkpoint atomically under
+`${XDG_STATE_HOME:-$HOME/.local/state}/personal-assistant/tasks/`.
+All state files contain local task metadata (objective, criteria, findings, signals, verification and completion). Direct answers do not create task files. Chat saving rebinds draft context IDs; chat deletion removes matching main task checkpoints.
+
+To explicitly continue a previous incomplete task in the same conversation, the model calls `begin_task` with `resume_latest: true`. It restores the most recent matching structured checkpoint among the newest 200 files, not past tool execution authority. It never reruns old commands, inherits previous approval, or treats previous verification as current. The existing sandbox workspace is independently managed; files must be re-inspected. Previous observation contents are not automatically restored across turns. A new user update invalidates the existing plan, acceptance and completion.
+
+Worker state is written as `adaptive_task.json` alongside existing assignment journals. Explicit worker resume continues to use the existing `resume_from` mechanism and saved workspace, with a fresh controller. Worker checks may be attempted before accepting `finish_task`, leaving up to two repair attempts within the original iteration limit, then the existing final acceptance gate remains authoritative. Worker errors or convergence stops preserve partial work and reports.
+
+## Validation and tuning
+
+Run:
+
+```bash
+python -m unittest discover -s tests -p test_agent_control.py -v
+python -m unittest discover -s tests
+```
+
+Compare matched tasks before and after: elapsed time, completion quality and test outcomes; number of rounds and tool calls; measured or estimated generated tokens; cached tokens when the server exposes them; convergence stops and failed/partial rates. Reproduce on each enabled engine and model with actual streaming usage. Avoid optimizing only decode tokens/s: repeated prefills, unnecessary tool work and model-load switches can dominate end-to-end latency.

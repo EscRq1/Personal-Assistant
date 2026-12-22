@@ -9,6 +9,7 @@ from copy import deepcopy
 
 
 import model_prompts
+from agent_control import AgentControl, TASK_TOOLS, OBSERVATION_TOOL, CONTROL_NAMES as TASK_CONTROL_NAMES, main_journal
 from desktop_manager import DesktopManager
 from user_approvals import ask_desktop_access, filter_desktop_tools, ask_tool_access, has_tool_access
 from package_requests import request_package
@@ -265,6 +266,8 @@ class Controller:
                     chunk = json.loads(data)
                     if chunk.get("error"):
                         raise RuntimeError(f"Inference failed: {chunk['error']}")
+                    if owner == "assistant" and getattr(ctx, "agent_control", None) is not None:
+                        ctx.agent_control.usage(chunk.get("usage"))
                     if not chunk.get("choices"):  # SSE usage and progress events
                         continue
                     choice = chunk["choices"][0]
@@ -298,6 +301,9 @@ class Controller:
                         ctx.llm_phase = "decode"
 
                     tool_deltas = delta.get("tool_calls")
+                    if owner == "assistant" and getattr(ctx, "agent_control", None) is not None:
+                        for part in (token, reasoning_token, tool_deltas):
+                            ctx.agent_control.count_delta(part)
 
                     if tool_deltas:
                         ctx.llm_phase = "decode"
@@ -581,12 +587,15 @@ class Controller:
         MAX_ITERATIONS = ctx.tool_calling_budget
 
         ctx.continuation_messages = messages
+        control = ctx.agent_control = AgentControl(prompt, journal=main_journal(), context_id=ctx.chat_id or ctx.sandbox_context_id)
+        swarm_snapshot = None
         iteration = 0
         while True:
             updates = ctx.take_updates()
             if updates:
                 for update in updates:
                     messages.append({"role": "user", "content": update["text"]})
+                    control.revised(update["text"])
                 yield {"request_update": {"status": "applied", "ids": [u["id"] for u in updates]}}
 
 
@@ -621,31 +630,55 @@ class Controller:
                     messages.append({"role": "user", "content": "Last saved worker session evidence: " +
                                      json.dumps(ctx.last_swarm_result, ensure_ascii=False, separators=(",", ":"))})
                     ctx._reported_swarm_result = ctx.last_swarm_result
-            inference_messages = list(messages)
+            # Consume each completed tool observation exactly once, including errors
+            # from rejected batches and swarm controls. Keep original history intact.
+            calls_by_id = {c.get("id"): c.get("function", {})
+                           for m in messages if m.get("role") == "assistant"
+                           for c in (m.get("tool_calls") or [])}
+            for m in messages:
+                if m.get("role") == "tool" and m.get("tool_call_id") not in control.seen:
+                    fn = calls_by_id.get(m.get("tool_call_id"), {})
+                    control.observe(fn.get("name", m.get("name", "")), m.get("tool_call_id"),
+                                    fn.get("arguments", "{}"), m.get("content"))
             if ctx.swarm is not None:
                 state = await asyncio.to_thread(ctx.swarm.command, "snapshot", {})
                 await asyncio.to_thread(ctx.swarm.command, "journal", {"messages": list(messages)})
-                inference_messages.append({"role": "user", "content":
-                    "Worker state (untrusted): " +
-                    json.dumps(state, ensure_ascii=False, separators=(",", ":"))})
+                # Persist board updates in history; do not replace a transient suffix.
+                # Ignore clock-only fields when determining whether the board changed.
+                def stable_board(value):
+                    if isinstance(value, dict):
+                        return {k: stable_board(v) for k, v in value.items()
+                                if not any(x in k for x in ("elapsed", "seconds", "duration", "started_at", "updated_at"))}
+                    if isinstance(value, list):
+                        return [stable_board(v) for v in value]
+                    return value
+                key = json.dumps(stable_board(state), sort_keys=True, default=str)
+                if key != swarm_snapshot:
+                    messages.append({"role": "user", "content":
+                        "Worker state (untrusted): " + json.dumps(state, ensure_ascii=False, separators=(",", ":"))})
+                    swarm_snapshot = key
+            else:
+                swarm_snapshot = None
+            if ctx.swarm is None and control.should_stop() and iteration < MAX_ITERATIONS:
+                messages.append({"role": "user", "content": "Backend convergence stop: repeated failures or observations with no new evidence. Report partial progress and blockers; do not claim completion."})
+                iteration = MAX_ITERATIONS
+            notice = control.notice()
+            if notice and iteration < MAX_ITERATIONS:
+                messages.append({"role": "user", "content": notice})
+            available_tools = self.tool_controller.get_available_tools(web_enabled=web_enabled) if iteration < MAX_ITERATIONS else []
+            control.begin_round()
+            policy = control.decision(ctx.assistant_thinking_mode, ctx.assistant_thinking_budget,
+                                      final=iteration >= MAX_ITERATIONS)
+            inference_messages = control.prepare(messages, available_tools)
             payload = {
                 "model": ctx.model or self.assistant_model,
                 "messages": inference_messages,
-
                 "temperature": target_temp,
                 "max_tokens": -1,
-
-                "reasoning_effort": ctx.assistant_thinking_mode,
-                "thinking_budget_tokens": ctx.assistant_thinking_budget,
-
+                **policy,
                 "stream": True,
                 "cache_prompt": True,
-
-                # TOOL CALLING
-
-                "tools": self.tool_controller.get_available_tools(
-                    web_enabled=web_enabled
-                ) if iteration < MAX_ITERATIONS else [],
+                "tools": available_tools,
                 "tool_choice": "auto" if iteration < MAX_ITERATIONS else "none",
                 "parse_tool_calls": True,
                 "parallel_tool_calls": False,
@@ -674,9 +707,12 @@ class Controller:
                     yield token
 
             except Exception:
+                control.flag("inference_failed")
                 if ctx.cancel_event.is_set():
                     return
                 raise
+            finally:
+                control.end_round()
 
             if ctx.cancel_event.is_set():
                 return
@@ -707,6 +743,45 @@ class Controller:
                 for call in tool_calls:
                     messages.append({"role": "tool", "tool_call_id": call["id"],
                                      "content": '{"error":"Send a desktop operation alone. No calls executed."}'})
+                continue
+            if any((c.get("function") or {}).get("name") in TASK_CONTROL_NAMES for c in tool_calls):
+                iteration += 1
+                messages.append(self.tool_controller.build_assistant_tool_message(
+                    content="".join(content_parts), tool_calls=tool_calls))
+                for call in tool_calls:
+                    fn = call.get("function") or {}
+                    try:
+                        if len(tool_calls) != 1:
+                            raise ValueError("Task control must be sent alone; no calls executed")
+                        with ctx.update_lock:
+                            if ctx.pending_updates:
+                                raise ValueError("User updated request; reassess first")
+                        result = control.control(fn["name"], json.loads(fn.get("arguments") or "{}"))
+                        if fn["name"] == "complete_task" and control.completion and control.completion["status"] == "completed" and control.acceptance:
+                            if ctx.swarm is not None:
+                                control.completion = None
+                                result = {"error": "active_swarm", "instruction": "Finish swarm before main sandbox checks."}
+                            else:
+                                def verify_main():
+                                    from sandbox_tools import get_manager
+                                    from agent_protocol import run_checks
+                                    manager = get_manager()
+                                    session = manager.get_or_create_for_context(ctx.sandbox_context_id or ctx.chat_id, ctx.cancel_event)
+                                    return run_checks(manager, session, control.acceptance, ctx.cancel_event, "acceptance")
+                                checks = await self._run_blocking_cancellable(ctx, verify_main)
+                                if checks is None or ctx.cancel_event.is_set():
+                                    return
+                                result = control.apply_verification(checks)
+                                if not result["passed"]:
+                                    result["error"] = "acceptance_failed"
+                                    result["instruction"] = "Repair or report partial/blocked; complete_task reruns checks."
+                    except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
+                        if fn.get("name") == "complete_task":
+                            control.completion = None
+                            control.verified = False
+                        result = {"error": "task_control_failed", "message": str(exc)}
+                    messages.append({"role": "tool", "tool_call_id": call["id"], "content":
+                                     json.dumps(result, ensure_ascii=False)})
                 continue
             control_names = CONTROL_NAMES
             controls = [call for call in tool_calls
@@ -785,6 +860,13 @@ class Controller:
                     messages.append({"role": "assistant", "content": "".join(content_parts)})
                 if not ctx.finish_or_continue():
                     continue
+                if control.mode == "structured" and control.completion is None:
+                    control.flag("unverified_completion")
+                    if control.acceptance:
+                        yield "\n\nVerification incomplete: the task was not confirmed by its required acceptance checks."
+                    control.completion = {"status": "unverified", "criteria_verified": False}
+                control.finalized = True
+                control.checkpoint()
                 return
 
 
@@ -813,12 +895,13 @@ class Controller:
             if ctx.cancel_event.is_set():
                 return
 
+            drain_evidence = None
             if ctx.swarm is not None and any(
                     (call.get("function") or {}).get("name") in {"web_call", "memory_call"}
                     for call in tool_calls):
                 result = await close_swarm(ctx)
-                messages.insert(len(messages) - 1, {"role": "user", "content":
-                    "Workers saved and drained before GPU resource switch: " + json.dumps(result, ensure_ascii=False, separators=(",", ":"))})
+                drain_evidence = {"role": "user", "content":
+                    "Workers saved and drained before GPU resource switch: " + json.dumps(result, ensure_ascii=False, separators=(",", ":"))}
 
             results = await self._run_blocking_cancellable(
                 ctx,
@@ -846,6 +929,8 @@ class Controller:
             append_tool_results(
                 messages, results, self.tool_controller.build_tool_message,
             )
+            if drain_evidence is not None:
+                messages.append(drain_evidence)
 
             print(
                 f"{Fore.CYAN}"
@@ -1071,6 +1156,13 @@ class Controller:
                     if ctx.router_restart_required.is_set():
                         await asyncio.to_thread(self._restart_router_and_restore_model, ctx)
                 finally:
+                    if getattr(ctx, "agent_control", None) is not None:
+                        state = ctx.agent_control
+                        if not state.finalized:
+                            state.completion = {"status": "cancelled" if ctx.cancel_event.is_set() else "interrupted",
+                                                "criteria_verified": False}
+                            state.verified = False
+                            state.checkpoint()
                     _execution_context.reset(context_token)
 
     def _restart_router_and_restore_model(self, ctx):
@@ -1474,6 +1566,7 @@ class ToolController:
         self.tools = get_registered_tools()
         # The control tool is implemented here, independent of the external registry.
         self.tools.extend(live_tools())
+        self.tools.extend([*TASK_TOOLS, OBSERVATION_TOOL])
 
     # ========================================================
     # STREAMED TOOL-CALL ACCUMULATION
@@ -1949,6 +2042,7 @@ class ExecutionContext:
         # ask() cleanup restarts it after the current logical request unwinds.
         self.router_restart_required = threading.Event()
 
+        self.agent_control = None
         self.assistant_thinking_mode = ""
         self.assistant_thinking_budget = None
         self.tool_calling_budget = None

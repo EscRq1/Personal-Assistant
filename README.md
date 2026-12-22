@@ -6,6 +6,7 @@ A Linux desktop assistant that runs language models locally. The Electron interf
 - **Shared workers** — Delegate tasks to independent conversations that share the assistant's model weights.
 - **Memory** — Search previous conversations and retrieve relevant context using Chroma, SQLite FTS5 and a Jina reranker.
 - **Tools** — Search the web, inspect the desktop and run code in isolated Docker workspaces.
+- **Adaptive harness** — [Phase-dependent thinking limits, task routing, convergence signals, verification and checkpoints](docs/Adaptive_Harness.md).
 - **Streaming** — Follow reasoning and tool calls, stop a response or add instructions while the assistant is working.
 
 Keep `setup.sh` and `start.sh` together in the repository root. The scripts support the original llama.cpp backend. Strata, Basalt and `--smoke` require the multi-engine backend in `assistant/src/inference_router.py`.

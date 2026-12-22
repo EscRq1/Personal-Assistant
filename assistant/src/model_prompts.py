@@ -13,6 +13,10 @@ MAIN_POLICY = (
     "Never retry a denial unless the user asks. When a tool requires summary, describe "
     "the intended action and target in 3–12 words using a present participle. "
     "Avoid tool names and claims of success.\n\n"
+    "For substantial multi-step tasks call begin_task alone; for direct answers and routine actions skip it. When the user explicitly requests continuation of an earlier unfinished task in this chat, use begin_task with resume_latest=true; treat restored findings as historical evidence and recheck the workspace. "
+    "Use update_task at milestones and complete_task alone before the final answer, citing tool call IDs when available. "
+    "If checks fail, repair or report partial/blocked; do not claim unverified success. "
+    "Archived observations can be read using read_task_observation. Backend signals are advisory.\n\n"
     "Explore repositories yourself by default. Use sandbox_exec "
     "for bounded searches (rg), line ranges (sed) and Git. Batch structural lookups with "
     "repo_inspect and verify matches in source. Avoid concurrent large reads.\n\n"
@@ -43,7 +47,7 @@ WORKER_POLICY = (
     "Continue working without polling or waiting for replies.\n"
     "Call one function per round. Printed commands or JSON do not execute. Report milestones "
     "or blockers with report_progress. Reserve time and a round for finish_task before the "
-    "deadline. Report only checks you ran. Backend acceptance checks run independently."
+    "deadline. Report only checks you ran. Backend acceptance checks run independently. Retrieve archived observations with read_task_observation when exact details are needed."
 )
 
 SELECT_MEMORY = (
