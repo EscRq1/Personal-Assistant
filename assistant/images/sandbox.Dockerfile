@@ -179,4 +179,12 @@ RUN --network=none set -eux; \
     pdfinfo /tmp/latex-test/article/smoke.pdf; \
     rm -rf /tmp/latex-test /tmp/texmf-var /tmp/texmf-config /tmp/cache
 
+USER root
+RUN python -m pip install --no-cache-dir tree-sitter==0.25.2 tree-sitter-python==0.25.0 \
+    tree-sitter-javascript==0.25.0 tree-sitter-typescript==0.23.2 \
+    tree-sitter-c==0.24.1 tree-sitter-cpp==0.23.4
+COPY assistant/images/repo_inspect.py /opt/repo_inspect.py
+USER sandbox
+RUN --network=none /usr/local/bin/python -I -c "import runpy; p=runpy.run_path('/opt/repo_inspect.py')['parser_for']; [p(x) for x in ('python','typescript','tsx','javascript','c','cpp')]"
+
 CMD ["bash"]
