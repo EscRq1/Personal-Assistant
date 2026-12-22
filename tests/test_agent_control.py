@@ -112,7 +112,7 @@ class AdaptiveControlTests(unittest.TestCase):
             c.read_observation("other")
 
     def test_usage_and_notice_dedup(self):
-        c = AgentControl("Fix", thresholds=Thresholds(generated=20, calls=1))
+        c = AgentControl("Fix", thresholds=Thresholds(generated=20, calls=1, routing_score=3))
         c.begin_round()
         c.usage({"completion_tokens": 23, "prompt_tokens": 110, "prompt_tokens_details": {"cached_tokens": 100}})
         c.end_round()
@@ -154,7 +154,7 @@ class AdaptiveControlTests(unittest.TestCase):
         self.assertFalse(AgentControl(prompt, worker=True).initialization_required())
 
     def test_hard_gate_after_calls_even_if_engine_reuses_ids(self):
-        c = AgentControl("Help", thresholds=Thresholds(rounds=100, calls=8))
+        c = AgentControl("Help", thresholds=Thresholds(rounds=100, calls=8, routing_score=24))
         for i in range(8):
             self.assertFalse(c.initialization_required())
             c.begin_round()
@@ -182,7 +182,7 @@ class AdaptiveControlTests(unittest.TestCase):
         for response in ([], [{"id": "x", "function": {"name": "sandbox_exec", "arguments": "{}"}}],
                          [{"id": "x", "function": {"name": "begin_task", "arguments": "{}"}}],
                          [{"id": "x", "function": {"name": "begin_task", "arguments": "not json"}}]):
-            c = AgentControl("Fix", thresholds=Thresholds(calls=1))
+            c = AgentControl("Fix", thresholds=Thresholds(calls=1, routing_score=3))
             c.begin_round()
             c.observe("sandbox_exec", "existing", {"command": "ls"}, {"exit_code": 0})
             self.assertTrue(c.initialization_required())
@@ -204,6 +204,62 @@ class AdaptiveControlTests(unittest.TestCase):
                 c.control("begin_task", {"objective": "Duplicate"})
             c.revised("Change requirement")
             self.assertTrue(c.initialization_required())
+
+    def test_weighted_routing_mixed_workload(self):
+        sequences = [
+            (["sandbox_exec"] * 4, 4, 12),
+            (["repo_inspect"] * 6, 6, 12),
+            (["sandbox_exec", "repo_inspect", "sandbox_exec"], 3, 14),
+            (["repo_inspect", "sandbox_exec", "repo_inspect"], 3, 13),
+            (["sandbox_exec"] * 6 + ["repo_inspect"] * 2, 4, 28),
+        ]
+        for names, expected_trigger, expected_score in sequences:
+            with self.subTest(names=names):
+                c = AgentControl("Look into this")
+                trigger = None
+                for i, name in enumerate(names):
+                    c.begin_round()
+                    c.observe(name, str(i), {"path": f"file{i}"}, {"exit_code": 0, "stdout": f"result{i}"})
+                    if c.initialization_required() and trigger is None:
+                        trigger = i + 1
+                self.assertEqual(trigger, expected_trigger)
+                self.assertEqual(c.routing_snapshot()["score"], expected_score)
+                self.assertIn("routing_score_threshold", c.flags)
+                self.assertEqual([x["function"]["name"] for x in c.initialization_tools()], ["begin_task"])
+
+    def test_research_volume_is_not_routing_evidence(self):
+        c = AgentControl("Find information", thresholds=Thresholds(elapsed=0, generated=1))
+        for i in range(30):
+            c.begin_round()
+            c.usage({"completion_tokens": 1000})
+            c.end_round()
+            name = "web_call" if i % 2 else "memory_call"
+            c.observe(name, str(i), {"query": str(i)}, {"content": str(i)})
+        self.assertEqual(c.calls, 30)
+        self.assertEqual(c.routing_snapshot()["score"], 0)
+        self.assertEqual(c.mode, "lightweight")
+        self.assertFalse(c.initialization_required())
+        self.assertTrue({"round_threshold", "tool_call_threshold", "elapsed_threshold",
+                         "generated_token_threshold"} <= c.flags)
+        self.assertNotIn("auto_escalated", c.flags)
+
+    def test_weighted_routing_window_rejections_and_revision(self):
+        c = AgentControl("Investigate", thresholds=Thresholds(routing_score=100, routing_window=3))
+        c.observe("sandbox_exec", "1", {}, {"exit_code": 1})
+        c.observe("repo_inspect", "2", {}, {"status": "not_executed"})
+        c.observe("repo_inspect", "3", {}, {"exit_code": 0})
+        self.assertEqual(c.routing_snapshot()["score"], 11)
+        self.assertEqual(c.routing_snapshot()["mixed_bonus"], 6)
+        c.observe("sandbox_exec", "4", {}, {"error": "invalid_arguments"})
+        c.observe("sandbox_exec", "5", {}, {"cancelled": True})
+        c.observe("sandbox_exec", "6", {}, {"approved": False})
+        self.assertEqual(c.routing_snapshot()["score"], 11)
+        for i in range(3):
+            c.observe("web_call", f"web{i}", {}, {"content": str(i)})
+        self.assertEqual(c.routing_snapshot()["score"], 5)
+        self.assertEqual(c.routing_snapshot()["mixed_bonus"], 0)
+        c.revised("New request")
+        self.assertEqual(c.routing_snapshot()["score"], 0)
 
     def test_worker_cannot_change_task_scope(self):
         c = AgentControl("Worker assignment", worker=True)

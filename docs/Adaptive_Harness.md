@@ -25,7 +25,7 @@ flowchart TD
     R --> F
 ```
 
-A direct answer does not need to call a router or task tool. The first inference uses the selected ceiling for unknown requests; high-precision trivial greetings and acknowledgements downshift to low/256; short, plain definition requests downshift to medium/2048. The model calls `begin_task` alone for a substantive task. The controller also promotes tool-based work automatically when observed complexity crosses configured thresholds. Promotion does not spawn workers. A conservative initial rule also routes explicit multi-component software patch requests directly into structured mode. A structured but undeclared task now has a mandatory initialization gate: the next round exposes only `begin_task` and accepts only a standalone declaration with nonempty steps and criteria. Other or malformed calls are never dispatched. If the model ignores the gate, the backend creates a provisional task locally and resumes normal dispatch, without another planning retry. The model can refine this provisional declaration once. If no tool rounds remain, the backend initializes locally without raising the user's budget. The checkpoint records `task_declared`, `task_origin` (model/backend/worker), `task_initialization_required`, `task_initialized_by_gate`, and `backend_task_initialized` as applicable. Duplicate or missing engine tool call IDs are normalized before dispatch so repeated IDs cannot suppress the runtime call counter. The three task control tools count against the existing tool-round limit.
+A direct answer does not need to call a router or task tool. The first inference uses the selected ceiling for unknown requests; high-precision trivial greetings and acknowledgements downshift to low/256; short, plain definition requests downshift to medium/2048. The model calls `begin_task` alone for a substantive task. The controller also promotes tool-based work automatically when weighted routing evidence crosses its configured threshold. Promotion does not spawn workers. A conservative initial rule also routes explicit multi-component software patch requests directly into structured mode. A structured but undeclared task now has a mandatory initialization gate: the next round exposes only `begin_task` and accepts only a standalone declaration with nonempty steps and criteria. Other or malformed calls are never dispatched. If the model ignores the gate, the backend creates a provisional task locally and resumes normal dispatch, without another planning retry. The model can refine this provisional declaration once. If no tool rounds remain, the backend initializes locally without raising the user's budget. The checkpoint records `task_declared`, `task_origin` (model/backend/worker), `task_initialization_required`, `task_initialized_by_gate`, and `backend_task_initialized` as applicable. Duplicate or missing engine tool call IDs are normalized before dispatch so repeated IDs cannot suppress the runtime call counter. The three task control tools count against the existing tool-round limit.
 
 Optional structured checks are command/file checks in the original main sandbox using the existing worker acceptance-check implementation. Do not use main acceptance checks for an unadopted worker candidate. Commands must run with sandbox restrictions; they cannot grant new capabilities. A passing check does not prove all prose criteria are met. An incomplete structured task is recorded as unverified, and unmet executable checks produce a warning.
 
@@ -46,12 +46,43 @@ The control menu is still the authority. The menu effort and thinking-token budg
 
 These are proposals, clamped to user limits; e.g. high + 8192 yields recover at high + 8192, explore at low + 768, and verify at low + 512. A zero budget requests no reasoning; -1 means no user budget ceiling. No separate classification inference. Engine/model support for effort and budget fields is required; the controller does not forcibly interrupt internal reasoning at a token boundary. Existing engines and runtime endpoints are unchanged.
 
+## Weighted adaptive routing
+
+Successful and genuinely failed tool operations count once per observed result. Approval denial,
+cancellation, not-executed calls, invalid arguments and task-control/status operations do not add
+routing weight. General web/memory research alone remains lightweight even after many tool calls,
+high token use, or elapsed time. Those generic thresholds remain available for convergence and
+resource diagnostics; they no longer trigger structured mode by themselves.
+
+| Tool | Routing points |
+|---|---:|
+| sandbox_exec / swarm_exec | 3 |
+| repo_inspect | 2 |
+| desktop_act / request_package | 1 |
+| delegate_worker / delegate_workers | 2 |
+| web_call / memory_call / read-only lookups / unknown tools | 0 |
+| Both execution and repo_inspect in the last 12 non-meta attempted tools | +6 (once) |
+
+Default threshold: **12**. Four sandbox executions, six repository inspections, or a mix of
+two sandbox executions and one repository inspection reach it. One sandbox execution plus
+one repository inspection scores 11; the next weighted action may trigger initialization.
+Six sandbox executions and two inspections score 28, although routing will have triggered
+earlier. The base accumulates within the current request revision; the mixed bonus is recent
+and never stacks. Structured mode does not revert when the mixed bonus expires.
+
+The next inference uses the existing mandatory initialization gate, never an advisory-only
+prompt. The terminal prints `[AGENT ROUTING]` with score, threshold, tool counts, mixed bonus,
+mode and task declaration status. The same breakdown is stored in the task checkpoint under
+`routing`. Weights and thresholds are heuristic starting values, configurable in code.
+
 ## Signals and progress
 
 `Thresholds` in `assistant/src/agent_control.py` defines the initial defaults:
 
 | Signal | Default trigger |
 |---|---|
+| routing_score_threshold | 12 weighted routing points (main assistant only) |
+| mixed_execution_inspection | execution and repo inspection in recent routing window |
 | round_threshold | 5 model rounds |
 | tool_call_threshold | 8 observed tool results |
 | generated_token_threshold | 6000 generated tokens (estimated if SSE usage absent) |

@@ -28,6 +28,13 @@ LEVELS = {"routine": ("low", 256), "explore": ("low", 768),
 CONTROL_NAMES = {"begin_task", "update_task", "complete_task", "read_task_observation"}
 READABLE = {"sandbox_exec", "repo_inspect", "swarm_exec", "web_call", "memory_call",
             "search_current_chat", "get_chat_turn", "read_task_observation"}
+# Routing evidence is intentionally separate from health/progress counters.
+# Research, memory lookups, approval prompts and status polling are zero-weight.
+ROUTING_WEIGHTS = {"sandbox_exec": 3, "swarm_exec": 3, "repo_inspect": 2,
+                   "desktop_act": 1, "request_package": 1,
+                   "delegate_worker": 2, "delegate_workers": 2}
+ROUTING_EXECUTION = {"sandbox_exec", "swarm_exec"}
+
 META = CONTROL_NAMES | {"report_progress", "finish_task", "workers_status",
                        "peer_assignment", "ask_worker", "reply_worker", "worker_messages"}
 
@@ -80,6 +87,9 @@ OBSERVATION_TOOL = obj_schema("read_task_observation", "Read a previously archiv
 
 @dataclass(frozen=True)
 class Thresholds:
+    routing_score: int = 12
+    routing_mixed_bonus: int = 6
+    routing_window: int = 12
     rounds: int = 5
     calls: int = 8
     generated: int = 6000
@@ -132,6 +142,8 @@ class AgentControl:
         self.active_flags = set()
         self.events = deque(maxlen=128)
         self.call_counts = Counter()
+        self.routing_counts = Counter()
+        self.routing_recent = deque(maxlen=self.thresholds.routing_window)
         self.result_counts = Counter()
         self.outcomes = {}
         self.seen = set()
@@ -161,7 +173,8 @@ class AgentControl:
                                  + (10 if self.verified else 0)))
         return dict(id=self.id, context_id=self.context_id, resumed_from=self.resumed_from, last_policy=self.last_policy,
                     context_estimate=self.context_estimate, observed_paths=sorted(self.observed_paths), mode=self.mode, phase=self.phase, objective=self.objective,
-                    revision=self.revision, task_declared=self.task_declared, task_origin=self.task_origin, plan=self.plan, criteria=self.criteria, current_step=self.current_step,
+                    revision=self.revision, task_declared=self.task_declared, task_origin=self.task_origin,
+                    routing=self.routing_snapshot(), plan=self.plan, criteria=self.criteria, current_step=self.current_step,
                     acceptance=self.acceptance, verification_results=self.verification_results, finalized=self.finalized,
                     findings=self.findings, blockers=self.blockers, completed_steps=self.completed_steps,
                     rounds=self.rounds, tool_calls=self.calls, generated_tokens=self.generated,
@@ -194,6 +207,8 @@ class AgentControl:
         self.revision += 1
         self.task_declared = False
         self.task_origin = None
+        self.routing_counts.clear()
+        self.routing_recent.clear()
         self.objective = (self.objective + "\nUser update: " + text)[-16000:]
         self.completion = None
         self.verified = False
@@ -259,6 +274,14 @@ class AgentControl:
         partial = isinstance(nested, list) and any(isinstance(i, dict) and i.get("error") for i in nested)
         failed = bool(d.get("error")) or (type(code) is int and code != 0) or status in {"failed", "error", "timeout"} or bool(d.get("timed_out")) or partial
         failure = failed and not cancelled and not denied
+        # Count actual attempted tool operations, not merely requests rejected by the
+        # dispatch gate, approval denials or cancellation. Failed real executions still
+        # carry complexity evidence. Meta tools never increase routing score.
+        rejected = d.get("error") in ("invalid_arguments", "invalid_control_arguments",
+                                     "task_control_failed", "unknown_tool") if isinstance(d.get("error"), str) else False
+        if name not in META and not cancelled and not denied and not rejected:
+            self.routing_recent.append(name)
+            self.routing_counts[name] += 1
         if name not in META:
             for key in ("path", "paths", "file", "files"):
                 paths = args.get(key, [])
@@ -335,11 +358,28 @@ class AgentControl:
                                 (self.calls > 0 and time.monotonic()-self.started >= t.elapsed, "elapsed_threshold")):
             if condition:
                 self.flag(flag)
-        if self.mode == "lightweight" and self.active_flags & {
-            "round_threshold", "tool_call_threshold", "generated_token_threshold", "consecutive_failures",
-            "repeated_observation", "stagnation", "elapsed_threshold", "path_threshold"}:
-            self.mode = "structured"
+        # Generic latency/volume/failure signals remain available for diagnostics and
+        # convergence, but are not evidence of an implementation task by themselves.
+        routing = self.routing_snapshot()
+        if routing["mixed_bonus"]:
+            self.flag("mixed_execution_inspection")
+        else:
+            self.active_flags.discard("mixed_execution_inspection")
+        if self.mode == "lightweight" and not self.worker and routing["score"] >= t.routing_score:
+            self.mode, self.phase = "structured", "plan"
+            self.flag("routing_score_threshold")
             self.flag("auto_escalated")
+            self.events.append({"round": self.rounds, "signal": "weighted_routing", **routing})
+
+    def routing_snapshot(self):
+        base = sum(ROUTING_WEIGHTS.get(name, 0) * count for name, count in self.routing_counts.items())
+        recent = set(self.routing_recent)
+        mixed = bool(recent & ROUTING_EXECUTION and "repo_inspect" in recent)
+        bonus = self.thresholds.routing_mixed_bonus if mixed else 0
+        return {"score": base + bonus, "base": base, "mixed_bonus": bonus,
+                "threshold": self.thresholds.routing_score, "tool_counts": dict(self.routing_counts),
+                "recent_window": self.thresholds.routing_window,
+                "recent_tools": list(self.routing_recent)}
 
     def route_initial(self):
         """High-precision early routing; runtime thresholds cover uncertain requests."""
@@ -470,7 +510,7 @@ class AgentControl:
         self.last_signal_round = self.rounds
         text = "Backend signals (heuristic, not proof): " + ", ".join(actionable) + ". "
         if "auto_escalated" in actionable and not self.worker:
-            text += "Task is structured; the backend requires initialization before further work. "
+            text += f"Weighted routing score {self.routing_snapshot()['score']}/{self.thresholds.routing_score}; the backend requires initialization before further work. "
         if set(actionable) & {"consecutive_failures", "stagnation", "repeated_observation", "tool_timeout"}:
             text += "Avoid repeating unchanged failed actions. Inspect concrete error evidence, narrow scope or report a blocker. "
         if "user_update" in actionable:

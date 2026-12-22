@@ -635,11 +635,19 @@ class Controller:
             calls_by_id = {c.get("id"): c.get("function", {})
                            for m in messages if m.get("role") == "assistant"
                            for c in (m.get("tool_calls") or [])}
+            observed_now = False
             for m in messages:
                 if m.get("role") == "tool" and m.get("tool_call_id") not in control.seen:
+                    observed_now = True
                     fn = calls_by_id.get(m.get("tool_call_id"), {})
                     control.observe(fn.get("name", m.get("name", "")), m.get("tool_call_id"),
                                     fn.get("arguments", "{}"), m.get("content"))
+            if observed_now:
+                routing = control.routing_snapshot()
+                print(f"{Fore.CYAN}[AGENT ROUTING] mode={control.mode} "
+                      f"score={routing['score']}/{routing['threshold']} "
+                      f"mixed_bonus={routing['mixed_bonus']} counts={routing['tool_counts']} "
+                      f"task_declared={control.task_declared}")
             if ctx.swarm is not None:
                 state = await asyncio.to_thread(ctx.swarm.command, "snapshot", {})
                 await asyncio.to_thread(ctx.swarm.command, "journal", {"messages": list(messages)})
@@ -781,7 +789,7 @@ class Controller:
                     content="".join(content_parts), tool_calls=tool_calls))
                 for call in tool_calls:
                     messages.append({"role": "tool", "tool_call_id": call["id"],
-                                     "content": '{"error":"Send a desktop operation alone. No calls executed."}'})
+                                     "content": '{"status":"not_executed","error":"Send a desktop operation alone. No calls executed."}'})
                 continue
             if any((c.get("function") or {}).get("name") in TASK_CONTROL_NAMES for c in tool_calls):
                 iteration += 1
@@ -819,6 +827,8 @@ class Controller:
                             control.completion = None
                             control.verified = False
                         result = {"error": "task_control_failed", "message": str(exc)}
+                        if len(tool_calls) != 1:
+                            result["status"] = "not_executed"
                     messages.append({"role": "tool", "tool_call_id": call["id"], "content":
                                      json.dumps(result, ensure_ascii=False)})
                 continue
@@ -832,7 +842,7 @@ class Controller:
                     iteration += 1
                     for call in tool_calls:
                         messages.append({"role": "tool", "tool_call_id": call["id"],
-                            "content": json.dumps({"error": "Call one control tool at a time; no calls executed."})})
+                            "content": json.dumps({"status": "not_executed", "error": "Call one control tool at a time; no calls executed."})})
                     continue
                 call = controls[0]
                 name = call["function"]["name"]
