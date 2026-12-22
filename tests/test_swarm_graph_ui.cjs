@@ -127,6 +127,53 @@ pendingEdge.click();
 assert(root.query(".swarm-edge-inspector").textContent.includes("agent1 → agent2"), "edge inspector shows endpoints");
 assert(root.query(".swarm-edge-inspector").textContent.includes("Can you inspect the parser?"), "edge inspector shows real preview");
 
+// Three workers expose the bottom-pair case where an inward arc crosses the orchestrator.
+const threeWorkerTelemetry = {
+    tools: telemetry.tools,
+    messages: [
+        { id: 3, from: "agent1", to: "agent2", text: "Top to bottom right", delivery: "presented" },
+        { id: 4, from: "agent2", to: "agent3", text: "Bottom pair", delivery: "presented" },
+        { id: 5, from: "agent3", to: "agent1", text: "Bottom left to top", delivery: "presented" }
+    ]
+};
+const threeWorkerStage = {
+    batch_id: "batch-three-workers", status: "running", done: false,
+    agents: {
+        orchestrator: { phase: "orchestrating", status: "running", done: false, iterations_used: 1, iterations_allocated: 8 },
+        agent1: { phase: "generating", status: "running", done: false, iterations_used: 2, iterations_allocated: 8 },
+        agent2: { phase: "generating", status: "running", done: false, iterations_used: 3, iterations_allocated: 8 },
+        agent3: { phase: "generating", status: "running", done: false, iterations_used: 4, iterations_allocated: 8 }
+    }, telemetry: threeWorkerTelemetry
+};
+graph.update(threeWorkerStage);
+flush();
+const orchestratorNode = root.queryAll(".swarm-node").find(node => node.classList.contains("orchestrator"));
+const orchestratorTransform = orchestratorNode.getAttribute("transform").match(/translate\(([-\d.]+) ([-\d.]+)\)/);
+const orchestratorBox = orchestratorNode.query("rect").attributes;
+const clearance = {
+    left: Number(orchestratorTransform[1]) + Number(orchestratorBox.x) - 5,
+    right: Number(orchestratorTransform[1]) + Number(orchestratorBox.x) + Number(orchestratorBox.width) + 5,
+    top: Number(orchestratorTransform[2]) + Number(orchestratorBox.y) - 5,
+    bottom: Number(orchestratorTransform[2]) + Number(orchestratorBox.y) + Number(orchestratorBox.height) + 5
+};
+const peerEdges = root.queryAll(".swarm-edge").filter(node => !node.classList.contains("control"));
+assert.strictEqual(peerEdges.length, 3, "three-worker messages render direct peer edges");
+for (const edge of peerEdges) {
+    const match = edge.getAttribute("d").match(/^M ([-\d.]+) ([-\d.]+) Q ([-\d.]+) ([-\d.]+) ([-\d.]+) ([-\d.]+)$/);
+    assert(match, `peer edge has a quadratic path: ${edge.getAttribute("d")}`);
+    const [startX, startY, controlX, controlY, endX, endY] = match.slice(1).map(Number);
+    for (let step = 0; step <= 500; step += 1) {
+        const t = step / 500;
+        const u = 1 - t;
+        const x = u * u * startX + 2 * u * t * controlX + t * t * endX;
+        const y = u * u * startY + 2 * u * t * controlY + t * t * endY;
+        assert(!(x > clearance.left && x < clearance.right && y > clearance.top && y < clearance.bottom),
+            `${edge.getAttribute("aria-label")} crosses the orchestrator at (${x}, ${y})`);
+    }
+}
+assert.strictEqual(root.queryAll(".control").filter(node => node.classList.contains("swarm-edge")).length, 3,
+    "three-worker control edges remain present");
+
 const tabs = root.queryAll(".swarm-dashboard-tab");
 tabs.find(tab => tab.dataset.tab === "states").click();
 assert.strictEqual(root.query(".swarm-panel-graph").hidden, true, "graph tab hides");
