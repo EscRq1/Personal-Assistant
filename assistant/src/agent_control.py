@@ -122,6 +122,7 @@ class AgentControl:
         self.acceptance, self.verification_results = [], []
         self.finalized = False
         self.task_declared = worker
+        self.task_origin = "worker" if worker else None
         self.rounds = self.calls = self.generated = self.failures = self.consecutive_failures = 0
         self.usage_rounds = 0
         self.last_prompt_tokens = self.cached_tokens = None
@@ -148,6 +149,7 @@ class AgentControl:
         self.current_round_chars = 0
         self.current_usage = None
         self.resumed_from = None
+        self.route_initial()
 
     def snapshot(self):
         # This is a heuristic health indicator, NOT a calibrated probability of correctness.
@@ -159,7 +161,7 @@ class AgentControl:
                                  + (10 if self.verified else 0)))
         return dict(id=self.id, context_id=self.context_id, resumed_from=self.resumed_from, last_policy=self.last_policy,
                     context_estimate=self.context_estimate, observed_paths=sorted(self.observed_paths), mode=self.mode, phase=self.phase, objective=self.objective,
-                    revision=self.revision, plan=self.plan, criteria=self.criteria, current_step=self.current_step,
+                    revision=self.revision, task_declared=self.task_declared, task_origin=self.task_origin, plan=self.plan, criteria=self.criteria, current_step=self.current_step,
                     acceptance=self.acceptance, verification_results=self.verification_results, finalized=self.finalized,
                     findings=self.findings, blockers=self.blockers, completed_steps=self.completed_steps,
                     rounds=self.rounds, tool_calls=self.calls, generated_tokens=self.generated,
@@ -191,6 +193,7 @@ class AgentControl:
     def revised(self, text):
         self.revision += 1
         self.task_declared = False
+        self.task_origin = None
         self.objective = (self.objective + "\nUser update: " + text)[-16000:]
         self.completion = None
         self.verified = False
@@ -202,6 +205,7 @@ class AgentControl:
         self.last_progress_round = self.rounds
         self.phase = "plan"
         self.flag("user_update")
+        self.route_initial()
         self.checkpoint()
 
     def begin_round(self):
@@ -337,6 +341,81 @@ class AgentControl:
             self.mode = "structured"
             self.flag("auto_escalated")
 
+    def route_initial(self):
+        """High-precision early routing; runtime thresholds cover uncertain requests."""
+        if self.worker or self.task_declared or self.mode == "structured":
+            return
+        prompt = self.objective.lower()
+        # Explicit deliverable + source changes, or several concrete change requests.
+        # Avoid turning ordinary questions about implementation into execution tasks.
+        if re.match(r"\s*(?:how (?:would|could|can|does|do|should)|what (?:is|are)|why|can you explain)\b", prompt):
+            return
+        actions = set(re.findall(r"\b(?:implement|patch|fix|refactor|customize|modify|update|add|change|redesign|build|collect)\b", prompt))
+        software = re.search(r"\b(?:backend|frontend|repository|code|module|tool|graph|app|tests|source|implementation)\b", prompt)
+        artifact = (re.search(r"\b(?:output|return|provide|generate|create|prepare|deliver)\b[^\n.]{0,100}\bpatch\b", prompt)
+                    or re.search(r"\b(?:output|return|provide|generate|create|prepare|deliver)\b[^\n]{0,100}\.patch\b", prompt))
+        if software and ((artifact and actions) or (len(prompt) >= 300 and len(actions) >= 3)):
+            self.mode, self.phase = "structured", "plan"
+            self.flag("initial_task_route")
+
+    def initialization_required(self):
+        return not self.worker and self.mode == "structured" and not self.task_declared
+
+    def initialization_tools(self):
+        """A single portable schema, not an engine-specific forced-tool API."""
+        import copy
+        schema = copy.deepcopy(TASK_TOOLS[0])
+        schema["function"]["description"] = (
+            "Required task initialization. Reuse all work already done. "
+            "Record only remaining steps and explicit success criteria; do not restart work."
+        )
+        schema["function"]["parameters"]["required"] = ["objective", "steps", "success_criteria"]
+        return [schema]
+
+    def initialize_from_model(self, calls):
+        """Accept only an exact standalone declaration containing meaningful planning."""
+        if not self.initialization_required():
+            raise ValueError("No pending task initialization")
+        if len(calls) != 1 or (calls[0].get("function") or {}).get("name") != "begin_task":
+            raise ValueError("Required standalone begin_task was not returned")
+        args = json.loads(calls[0]["function"].get("arguments") or "{}")
+        if not isinstance(args, dict) or not any(bounded_list(args.get("steps", []))) or not any(bounded_list(args.get("success_criteria", []))):
+            raise ValueError("Task initialization requires nonempty steps and success criteria")
+        result = self.control("begin_task", args)
+        self.flag("task_initialized_by_gate")
+        self.checkpoint()
+        result["flags"] = sorted(self.active_flags)
+        return result
+
+    def initialize_backend(self, reason):
+        """Bounded fallback: never let an ignored gate cause a second planning round."""
+        if not self.initialization_required():
+            raise ValueError("No pending task initialization")
+        result = self.control("begin_task", {
+            "objective": self.objective.strip() or "Complete the current user request",
+            "steps": ["Review existing evidence and remaining requirements",
+                      "Carry out the remaining authorized work",
+                      "Verify the result and report any unmet requirements"],
+            "success_criteria": ["Satisfy the latest user request; report any unverified or unfinished requirements"],
+        })
+        self.task_origin = "backend"
+        self.flag("backend_task_initialized")
+        self.events.append({"round": self.rounds, "signal": "initialization_fallback", "reason": reason})
+        self.checkpoint()
+        result["task_origin"] = self.task_origin
+        result["flags"] = sorted(self.active_flags)
+        return result
+
+    @staticmethod
+    def unique_call_ids(calls, previous_ids):
+        """Some compatible engines reuse call_0 or omit IDs on subsequent requests."""
+        used = set(previous_ids)
+        for call in calls:
+            if not call.get("id") or call["id"] in used:
+                call["id"] = "call_" + uuid.uuid4().hex
+            used.add(call["id"])
+        return calls
+
     def should_stop(self):
         if (self.calls and self.rounds - self.last_progress_round >= self.thresholds.stop_no_progress
                 and self.active_flags & {"repeated_observation", "consecutive_failures"}):
@@ -354,7 +433,7 @@ class AgentControl:
             return {"reasoning_effort": "none", "thinking_budget_tokens": 0}
         upper = effort if effort in EFFORTS else "low"
         upper_cap = cap if type(cap) is int and cap >= -1 else -1
-        if self.rounds <= 1 and not self.calls and not final and not self.worker:
+        if self.rounds <= 1 and not self.calls and not final and not self.worker and self.mode == "direct":
             # Only high-precision trivial requests are downshifted before any model output.
             if re.fullmatch(r"(hi|hello|hey|thanks|thank you|ok|okay)[!. ]*", self.objective.strip(), re.I):
                 level = "low"
@@ -391,7 +470,7 @@ class AgentControl:
         self.last_signal_round = self.rounds
         text = "Backend signals (heuristic, not proof): " + ", ".join(actionable) + ". "
         if "auto_escalated" in actionable and not self.worker:
-            text += "Task is structured; use begin_task if a plan/criteria are missing. "
+            text += "Task is structured; the backend requires initialization before further work. "
         if set(actionable) & {"consecutive_failures", "stagnation", "repeated_observation", "tool_timeout"}:
             text += "Avoid repeating unchanged failed actions. Inspect concrete error evidence, narrow scope or report a blocker. "
         if "user_update" in actionable:
@@ -446,7 +525,7 @@ class AgentControl:
             resume = args.get("resume_latest", False)
             if type(resume) is not bool:
                 raise ValueError("resume_latest must be boolean")
-            if self.task_declared:
+            if self.task_declared and self.task_origin != "backend":
                 raise ValueError("Task already started; use update_task")
             previous = self.resume_latest() if resume else {}
             plan, criteria = bounded_list(args.get("steps", previous.get("plan", []))), bounded_list(args.get("success_criteria", previous.get("criteria", [])))
@@ -459,12 +538,13 @@ class AgentControl:
                 self.current_step = bounded_text(previous.get("current_step", ""))
                 self.flag("task_resumed")
             self.task_declared = True
+            self.task_origin = "model"
             self.objective, self.plan, self.criteria = objective, plan, criteria
             self.acceptance, self.verification_results = list(checks), []
             self.mode, self.phase = "structured", "plan"
             self.completion, self.verified = None, False
-        elif self.mode != "structured":
-            raise ValueError("No structured task; use begin_task")
+        elif not self.task_declared:
+            raise ValueError("No initialized task; use begin_task")
         elif name == "update_task":
             phase = args.get("phase", self.phase)
             if phase not in LEVELS and phase != self.phase:
@@ -495,7 +575,7 @@ class AgentControl:
                                "successful_command_ids": positive, "criteria_verified": False}
             self.phase = "finalize"
         self.checkpoint()
-        return {"task_id": self.id, "mode": self.mode, "phase": self.phase, "completion": self.completion,
+        return {"task_id": self.id, "mode": self.mode, "task_origin": self.task_origin, "phase": self.phase, "completion": self.completion,
                 "plan": self.plan, "criteria": self.criteria, "acceptance": self.acceptance,
                 "current_step": self.current_step, "findings": self.findings, "blockers": self.blockers,
                 "completed_steps": self.completed_steps, "resumed_from": self.resumed_from,

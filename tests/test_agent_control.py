@@ -139,6 +139,72 @@ class AdaptiveControlTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 outsider.control("begin_task", {"objective": "Continue", "resume_latest": True})
 
+    def test_initial_route_concrete_multicomponent_patch(self):
+        prompt = ("Fix graph edges so they connect vertex borders and expand the click target. "
+                  "Also customize orchestrator to worker reporting edges. One more backend change: "
+                  "implement collect_workers with batching arguments and patch the actual tool logic. "
+                  "Use the latest app as baseline. Output only the .patch file.")
+        c = AgentControl(prompt)
+        self.assertTrue(c.initialization_required())
+        self.assertIn("initial_task_route", c.flags)
+        c.begin_round()
+        self.assertEqual(c.decision("high", 8192)["thinking_budget_tokens"], 4096)
+        self.assertFalse(AgentControl("How would you implement this backend patch?").initialization_required())
+        self.assertFalse(AgentControl("What is adaptive inference?").initialization_required())
+        self.assertFalse(AgentControl(prompt, worker=True).initialization_required())
+
+    def test_hard_gate_after_calls_even_if_engine_reuses_ids(self):
+        c = AgentControl("Help", thresholds=Thresholds(rounds=100, calls=8))
+        for i in range(8):
+            self.assertFalse(c.initialization_required())
+            c.begin_round()
+            calls = [{"id": "call_0", "function": {"name": "sandbox_exec"}}]
+            c.unique_call_ids(calls, c.seen)
+            c.observe("sandbox_exec", calls[0]["id"], {"command": f"echo {i}"}, {"exit_code": 0, "stdout": str(i)})
+        self.assertEqual(c.calls, 8)
+        self.assertTrue(c.initialization_required())
+        self.assertIn("tool_call_threshold", c.flags)
+        self.assertEqual([schema["function"]["name"] for schema in c.initialization_tools()], ["begin_task"])
+        self.assertFalse(c.task_declared)
+        with self.assertRaises(ValueError):
+            c.control("complete_task", {"status": "completed", "summary": "done"})
+        call = {"id": "plan", "function": {"name": "begin_task",
+                "arguments": json.dumps({"objective": "Help", "steps": ["finish remaining work"],
+                                         "success_criteria": ["working result"]})}}
+        c.initialize_from_model([call])
+        self.assertTrue(c.task_declared)
+        self.assertEqual(c.task_origin, "model")
+        self.assertFalse(c.initialization_required())
+        self.assertEqual(c.calls, 8)
+        self.assertIn("task_initialized_by_gate", c.flags)
+
+    def test_gate_refusal_fallback_no_retry_or_fabricated_evidence(self):
+        for response in ([], [{"id": "x", "function": {"name": "sandbox_exec", "arguments": "{}"}}],
+                         [{"id": "x", "function": {"name": "begin_task", "arguments": "{}"}}],
+                         [{"id": "x", "function": {"name": "begin_task", "arguments": "not json"}}]):
+            c = AgentControl("Fix", thresholds=Thresholds(calls=1))
+            c.begin_round()
+            c.observe("sandbox_exec", "existing", {"command": "ls"}, {"exit_code": 0})
+            self.assertTrue(c.initialization_required())
+            with self.assertRaises(ValueError):
+                c.initialize_from_model(response)
+            c.initialize_backend("invalid or absent declaration")
+            self.assertEqual(c.task_origin, "backend")
+            self.assertFalse(c.initialization_required())
+            self.assertEqual(set(c.outcomes), {"existing"})
+            self.assertEqual(c.acceptance, [])
+            self.assertFalse(c.verified)
+            self.assertIn("backend_task_initialized", c.snapshot()["flags"])
+            with self.assertRaises(ValueError):
+                c.initialize_backend("duplicate")
+            c.control("begin_task", {"objective": "Fix", "steps": ["finish"], "success_criteria": ["fixed"]})
+            self.assertEqual(c.task_origin, "model")
+            self.assertFalse(c.initialization_required())
+            with self.assertRaises(ValueError):
+                c.control("begin_task", {"objective": "Duplicate"})
+            c.revised("Change requirement")
+            self.assertTrue(c.initialization_required())
+
     def test_worker_cannot_change_task_scope(self):
         c = AgentControl("Worker assignment", worker=True)
         with self.assertRaises(ValueError):

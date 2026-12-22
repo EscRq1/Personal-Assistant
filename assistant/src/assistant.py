@@ -665,7 +665,23 @@ class Controller:
             notice = control.notice()
             if notice and iteration < MAX_ITERATIONS:
                 messages.append({"role": "user", "content": notice})
-            available_tools = self.tool_controller.get_available_tools(web_enabled=web_enabled) if iteration < MAX_ITERATIONS else []
+            initialize_task = control.initialization_required() and iteration < MAX_ITERATIONS
+            if control.initialization_required() and not initialize_task:
+                # Do not consume extra iterations after the user's limit or convergence stop.
+                initialized = control.initialize_backend("tool budget exhausted or convergence stop")
+                messages.append({"role": "user", "content": "Backend task state (no further tool budget): " +
+                                 json.dumps(initialized, ensure_ascii=False)})
+            if initialize_task:
+                control.phase = "plan"
+                control.flag("task_initialization_required")
+                messages.append({"role": "user", "content":
+                    "Backend routing decision: this is a structured task. The only permitted action in this round "
+                    "is begin_task with objective, remaining steps and success criteria. Reuse existing results; "
+                    "do not repeat completed work or spawn workers solely because the task is structured."})
+                available_tools = control.initialization_tools()
+                print(f"{Fore.CYAN}[AGENT] required begin_task initialization; other tools disabled")
+            else:
+                available_tools = self.tool_controller.get_available_tools(web_enabled=web_enabled) if iteration < MAX_ITERATIONS else []
             control.begin_round()
             policy = control.decision(ctx.assistant_thinking_mode, ctx.assistant_thinking_budget,
                                       final=iteration >= MAX_ITERATIONS)
@@ -704,7 +720,8 @@ class Controller:
                     if isinstance(token, str):
                         content_parts.append(token)
 
-                    yield token
+                    if not initialize_task or not isinstance(token, str):
+                        yield token
 
             except Exception:
                 control.flag("inference_failed")
@@ -719,7 +736,7 @@ class Controller:
 
 
             if ctx.update_event.is_set():
-                if content_parts:
+                if content_parts and not initialize_task:
                     messages.append({"role": "assistant", "content": "".join(content_parts)})
                 continue
 
@@ -732,6 +749,28 @@ class Controller:
                     accumulated_tools
                 )
             )
+            control.unique_call_ids(tool_calls, calls_by_id)
+            if initialize_task:
+                # This gate is enforced by the backend, even if an engine ignores the
+                # filtered tool schema or the model emits text instead of a tool call.
+                with ctx.update_lock:
+                    if ctx.pending_updates:
+                        continue
+                    try:
+                        result = control.initialize_from_model(tool_calls)
+                    except (ValueError, TypeError, KeyError, OSError):
+                        result = control.initialize_backend("missing or invalid begin_task")
+                        messages.append({"role": "user", "content":
+                            "Backend initialized the structured task because no valid begin_task was returned. "
+                            "Refine the provisional plan with begin_task if needed, then continue from existing evidence. "
+                            + json.dumps(result, ensure_ascii=False)})
+                    else:
+                        messages.append(self.tool_controller.build_assistant_tool_message(
+                            content="", tool_calls=tool_calls))
+                        messages.append({"role": "tool", "tool_call_id": tool_calls[0]["id"],
+                                         "content": json.dumps(result, ensure_ascii=False)})
+                iteration += 1
+                continue
             if tool_calls and iteration >= MAX_ITERATIONS:
                 raise RuntimeError("Assistant returned tool calls after exhausting its tool budget.")
             if len(tool_calls) > 1 and any(

@@ -16,7 +16,7 @@ MAIN_POLICY = (
     "For substantial multi-step tasks call begin_task alone; for direct answers and routine actions skip it. When the user explicitly requests continuation of an earlier unfinished task in this chat, use begin_task with resume_latest=true; treat restored findings as historical evidence and recheck the workspace. "
     "Use update_task at milestones and complete_task alone before the final answer, citing tool call IDs when available. "
     "If checks fail, repair or report partial/blocked; do not claim unverified success. "
-    "Archived observations can be read using read_task_observation. Backend signals are advisory.\n\n"
+    "Archived observations can be read using read_task_observation. Backend health signals are advisory, but a backend-required begin_task round is mandatory. If the backend initializes a provisional task, refine it if needed and continue without restarting completed work.\n\n"
     "Explore repositories yourself by default. Use sandbox_exec "
     "for bounded searches (rg), line ranges (sed) and Git. Batch structural lookups with "
     "repo_inspect and verify matches in source. Avoid concurrent large reads.\n\n"
