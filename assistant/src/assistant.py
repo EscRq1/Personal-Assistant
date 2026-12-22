@@ -9,8 +9,10 @@ from copy import deepcopy
 
 
 import model_prompts
+from reasoning_capabilities import apply_effort_policy
+from agent_control import AgentControl, TASK_TOOLS, CONTROL_NAMES as TASK_CONTROL_NAMES, main_journal
 from desktop_manager import DesktopManager
-from user_approvals import ask_desktop_access, filter_desktop_tools, ask_tool_access, has_tool_access
+from user_approvals import ask_desktop_access, filter_desktop_tools, ask_tool_access, has_tool_access, approvals
 from package_requests import request_package
 from tools.desktop_tools import (
     DESKTOP_INSTRUCTIONS, DESKTOP_NAMES,
@@ -83,6 +85,46 @@ def _tool_stage(tool_call, fallback="Executing tool"):
             else fallback
         ),
     }
+
+def _task_request_log(ctx, call):
+    fn = call.get("function") or {}
+    name = fn.get("name")
+    if name not in TASK_CONTROL_NAMES:
+        return
+    try:
+        args = json.loads(fn.get("arguments") or "{}")
+    except (ValueError, TypeError):
+        args = {}
+    if not isinstance(args, dict):
+        args = {}
+    detail = next((args[k] for k in ("summary", "reason", "objective")
+                   if isinstance(args.get(k), str) and args[k].strip()), "Execute task control")
+    if isinstance(args.get("stage_id"), str):
+        detail = f"Stage {args['stage_id']}: {detail}"
+    ctx.task_event(name, "requested", detail, call_id=call.get("id"))
+
+
+def _task_result_log(ctx, call, result, *, source="model"):
+    fn = call.get("function") or {}
+    name = fn.get("name")
+    if name not in TASK_CONTROL_NAMES:
+        return
+    if result.get("error") or result.get("status") in {"not_executed", "denied", "expired", "cancelled", "rejected"}:
+        status = result.get("status") or "rejected"
+        detail = result.get("message") or result.get("instruction") or result.get("error") or status
+    else:
+        status = "ok"
+        task_status = result.get("task_status")
+        active = result.get("active_stage") or {}
+        detail = f"Task {task_status}" if task_status else "Task control accepted"
+        if active:
+            detail += f"; stage {active['id']} ({active['calls']}/{active['budget']} calls)"
+        if name in {"begin_task", "update_task", "resume_task"} and result.get("stages"):
+            detail += "; plan: " + " -> ".join(f"{stage['id']} ({stage['budget']})" for stage in result["stages"])
+        if name == "task_checkpoint":
+            detail += "; milestone recorded"
+    ctx.task_event(name, status, detail, source=source, call_id=call.get("id"))
+
 
 class Controller:
 
@@ -230,6 +272,24 @@ class Controller:
                 self._queue_put(loop, queue, ("done", None))
                 return
 
+            # Query the actually resident model, not an unloaded alias. The
+            # ResourceManager lock prevents model switching during discovery.
+            if owner == "assistant" and ctx.agent_control is not None:
+                caps = self.router.reasoning_capabilities(payload["model"])
+                if ctx.cancel_event.is_set() or ctx.update_event.is_set():
+                    self._queue_put(loop, queue, ("done", None))
+                    return
+                policy = ctx.agent_control.decision(ctx.assistant_thinking_mode,
+                    ctx.assistant_thinking_budget, final=payload.get("tool_choice") == "none",
+                    capabilities=caps)
+                payload = apply_effort_policy(dict(payload), policy)
+                print(f"{Fore.CYAN}[REASONING POLICY] model={payload['model']} "
+                      f"menu={ctx.assistant_thinking_mode} "
+                      f"effective_ceiling={ctx.agent_control.effective_effort_ceiling} "
+                      f"selected={policy.get('reasoning_effort', 'off')} "
+                      f"budget={policy['thinking_budget_tokens']}")
+            if owner == "assistant":
+                self._audit_update_prompt(ctx, payload)
             ctx.begin_llm(payload["model"])
 
             try:
@@ -265,6 +325,8 @@ class Controller:
                     chunk = json.loads(data)
                     if chunk.get("error"):
                         raise RuntimeError(f"Inference failed: {chunk['error']}")
+                    if owner == "assistant" and getattr(ctx, "agent_control", None) is not None:
+                        ctx.agent_control.usage(chunk.get("usage"))
                     if not chunk.get("choices"):  # SSE usage and progress events
                         continue
                     choice = chunk["choices"][0]
@@ -298,6 +360,9 @@ class Controller:
                         ctx.llm_phase = "decode"
 
                     tool_deltas = delta.get("tool_calls")
+                    if owner == "assistant" and getattr(ctx, "agent_control", None) is not None:
+                        for part in (token, reasoning_token, tool_deltas):
+                            ctx.agent_control.count_delta(part)
 
                     if tool_deltas:
                         ctx.llm_phase = "decode"
@@ -330,23 +395,72 @@ class Controller:
                     ("done", None),
                 )
 
+    def _audit_update_prompt(self, ctx, payload):
+        import hashlib
+        import json
+        import os
+        if os.environ.get("ASSISTANT_PROMPT_AUDIT", "1") == "0":
+            return
+        def digest(value):
+            data = json.dumps(value, ensure_ascii=False, separators=(",", ":"),
+                              default=str).encode("utf-8")
+            return hashlib.sha256(data).digest()
+        messages = payload.get("messages") or []
+        current = [(m.get("role"), digest(m)) for m in messages]
+        meta = digest({k: payload.get(k) for k in
+                       ("tools", "tool_choice", "reasoning_effort", "thinking_budget_tokens", "model")})
+        old, oldmeta = getattr(ctx, "_update_prompt_audit", ([], None))
+        common = 0
+        for a, b in zip(old, current):
+            if a != b:
+                break
+            common += 1
+        first = current[common][0] if common < len(current) else "-"
+        print(f"[message-audit] prev={len(old)} input={len(current)} "
+              f"common={common} first_changed_role={first} "
+              f"settings_changed={int(oldmeta is not None and oldmeta != meta)}", flush=True)
+        ctx._update_prompt_audit = (current, meta)
+
     async def _interrupt_for_update(self, ctx):
+        # PROMPT_UPDATE_REPAIR_V1: interrupt the stream, preserve its server.
+        import math
+        import os
         while not ctx.update_event.is_set():
             if ctx.cancel_event.is_set():
                 return
             await asyncio.sleep(0.02)
-        # Wait until the worker has entered inference before attempting abort.
         while not ctx.llm_active.is_set():
             if ctx.cancel_event.is_set():
                 return
             await asyncio.sleep(0.02)
-        ctx.abort_response_socket()
-        for _ in range(25):
-            if ctx.llm_done.is_set():
+
+        # HTTP disconnect acknowledgement can take several seconds during a
+        # native prefill chunk. A local thread ending is NOT a native BDONE.
+        # Routers own admission synchronization; never wait for all workers.
+        try:
+            grace = float(os.environ.get("ASSISTANT_UPDATE_GRACE_SECONDS", "30"))
+            if not math.isfinite(grace) or grace <= 0:
+                raise ValueError
+        except ValueError:
+            grace = 30.0
+        deadline = asyncio.get_running_loop().time() + grace
+        print(f"[UPDATE] disconnect requested; grace={grace:g}s", flush=True)
+        while not ctx.llm_done.is_set():
+            if ctx.cancel_event.is_set():
                 return
             ctx.abort_response_socket()
-            await asyncio.sleep(0.02)
-        # Prefill may require a router restart. The stream is drained before it.
+            if asyncio.get_running_loop().time() >= deadline:
+                break
+            await asyncio.sleep(0.05)
+        if ctx.llm_done.is_set():
+            print("[UPDATE] local stream ended; retaining router", flush=True)
+            return
+        if ctx.cancel_event.is_set():
+            return
+
+        # Last resort only: no response/socket acknowledgement. Preserve the
+        # existing recovery path for backends that cannot interrupt prefill.
+        print("[UPDATE] local stream unresponsive; forcing router recovery", flush=True)
         ctx.router_restart_required.set()
         if ctx.swarm is not None:
             ctx.swarm.quiesce()
@@ -581,12 +695,16 @@ class Controller:
         MAX_ITERATIONS = ctx.tool_calling_budget
 
         ctx.continuation_messages = messages
+        control = ctx.agent_control = AgentControl(prompt, journal=main_journal(), context_id=ctx.chat_id or ctx.sandbox_context_id,
+                                                  event_sink=ctx.task_event)
+        swarm_snapshot = None
         iteration = 0
         while True:
             updates = ctx.take_updates()
             if updates:
                 for update in updates:
                     messages.append({"role": "user", "content": update["text"]})
+                    control.revised(update["text"])
                 yield {"request_update": {"status": "applied", "ids": [u["id"] for u in updates]}}
 
 
@@ -621,32 +739,99 @@ class Controller:
                     messages.append({"role": "user", "content": "Last saved worker session evidence: " +
                                      json.dumps(ctx.last_swarm_result, ensure_ascii=False, separators=(",", ":"))})
                     ctx._reported_swarm_result = ctx.last_swarm_result
-            inference_messages = list(messages)
+            # Consume each completed tool observation exactly once, including errors
+            # from rejected batches and swarm controls. Keep original history intact.
+            calls_by_id = {c.get("id"): c.get("function", {})
+                           for m in messages if m.get("role") == "assistant"
+                           for c in (m.get("tool_calls") or [])}
+            observed_now = False
+            for m in messages:
+                if m.get("role") == "tool" and m.get("tool_call_id") not in control.seen:
+                    observed_now = True
+                    fn = calls_by_id.get(m.get("tool_call_id"), {})
+                    control.observe(fn.get("name", m.get("name", "")), m.get("tool_call_id"),
+                                    fn.get("arguments", "{}"), m.get("content"))
+            if observed_now:
+                routing = control.routing_snapshot()
+                print(f"{Fore.CYAN}[AGENT ROUTING] mode={control.mode} "
+                      f"score={routing['score']}/{routing['threshold']} "
+                      f"mixed_bonus={routing['mixed_bonus']} recent_counts={routing['recent_tool_counts']} "
+                      f"lifetime_base={routing['lifetime_base']} counts={routing['tool_counts']} "
+                      f"task_declared={control.task_declared}")
+            transition = control.enforce_stage_limit()
+            if transition:
+                messages.append({"role": "user", "content": "Backend forced stage advancement: " + json.dumps(transition, ensure_ascii=False)})
+            if control.task_status in {"completed", "partial", "cancelled", "paused"}:
+                if ctx.swarm is not None:
+                    result = await close_swarm(ctx)
+                    messages.append({"role": "user", "content": "Worker session saved: " + json.dumps(result, ensure_ascii=False)})
+                messages.append({"role": "user", "content": "Backend task closed or paused. Final response only; accurately report all forced_partial stages. " + json.dumps(control.task_state(), ensure_ascii=False)})
+            stage_notice = control.stage_notice()
+            if stage_notice:
+                messages.append({"role": "user", "content": stage_notice})
             if ctx.swarm is not None:
                 state = await asyncio.to_thread(ctx.swarm.command, "snapshot", {})
                 await asyncio.to_thread(ctx.swarm.command, "journal", {"messages": list(messages)})
-                inference_messages.append({"role": "user", "content":
-                    "Worker state (untrusted): " +
-                    json.dumps(state, ensure_ascii=False, separators=(",", ":"))})
+                # Persist board updates in history; do not replace a transient suffix.
+                # Ignore clock-only fields when determining whether the board changed.
+                def stable_board(value):
+                    if isinstance(value, dict):
+                        return {k: stable_board(v) for k, v in value.items()
+                                if not any(x in k for x in ("elapsed", "seconds", "duration", "started_at", "updated_at"))}
+                    if isinstance(value, list):
+                        return [stable_board(v) for v in value]
+                    return value
+                key = json.dumps(stable_board(state), sort_keys=True, default=str)
+                if key != swarm_snapshot:
+                    messages.append({"role": "user", "content":
+                        "Worker state (untrusted): " + json.dumps(state, ensure_ascii=False, separators=(",", ":"))})
+                    swarm_snapshot = key
+            else:
+                swarm_snapshot = None
+            if ctx.swarm is None and control.should_stop() and iteration < MAX_ITERATIONS:
+                messages.append({"role": "user", "content": "Backend convergence stop: repeated failures or observations with no new evidence. Report partial progress and blockers; do not claim completion."})
+                iteration = MAX_ITERATIONS
+            notice = control.notice()
+            if notice and iteration < MAX_ITERATIONS:
+                messages.append({"role": "user", "content": notice})
+            final_only = control.task_status in {"completed", "partial", "paused", "cancelled"} or iteration >= MAX_ITERATIONS
+            initialize_task = control.initialization_required() and not final_only
+            if control.initialization_required() and not initialize_task:
+                # Do not consume extra iterations after the user's limit or convergence stop.
+                ctx.task_event("begin_task", "requested", "Backend initialization: tool budget exhausted or convergence stop", source="backend")
+                initialized = control.initialize_backend("tool budget exhausted or convergence stop")
+                _task_result_log(ctx, {"function": {"name": "begin_task"}}, initialized, source="backend")
+                messages.append({"role": "user", "content": "Backend task state (no further tool budget): " +
+                                 json.dumps(initialized, ensure_ascii=False)})
+            if iteration >= MAX_ITERATIONS and control.active_stage():
+                control.flag("unverified_completion")
+                control.milestone("Global tool-round budget or convergence limit reached", automatic=True, persist=False)
+                control.close_task("paused", "Global tool-round budget or convergence limit reached")
+                final_only = True
+                messages.append({"role": "user", "content": "Task paused with unfinished stages; report actual progress and explain it can be resumed. " + json.dumps(control.task_state(), ensure_ascii=False)})
+            if initialize_task:
+                control.phase = "plan"
+                control.flag("task_initialization_required")
+                messages.append({"role": "user", "content":
+                    "Backend routing decision: this is a structured task. The only permitted action in this round "
+                    "is begin_task with objective, remaining steps and success criteria. Reuse existing results; "
+                    "do not repeat completed work or spawn workers solely because the task is structured."})
+                available_tools = control.initialization_tools()
+                print(f"{Fore.CYAN}[AGENT] required begin_task initialization; other tools disabled")
+            else:
+                available_tools = self.tool_controller.get_available_tools(web_enabled=web_enabled) if not final_only else []
+            available_tools = control.task_tools(available_tools)
+            control.begin_round()
+            inference_messages = control.prepare(messages, available_tools)
             payload = {
                 "model": ctx.model or self.assistant_model,
                 "messages": inference_messages,
-
                 "temperature": target_temp,
                 "max_tokens": -1,
-
-                "reasoning_effort": ctx.assistant_thinking_mode,
-                "thinking_budget_tokens": ctx.assistant_thinking_budget,
-
                 "stream": True,
                 "cache_prompt": True,
-
-                # TOOL CALLING
-
-                "tools": self.tool_controller.get_available_tools(
-                    web_enabled=web_enabled
-                ) if iteration < MAX_ITERATIONS else [],
-                "tool_choice": "auto" if iteration < MAX_ITERATIONS else "none",
+                "tools": available_tools,
+                "tool_choice": "none" if final_only else "auto",
                 "parse_tool_calls": True,
                 "parallel_tool_calls": False,
             }
@@ -671,19 +856,23 @@ class Controller:
                     if isinstance(token, str):
                         content_parts.append(token)
 
-                    yield token
+                    if not initialize_task or not isinstance(token, str):
+                        yield token
 
             except Exception:
+                control.flag("inference_failed")
                 if ctx.cancel_event.is_set():
                     return
                 raise
+            finally:
+                control.end_round()
 
             if ctx.cancel_event.is_set():
                 return
 
 
             if ctx.update_event.is_set():
-                if content_parts:
+                if content_parts and not initialize_task:
                     messages.append({"role": "assistant", "content": "".join(content_parts)})
                 continue
 
@@ -696,18 +885,139 @@ class Controller:
                     accumulated_tools
                 )
             )
-            if tool_calls and iteration >= MAX_ITERATIONS:
+            control.unique_call_ids(tool_calls, set(calls_by_id) | {i for stage in control.stages for i in stage["call_ids"]})
+            for call in tool_calls:
+                _task_request_log(ctx, call)
+            if initialize_task:
+                # This gate is enforced by the backend, even if an engine ignores the
+                # filtered tool schema or the model emits text instead of a tool call.
+                with ctx.update_lock:
+                    if ctx.pending_updates:
+                        for call in tool_calls:
+                            _task_result_log(ctx, call, {"status": "not_executed", "message": "User updated request"})
+                        continue
+                    try:
+                        result = control.initialize_from_model(tool_calls)
+                    except (ValueError, TypeError, KeyError, OSError) as exc:
+                        for call in tool_calls:
+                            _task_result_log(ctx, call, {"error": "task_initialization_failed", "message": str(exc)})
+                        ctx.task_event("begin_task", "requested", "Backend fallback: missing or invalid model declaration", source="backend")
+                        result = control.initialize_backend("missing or invalid begin_task")
+                        _task_result_log(ctx, {"function": {"name": "begin_task"}}, result, source="backend")
+                        messages.append({"role": "user", "content":
+                            "Backend initialized the structured task because no valid begin_task was returned. "
+                             "Use the backend plan and continue from existing evidence. "
+                            + json.dumps(result, ensure_ascii=False)})
+                    else:
+                        _task_result_log(ctx, tool_calls[0], result)
+                        messages.append(self.tool_controller.build_assistant_tool_message(
+                            content="", tool_calls=tool_calls))
+                        messages.append({"role": "tool", "tool_call_id": tool_calls[0]["id"],
+                                         "content": json.dumps(result, ensure_ascii=False)})
+                iteration += 1
+                continue
+            if tool_calls and final_only:
+                for call in tool_calls:
+                    _task_result_log(ctx, call, {"status": "not_executed", "message": "Final response only"})
                 raise RuntimeError("Assistant returned tool calls after exhausting its tool budget.")
             if len(tool_calls) > 1 and any(
                 (call.get("function") or {}).get("name") in DESKTOP_NAMES for call in tool_calls
             ):
                 iteration += 1
+                control.reject_stage_attempt("Desktop operation must be sent alone")
                 messages.append(self.tool_controller.build_assistant_tool_message(
                     content="".join(content_parts), tool_calls=tool_calls))
                 for call in tool_calls:
+                    _task_result_log(ctx, call, {"status": "not_executed", "message": "Send a desktop operation alone"})
                     messages.append({"role": "tool", "tool_call_id": call["id"],
-                                     "content": '{"error":"Send a desktop operation alone. No calls executed."}'})
+                                     "content": '{"status":"not_executed","error":"Send a desktop operation alone. No calls executed."}'})
                 continue
+            if any((c.get("function") or {}).get("name") in TASK_CONTROL_NAMES for c in tool_calls):
+                iteration += 1
+                messages.append(self.tool_controller.build_assistant_tool_message(
+                    content="".join(content_parts), tool_calls=tool_calls))
+                for call in tool_calls:
+                    fn = call.get("function") or {}
+                    try:
+                        if len(tool_calls) != 1:
+                            raise ValueError("Task control must be sent alone; no calls executed")
+                        with ctx.update_lock:
+                            if ctx.pending_updates:
+                                raise ValueError("User updated request; reassess first")
+                        arguments = json.loads(fn.get("arguments") or "{}")
+                        name = fn["name"]
+                        if name == "cancel_task":
+                            if not control.active_stage() or not isinstance(arguments, dict) or set(arguments) != {"reason"} or not isinstance(arguments["reason"], str) or not arguments["reason"].strip() or len(arguments["reason"]) > 2000:
+                                raise ValueError("Active task and cancellation reason required")
+                            if control.cancel_requested_revision == control.revision:
+                                raise ValueError("Cancellation already requested; wait for a user update")
+                            control.cancel_requested_revision = control.revision
+                            ctx.task_event(name, "awaiting_approval", "Waiting for user cancellation decision", call_id=call["id"])
+                            decision = await self._run_blocking_cancellable(
+                                ctx, approvals.request, ctx, "task_cancel",
+                                {"reason": arguments["reason"], "task_id": control.id})
+                            if ctx.cancel_event.is_set():
+                                ctx.task_event(name, "interrupted", "Request interrupted while waiting for approval", call_id=call["id"])
+                                return
+                            with ctx.update_lock:
+                                superseded = bool(ctx.pending_updates)
+                            if decision == "approved" and not superseded:
+                                result = control.control(name, arguments, cancellation_approved=True)
+                            else:
+                                result = {"status": "not_executed" if superseded else decision or "not_executed", "instruction": "Task remains active"}
+                        else:
+                            if name == "marked_current_stage_done" and control.stage_index == len(control.stages) - 1 and ctx.swarm is not None:
+                                raise ValueError("Finish swarm before marking final stage done")
+                            result = control.control(name, arguments)
+                        if control.task_status == "checking" and control.acceptance:
+                            ctx.task_event("task_verification", "running", f"Running {len(control.acceptance)} acceptance checks", source="backend")
+                            def verify_main():
+                                from sandbox_tools import get_manager
+                                from agent_protocol import run_checks
+                                manager = get_manager()
+                                session = manager.get_or_create_for_context(ctx.sandbox_context_id or ctx.chat_id, ctx.cancel_event)
+                                return run_checks(manager, session, control.acceptance, ctx.cancel_event, "acceptance")
+                            checks = await self._run_blocking_cancellable(ctx, verify_main)
+                            if checks is None or ctx.cancel_event.is_set():
+                                ctx.task_event("task_verification", "interrupted", "Acceptance checks interrupted", source="backend")
+                                return
+                            control.apply_verification(checks)
+                            ctx.task_event("task_verification", "passed" if control.verified else "failed",
+                                           f"{sum(c.get('status') == 'passed' for c in checks)}/{len(checks)} checks passed", source="backend")
+                            result = control.task_state()
+                            result["verification_results"] = checks
+                    except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
+                        if control.task_status == "checking":
+                            ctx.task_event("task_verification", "failed", str(exc), source="backend")
+                            control.flag("acceptance_failed")
+                            control.close_task("partial", "Acceptance verification could not run")
+                        result = {"error": "task_control_failed", "message": str(exc)}
+                        if len(tool_calls) != 1:
+                            result["status"] = "not_executed"
+                        if not ctx.pending_updates and call is tool_calls[0]:
+                            control.reject_stage_attempt(str(exc))
+                    _task_result_log(ctx, call, result)
+                    messages.append({"role": "tool", "tool_call_id": call["id"], "content":
+                                     json.dumps(result, ensure_ascii=False)})
+                continue
+            if tool_calls and control.active_stage():
+                try:
+                    with ctx.update_lock:
+                        if ctx.pending_updates:
+                            raise ValueError("User updated request; reassess first")
+                        if len(tool_calls) > 1 and any((c.get("function") or {}).get("name") in CONTROL_NAMES for c in tool_calls):
+                            raise ValueError("Swarm control must be sent alone")
+                        control.charge_stage_calls(tool_calls, {t["function"]["name"] for t in available_tools})
+                except (ValueError, TypeError, KeyError) as exc:
+                    iteration += 1
+                    if not ctx.pending_updates:
+                        control.reject_stage_attempt(str(exc))
+                    messages.append(self.tool_controller.build_assistant_tool_message(
+                        content="".join(content_parts), tool_calls=tool_calls))
+                    for call in tool_calls:
+                        messages.append({"role": "tool", "tool_call_id": call["id"],
+                                         "content": json.dumps({"status": "not_executed", "error": "stage_gate", "message": str(exc)})})
+                    continue
             control_names = CONTROL_NAMES
             controls = [call for call in tool_calls
                         if (call.get("function") or {}).get("name") in control_names]
@@ -718,7 +1028,7 @@ class Controller:
                     iteration += 1
                     for call in tool_calls:
                         messages.append({"role": "tool", "tool_call_id": call["id"],
-                            "content": json.dumps({"error": "Call one control tool at a time; no calls executed."})})
+                            "content": json.dumps({"status": "not_executed", "error": "Call one control tool at a time; no calls executed."})})
                     continue
                 call = controls[0]
                 name = call["function"]["name"]
@@ -735,6 +1045,7 @@ class Controller:
                     if not isinstance(arguments, dict):
                         raise ValueError("Control tool arguments must be an object")
                     arguments.pop("summary", None)
+                    arguments.pop("stage_id", None)
                     if ctx.swarm is None and name not in {"delegate_worker", "delegate_workers"}:
                         result = {"error": "no_worker_session", "last_result": ctx.last_swarm_result}
                     else:
@@ -762,6 +1073,11 @@ class Controller:
 
 
             if not tool_calls:
+                if control.active_stage() and iteration < MAX_ITERATIONS:
+                    control.reject_stage_attempt("Model returned no task action")
+                    iteration += 1
+                    messages.append({"role": "user", "content": "Task still active. Continue current stage or call marked_current_stage_done/stop_task. Do not output final answer yet."})
+                    continue
                 if ctx.swarm is not None:
                     if content_parts:
                         messages.append({"role": "assistant", "content": "".join(content_parts)})
@@ -785,6 +1101,16 @@ class Controller:
                     messages.append({"role": "assistant", "content": "".join(content_parts)})
                 if not ctx.finish_or_continue():
                     continue
+                if control.active_stage():
+                    control.flag("unverified_completion")
+                    control.milestone("Global tool budget or convergence limit reached", automatic=True)
+                    control.close_task("paused", "Global tool budget or convergence limit reached; resume to continue")
+                    yield "\n\nTask paused with unfinished stages; it can be resumed."
+                elif control.mode == "structured" and control.completion is None:
+                    control.flag("unverified_completion")
+                    control.completion = {"status": "unverified", "criteria_verified": False}
+                control.finalized = True
+                control.checkpoint()
                 return
 
 
@@ -813,12 +1139,13 @@ class Controller:
             if ctx.cancel_event.is_set():
                 return
 
+            drain_evidence = None
             if ctx.swarm is not None and any(
                     (call.get("function") or {}).get("name") in {"web_call", "memory_call"}
                     for call in tool_calls):
                 result = await close_swarm(ctx)
-                messages.insert(len(messages) - 1, {"role": "user", "content":
-                    "Workers saved and drained before GPU resource switch: " + json.dumps(result, ensure_ascii=False, separators=(",", ":"))})
+                drain_evidence = {"role": "user", "content":
+                    "Workers saved and drained before GPU resource switch: " + json.dumps(result, ensure_ascii=False, separators=(",", ":"))}
 
             results = await self._run_blocking_cancellable(
                 ctx,
@@ -846,6 +1173,8 @@ class Controller:
             append_tool_results(
                 messages, results, self.tool_controller.build_tool_message,
             )
+            if drain_evidence is not None:
+                messages.append(drain_evidence)
 
             print(
                 f"{Fore.CYAN}"
@@ -1071,6 +1400,13 @@ class Controller:
                     if ctx.router_restart_required.is_set():
                         await asyncio.to_thread(self._restart_router_and_restore_model, ctx)
                 finally:
+                    if getattr(ctx, "agent_control", None) is not None:
+                        state = ctx.agent_control
+                        if not state.finalized:
+                            state.completion = {"status": "cancelled" if ctx.cancel_event.is_set() else "interrupted",
+                                                "criteria_verified": False}
+                            state.verified = False
+                            state.checkpoint()
                     _execution_context.reset(context_token)
 
     def _restart_router_and_restore_model(self, ctx):
@@ -1474,6 +1810,7 @@ class ToolController:
         self.tools = get_registered_tools()
         # The control tool is implemented here, independent of the external registry.
         self.tools.extend(live_tools())
+        self.tools.extend(TASK_TOOLS)
 
     # ========================================================
     # STREAMED TOOL-CALL ACCUMULATION
@@ -1604,10 +1941,11 @@ class ToolController:
             except (TypeError, ValueError):
                 execution_calls.append(call)
                 continue
-            if not isinstance(arguments, dict) or "summary" not in arguments:
+            if not isinstance(arguments, dict) or not ({"summary", "stage_id"} & arguments.keys()):
                 execution_calls.append(call)
                 continue
-            arguments.pop("summary")
+            arguments.pop("summary", None)
+            arguments.pop("stage_id", None)
             execution_calls.append({
                 **call,
                 "function": {**function, "arguments": json.dumps(arguments)},
@@ -1949,6 +2287,7 @@ class ExecutionContext:
         # ask() cleanup restarts it after the current logical request unwinds.
         self.router_restart_required = threading.Event()
 
+        self.agent_control = None
         self.assistant_thinking_mode = ""
         self.assistant_thinking_budget = None
         self.tool_calling_budget = None
@@ -1970,6 +2309,27 @@ class ExecutionContext:
                 return False
             self.updates_closed = True
             return True
+
+    def task_event(self, name, status, summary, *, source="model", call_id=None):
+        """Log all task events; show only initialization and advancement in the UI."""
+        limit = 4096 if name == "stage_advance" else 700
+        clean = "".join(c if c.isprintable() else " " for c in str(summary))[:limit]
+        # IDs correlate requests and results without printing raw tool arguments.
+        safe_id = "".join(c if c.isprintable() else " " for c in str(call_id or ""))[:100]
+        line = f"[TASK][{source}][{name}][{status}] {safe_id} {clean}".strip()
+        # Burgundy truecolor; reset immediately so subsequent logs retain their own colors.
+        print(f"\033[38;2;165;42;69m{line}\033[0m", flush=True)
+        if name == "begin_task" and status == "ok":
+            self.backend_stage = {
+                "tool": "begin_task",
+                "summary": f"Task workload initialized by the {source}.",
+            }
+        elif name == "stage_advance":
+            self.backend_stage = {
+                "tool": "stage_advance",
+                "summary": f"{source.upper()} · {status.upper()} — {clean}",
+                "status": status,
+            }
 
     @property
     def backend_stage(self):

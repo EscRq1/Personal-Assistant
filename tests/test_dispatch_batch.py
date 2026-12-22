@@ -101,6 +101,26 @@ class BatchTests(unittest.TestCase):
         p._dispatch({"assignment": self.job, "shared_context": "One task only"})
         self.assertEqual(p.chat.receive("agent1")["shared_context"], "One task only")
 
+    def test_collect_workers(self):
+        p = self.worker
+        self.assertIn("collect_workers", CONTROL_NAMES)
+        schemas = {item["function"]["name"]: item["function"] for item in live_tools()}
+        self.assertIn("collect_workers", schemas)
+        self.assertEqual(schemas["collect_workers"]["parameters"]["required"], ["task_ids", "action"])
+        p._collect = Mock(side_effect=[{"reviewed": True}, {"reviewed": True}])
+        result = p._collect_many({"task_ids": ["agent1", "agent2"], "action": "reference", "reason": "Useful findings"})
+        self.assertEqual([item["task_id"] for item in result["results"]], ["agent1", "agent2"])
+        self.assertEqual(p._collect.call_count, 2)
+        for invalid in ([], ["agent1", "agent1"], "agent1", ["agent1", 2]):
+            with self.assertRaises(ValueError):
+                p._collect_many({"task_ids": invalid, "action": "reference", "reason": "Test"})
+        p._collect = Mock(side_effect=[ValueError("bad snapshot"), {"reviewed": True}])
+        result = p._collect_many({"task_ids": ["agent1", "agent2", "agent3"], "action": "integrate"})
+        self.assertIn("error", result["results"][0])
+        self.assertTrue(result["results"][1]["skipped"])
+        self.assertTrue(result["results"][2]["skipped"])
+        self.assertEqual(p._collect.call_count, 1)
+
     def test_single_and_cancel(self):
         p = self.worker
         self.assertTrue(p._dispatch({"assignment": self.job})["accepted"])

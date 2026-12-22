@@ -15,6 +15,9 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
+from reasoning_capabilities import apply_effort_policy
+from agent_control import estimate_prompt_tokens
+
 _clients = set()
 _registry_lock = threading.Lock()
 
@@ -37,6 +40,10 @@ class SharedModelClient:
         self._socket = self._connection = None
         self._stopped = False
         self.failed = False
+        self.adaptive_control = None
+        self.adaptive_effort = None
+        self.adaptive_budget = None
+        self.adaptive_final = False
         with _registry_lock:
             _clients.add(self)
 
@@ -67,39 +74,23 @@ class SharedModelClient:
     def wait_idle(self, cancel, timeout):
         self.router.sessions.wait_idle(timeout, cancel, self.spec.slot)
 
-    def _messages(self, messages, max_tokens):
-        """Bound old agent history, preserving initial instructions and tool pairs.
-
-        context_size is a per-agent prompt-budget hint, not a KV allocation.
-        The server's unified pool remains configured by the inference engine. Full worker
-        transcripts stay journaled by the runtime.
-        """
-        boundary = next((i for i, item in enumerate(messages) if item["role"] == "assistant"), len(messages))
-        prefix, groups = messages[:boundary], []
-        for item in messages[boundary:]:
-            if item["role"] == "tool" and groups and groups[-1][0]["role"] == "assistant":
-                groups[-1].append(item)
-            else:
-                groups.append([item])
-        reserve = max_tokens if max_tokens > 0 else 4096
-        allowance = max(8192, (self.spec.context_size - reserve) * 2)
-        used, tail = len(json.dumps(prefix).encode()), []
-        for group in reversed(groups):
-            size = len(json.dumps(group).encode())
-            if used + size > allowance:
-                break
-            tail.insert(0, group)
-            used += size
-        return prefix + [item for group in tail for item in group]
-
     def complete(self, messages, tools, cancel, max_tokens, on_progress=None):
         # This lock serializes one conversation only. Other clients/slots run
         # concurrently and never acquire ResourceManager.lock during inference.
         with self._request_lock:
             if cancel.is_set():
                 raise InterruptedError("Shared request cancelled")
-            payload = {"model": self.model,
-                "messages": self._messages(messages, max_tokens), "tools": tools,
+            reserve = max_tokens if max_tokens > 0 else 4096
+            if self.adaptive_control:
+                self.adaptive_control.prepare(messages, tools, self.spec.context_size, reserve=reserve)
+                estimated = self.adaptive_control.context_estimate
+            else:
+                estimated = estimate_prompt_tokens(messages, tools)
+            if estimated + reserve > self.spec.context_size:
+                if self.adaptive_control:
+                    self.adaptive_control.flag("context_capacity_stop")
+                raise ValueError("Worker context capacity estimate exceeded; continue from saved transcript/workspace with a focused assignment.")
+            payload = {"model": self.model, "messages": messages, "tools": tools,
                 "tool_choice": "auto", "parallel_tool_calls": False,
                 "stream": True, "cache_prompt": True, "max_tokens": max_tokens}
             policy = self.config
@@ -109,6 +100,14 @@ class SharedModelClient:
             # Pass both the API-level value and the template kwarg so an
             # embedded Qwen template sees the explicitly selected role effort.
             payload["reasoning_effort"] = policy.reasoning_effort if policy.enable_thinking else "none"
+            if self.adaptive_control:
+                caps = self.router.reasoning_capabilities(self.model)
+                if cancel.is_set():
+                    raise InterruptedError("Shared request cancelled during capability discovery")
+                decision = self.adaptive_control.decision(self.adaptive_effort or policy.reasoning_effort,
+                    self.adaptive_budget, enabled=policy.enable_thinking, final=self.adaptive_final,
+                    capabilities=caps)
+                apply_effort_policy(payload, decision)
             payload = self.router.sessions.request(payload, self.spec.slot)
             parts = urlsplit(self.url)
             if parts.scheme not in {"http", "https"} or not parts.hostname:
@@ -157,6 +156,8 @@ class SharedModelClient:
                     event = json.loads(data)
                     if event.get("error"):
                         raise RuntimeError("Shared inference error: " + str(event["error"]))
+                    if self.adaptive_control:
+                        self.adaptive_control.usage(event.get("usage"))
                     if not event.get("choices"):
                         continue
                     choice = event["choices"][0]

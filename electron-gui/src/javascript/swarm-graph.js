@@ -272,25 +272,92 @@
             return workers;
         }
 
+        function nodeSize(agent) {
+            return agent.kind === "orchestrator" ? { width: 126, height: 64 } : { width: 150, height: 72 };
+        }
+        function borderPoint(center, toward, agent) {
+            const dx = toward.x - center.x;
+            const dy = toward.y - center.y;
+            if (!dx && !dy) return { x: center.x, y: center.y };
+            const size = nodeSize(agent);
+            const scale = Math.min(
+                dx ? (size.width / 2 + 3) / Math.abs(dx) : Infinity,
+                dy ? (size.height / 2 + 3) / Math.abs(dy) : Infinity
+            );
+            return { x: center.x + dx * scale, y: center.y + dy * scale };
+        }
+        function edgeControl(from, to, bend = 0) {
+            const dx = to.x - from.x;
+            const dy = to.y - from.y;
+            const length = Math.max(1, Math.hypot(dx, dy));
+            return {
+                x: (from.x + to.x) / 2 - dy / length * bend,
+                y: (from.y + to.y) / 2 + dx / length * bend
+            };
+        }
         function edgePath(from, to, bend = 0) {
+            const control = edgeControl(from, to, bend);
+            return `M ${from.x} ${from.y} Q ${control.x} ${control.y} ${to.x} ${to.y}`;
+        }
+        function curveCrossesNode(from, control, to, node) {
+            const { width, height } = nodeSize(node);
+            const padding = 5;
+            const left = node.x - width / 2 - padding;
+            const right = node.x + width / 2 + padding;
+            const top = node.y - height / 2 - padding;
+            const bottom = node.y + height / 2 + padding;
+            // Sampling the actual quadratic is sufficient here: these are short,
+            // single-bend edges, and the conservative padding covers the stroke.
+            for (let step = 0; step <= 48; step += 1) {
+                const t = step / 48;
+                const u = 1 - t;
+                const x = u * u * from.x + 2 * u * t * control.x + t * t * to.x;
+                const y = u * u * from.y + 2 * u * t * control.y + t * t * to.y;
+                if (x > left && x < right && y > top && y < bottom) return true;
+            }
+            return false;
+        }
+        function peerEdgeBend(from, to, orchestrator, requestedBend) {
             const dx = to.x - from.x;
             const dy = to.y - from.y;
             const length = Math.max(1, Math.hypot(dx, dy));
             const nx = -dy / length;
             const ny = dx / length;
-            const mx = (from.x + to.x) / 2 + nx * bend;
-            const my = (from.y + to.y) / 2 + ny * bend;
-            return `M ${from.x} ${from.y} Q ${mx} ${my} ${to.x} ${to.y}`;
+            const mx = (from.x + to.x) / 2;
+            const my = (from.y + to.y) / 2;
+            const away = nx * (mx - orchestrator.x) + ny * (my - orchestrator.y);
+            const direction = away < 0 ? -1 : 1;
+            let magnitude = Math.max(42, Math.abs(requestedBend));
+            for (let attempt = 0; attempt < 12; attempt += 1) {
+                const bend = direction * magnitude;
+                const control = edgeControl(from, to, bend);
+                const points = {
+                    start: borderPoint(from, control, from),
+                    end: borderPoint(to, control, to)
+                };
+                const pathControl = edgeControl(points.start, points.end, bend);
+                if (!curveCrossesNode(points.start, pathControl, points.end, orchestrator)) return bend;
+                magnitude *= 1.5;
+            }
+            return direction * magnitude;
         }
-        function trimmedEndpoint(from, to, padding = 34) {
-            const dx = to.x - from.x;
-            const dy = to.y - from.y;
-            const length = Math.max(1, Math.hypot(dx, dy));
-            const ratio = Math.max(0, (length - padding * 2) / length);
-            return {
-                start: { x: from.x + dx * (1 - ratio) * 0.5, y: from.y + dy * (1 - ratio) * 0.5 },
-                end: { x: to.x - dx * (1 - ratio) * 0.5, y: to.y - dy * (1 - ratio) * 0.5 }
-            };
+        function controlActivity(workerName) {
+            let latest = null;
+            for (const tool of telemetry.tools) {
+                if (tool.actor !== "orchestrator") continue;
+                let args = {};
+                try { args = JSON.parse(tool.arguments || "{}"); } catch (_) { /* Keep malformed telemetry harmless. */ }
+                const ids = [args.task_id, ...(Array.isArray(args.task_ids) ? args.task_ids : [])].filter(Boolean).map(String);
+                const assignment = args.assignment || {};
+                if (assignment.task_id) ids.push(String(assignment.task_id));
+                const assignments = Array.isArray(args.assignments) ? args.assignments : [];
+                for (const assignment of assignments) {
+                    if (assignment && assignment.task_id) ids.push(String(assignment.task_id));
+                }
+                if (!ids.includes(workerName)) continue;
+                latest = { ...tool, args, ids };
+            }
+            return latest;
         }
 
         function selectConnection(connection) {
@@ -307,33 +374,42 @@
         function makeEdge(connection, from, to, bend = 0) {
             const selected = selectedConnectionKey !== null && connection.key === selectedConnectionKey;
             if (selected) selectedEdge = connection;
-            const points = trimmedEndpoint(from, to);
+            if (connection.kind !== "control") {
+                bend = peerEdgeBend(from, to, agents.get("orchestrator"), bend);
+            }
+            const control = edgeControl(from, to, bend);
+            // Clip against the curve tangent, not merely the center-to-center ray.
+            const points = {
+                start: borderPoint(from, control, from),
+                end: borderPoint(to, control, to)
+            };
+            const d = edgePath(points.start, points.end, bend);
             const path = svg("path", {
-                d: edgePath(points.start, points.end, bend),
-                class: `swarm-edge ${connection.kind}${selected ? " selected" : ""}`,
+                d,
+                class: `swarm-edge ${connection.kind}${connection.active ? " active" : ""}${selected ? " selected" : ""}`,
                 role: "button", tabindex: "0",
                 "aria-label": `${connection.from} to ${connection.to}: ${connection.description}`
+            });
+            // A 3px transparent stroke adds at least 0.5px around the visible edge.
+            const hitPath = svg("path", {
+                d, class: "swarm-edge-hit", "aria-hidden": "true", tabindex: "-1"
             });
             const title = svg("title");
             title.textContent = `${connection.from} → ${connection.to}: ${connection.description}`;
             path.appendChild(title);
             const activate = () => selectConnection(connection);
-            path.addEventListener("click", activate);
-            path.addEventListener("keydown", event => {
+            for (const target of [path, hitPath]) {
+                target.addEventListener("click", activate);
+                target.addEventListener("keydown", event => {
                 if (event.key === "Enter" || event.key === " ") {
                     event.preventDefault();
                     activate();
                 }
-            });
-            const group = svg("g", { class: "swarm-edge-group" });
-            group.appendChild(path);
-            if (connection.kind !== "control") {
-                const marker = svg("path", {
-                    d: "M -7 -4 L 0 0 L -7 4", class: "swarm-edge-arrow",
-                    transform: `translate(${points.end.x} ${points.end.y}) rotate(${Math.atan2(
-                        points.end.y - points.start.y, points.end.x - points.start.x) * 180 / Math.PI})`
                 });
-                group.appendChild(marker);
+            }
+            const group = svg("g", { class: "swarm-edge-group" });
+            group.append(hitPath, path);
+            if (connection.label) {
                 const label = svg("text", {
                     x: (points.start.x + points.end.x) / 2,
                     y: (points.start.y + points.end.y) / 2 - 7,
@@ -342,6 +418,14 @@
                 label.textContent = connection.label;
                 group.appendChild(label);
             }
+            if (connection.kind !== "control") {
+                const marker = svg("path", {
+                    d: "M -7 -4 L 0 0 L -7 4", class: "swarm-edge-arrow",
+                    transform: `translate(${points.end.x} ${points.end.y}) rotate(${Math.atan2(
+                        points.end.y - control.y, points.end.x - control.x) * 180 / Math.PI})`
+                });
+                group.appendChild(marker);
+            }
             canvas.querySelector("svg").appendChild(group);
         }
 
@@ -349,11 +433,16 @@
             const orchestrator = agents.get("orchestrator");
             for (const agent of agents.values()) {
                 if (agent.kind !== "worker") continue;
+                const activity = controlActivity(agent.name);
+                const action = activity ? activity.name.replaceAll("_", " ") : "Control path";
                 const connection = {
                     key: `control:orchestrator:${agent.name}`,
                     kind: "control", from: "orchestrator", to: agent.name,
-                    description: `Control path · ${phaseLabel(agent.phase)}`,
-                    detail: `${statusLabel(agent.status)} · ${agent.used}/${agent.allocated} rounds`
+                    label: activity ? action : "",
+                    active: Boolean(activity && activity.status === "running"),
+                    description: activity ? `${action} · ${phaseLabel(agent.phase)}` : `Control path · ${phaseLabel(agent.phase)}`,
+                    detail: activity ? `${activity.status} · ${agent.used}/${agent.allocated} rounds` :
+                        `${statusLabel(agent.status)} · ${agent.used}/${agent.allocated} rounds`
                 };
                 makeEdge(connection, orchestrator, agent);
             }
@@ -404,8 +493,7 @@
                     role: "listitem",
                     "aria-label": `${agent.name}: ${phaseLabel(agent.phase)}, ${statusLabel(agent.status)}`
                 });
-                const width = orchestrator ? 126 : 150;
-                const height = orchestrator ? 64 : 72;
+                const { width, height } = nodeSize(agent);
                 group.appendChild(svg("rect", {
                     x: -width / 2, y: -height / 2, width, height, rx: 12, class: "swarm-node-box"
                 }));

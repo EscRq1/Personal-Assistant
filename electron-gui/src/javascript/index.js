@@ -1932,14 +1932,15 @@ function showApprovalCard(request, generationId) {
     const desktop = request.kind === "desktop";
     const web = request.kind === "web";
     const memory = request.kind === "memory";
+    const taskCancel = request.kind === "task_cancel";
     const card = document.createElement("section");
     card.className = "approval-card";
     card.setAttribute("role", "group");
     const title = document.createElement("h3");
-    title.textContent = desktop ? "Allow desktop access?" : web ? "Allow web search?" : memory ? "Allow memory retrieval?" : "Install Python packages?";
+    title.textContent = taskCancel ? "Cancel this task?" : desktop ? "Allow desktop access?" : web ? "Allow web search?" : memory ? "Allow memory retrieval?" : "Install Python packages?";
     card.append(title);
     const text = document.createElement("p");
-    text.textContent = web ? "Allow web search for this turn only."
+    text.textContent = taskCancel ? "End this unfinished task? Existing work is preserved, but the task will no longer resume." : web ? "Allow web search for this turn only."
         : memory ? "Allow retrieval from long-term memory for this turn only."
         : desktop
         ? "Allow the assistant to see your screen, control your mouse and keyboard, and manage windows for this turn without further desktop prompts. Use Stop to interrupt."
@@ -1959,7 +1960,7 @@ function showApprovalCard(request, generationId) {
     for (const allow of [false, true]) {
         const button = document.createElement("button");
         button.type = "button";
-        button.textContent = allow ? "Allow" : "Decline";
+        button.textContent = allow ? (taskCancel ? "Cancel task" : "Allow") : "Decline";
         button.addEventListener("click", async () => {
             if (generationId !== currentGenerationId || !approvalCards.has(request.id)) return;
             const buttons = [...actions.querySelectorAll("button")];

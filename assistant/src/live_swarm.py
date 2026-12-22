@@ -16,7 +16,7 @@ from agent_orchestrator import WorkerPool, worker_control_tools
 from agent_workspace import checkpoint
 
 CONTROL_NAMES = {"worker_messages", "delegate_worker", "delegate_workers", "workers_status", "inspect_worker", "review_worker",
-                 "interrupt_worker", "collect_worker", "swarm_exec", "finish_swarm", "refresh_candidate"}
+                 "interrupt_worker", "collect_worker", "collect_workers", "swarm_exec", "finish_swarm", "refresh_candidate"}
 
 
 def live_tools():
@@ -170,7 +170,8 @@ class LiveSwarm(WorkerPool):
                         "delegate_worker": self._dispatch, "delegate_workers": self._dispatch_many,
                         "inspect_worker": self._inspect,
                         "review_worker": self._review_worker, "interrupt_worker": self._interrupt,
-                        "collect_worker": self._collect, "workers_status": self._status}
+                        "collect_worker": self._collect, "collect_workers": self._collect_many,
+                        "workers_status": self._status}
                     if name in {"delegate_worker", "delegate_workers"}:
                         self.progress.set("orchestrator", "dispatching worker", len(self.tasks),
                                           self.config.orchestrator.max_tasks)

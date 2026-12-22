@@ -30,8 +30,8 @@ def integers(config, names, label):
 def inference_policy(config, label):
     if type(config.enable_thinking) is not bool:
         raise ValueError(f"{label}.enable_thinking must be a boolean")
-    if not isinstance(config.reasoning_effort, str) or config.reasoning_effort not in {"low", "medium", "xhigh"}:
-        raise ValueError(f"{label}.reasoning_effort must be low, medium, or xhigh")
+    if not isinstance(config.reasoning_effort, str) or config.reasoning_effort not in {"low", "medium", "high", "xhigh", "max"}:
+        raise ValueError(f"{label}.reasoning_effort must be low, medium, high, xhigh, or max")
 
 
 @dataclass(frozen=True)
@@ -107,6 +107,7 @@ class AgentConfig:
     max_tokens: int = -1
     enable_thinking: bool = True
     reasoning_effort: str = "low"
+    thinking_budget: int = -1
     request_timeout: int = 300
     batch_timeout: int = 1800
     max_transcript_bytes: int = 16_000_000
@@ -125,7 +126,9 @@ class AgentConfig:
         # Operator numeric values are preserved, including max_tokens=-1.
         # Structural slot constraints ensure conversations cannot collide.
         integers(config, ("max_agents", "max_iterations", "default_iterations", "heartbeat_interval",
-                         "max_tokens", "request_timeout", "batch_timeout", "max_transcript_bytes"), "agents")
+                         "max_tokens", "request_timeout", "batch_timeout", "max_transcript_bytes", "thinking_budget"), "agents")
+        if config.thinking_budget < -1:
+            raise ValueError("thinking_budget must be -1 or nonnegative")
         inference_policy(config, "agents")
         slots = [spec.slot for spec in config.workers] + [config.orchestrator.slot]
         if len(set(slots)) != len(slots):

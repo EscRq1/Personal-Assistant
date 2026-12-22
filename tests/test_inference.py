@@ -1,5 +1,7 @@
 """Run with Python 3.12+, requests and colorama. No weights or GPU required."""
 import asyncio
+import io
+from contextlib import redirect_stdout
 import json
 import os
 import shutil
@@ -15,6 +17,7 @@ from unittest.mock import MagicMock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "assistant/src"))
 from agent_config import AgentConfig
+from agent_control import AgentControl, TASK_TOOLS, obj_schema
 from inference_router import create_router
 from resource_manager import ResourceManager
 from router_process import _session_members
@@ -26,7 +29,141 @@ with patch.dict(sys.modules, {k: MagicMock() for k in (
     "desktop_manager", "user_approvals", "package_requests", "tools.desktop_tools",
     "tools.web_search", "tools.current_chat_search", "tools.tool_registry", "tools.execute",
     "memory_manager", "tools.estimate_tokens", "sandbox_tools", "live_swarm")}):
-    from assistant import Controller, ExecutionContext
+    import assistant as assistant_module
+    from assistant import Controller, ExecutionContext, ToolController
+
+
+class StageDispatchTests(unittest.TestCase):
+    def test_main_loop_rejects_missing_stage_and_forces_advance(self):
+        async def run():
+            controller = Controller.__new__(Controller)
+            controller.desktop = MagicMock(enabled=False)
+            controller.assistant_model = "assistant"
+            tc = controller.tool_controller = ToolController.__new__(ToolController)
+            tc.get_available_tools = MagicMock(return_value=[*TASK_TOOLS,
+                obj_schema("sandbox_exec", "run", {"command": {"type": "string"}}, ("command",))])
+            tc.compress_web_batch = lambda results: results
+            ctx = ExecutionContext()
+            ctx.chat_id = "test-chat"
+            ctx.tool_calling_budget = 30
+            steps = [
+                {"id": "inspect", "title": "Inspect", "phase": "explore", "priority": 3},
+                {"id": "deliver", "title": "Deliver", "phase": "finalize", "priority": 3},
+            ]
+            actions = [
+                ("begin_task", {"objective": "Patch", "steps": steps, "success_criteria": ["patch"]}),
+                ("sandbox_exec", {"command": "ls", "summary": "Missing stage"}),
+                *[("sandbox_exec", {"command": f"echo {i}", "summary": "Inspecting", "stage_id": "inspect"})
+                  for i in range(5)],
+                ("marked_current_stage_done", {"stage_id": "deliver", "summary": "Delivered"}),
+                None,
+            ]
+            payloads = []
+            async def stream(payload, owner, ctx, accumulated_tools):
+                payloads.append(payload)
+                action = actions.pop(0)
+                if action:
+                    name, args = action
+                    accumulated_tools[0] = {"id": f"call_{len(payloads)}", "type": "function",
+                                            "function": {"name": name, "arguments": json.dumps(args)}}
+                else:
+                    yield "Final"
+            controller._stream_llm_with_tools = stream
+            executed = []
+            def execute(calls):
+                for call in calls:
+                    args = json.loads(call["function"]["arguments"])
+                    self.assertEqual(set(args), {"command"})
+                    executed.append(args)
+                return [{"tool_call_id": call["id"], "content": json.dumps({"exit_code": 0, "stdout": str(len(executed))})}
+                        for call in calls]
+            def append(messages, results, _builder):
+                messages.extend({"role": "tool", **result} for result in results)
+            with tempfile.TemporaryDirectory() as tmp, patch.object(assistant_module, "main_journal", return_value=Path(tmp)/"task.json"), \
+                 patch.object(assistant_module, "execute_tool_calls", side_effect=execute), \
+                 patch.object(assistant_module, "prepare_desktop_results", side_effect=lambda results: results), \
+                 patch.object(assistant_module, "append_tool_results", side_effect=append):
+                terminal = io.StringIO()
+                with redirect_stdout(terminal):
+                    result = [part async for part in controller.callAssistant("Please handle this", ctx)]
+                logs = terminal.getvalue()
+                for event in ("[TASK][model][begin_task][requested]", "[TASK][model][begin_task][ok]",
+                              "[TASK][backend][stage_gate][rejected]", "[TASK][backend][stage_budget][warning]",
+                              "[TASK][backend][task_checkpoint][recorded]", "[TASK][backend][stage_advance][forced_partial]",
+                              "[TASK][model][marked_current_stage_done][requested]", "[TASK][model][marked_current_stage_done][ok]",
+                              "[TASK][backend][task_status][partial]"):
+                    self.assertIn(event, logs)
+                stage_packets = []
+                while not ctx.stream_queue.empty():
+                    _, packet = ctx.stream_queue.get_nowait()
+                    if "backend_stage" in packet:
+                        stage_packets.append(packet["backend_stage"])
+                task_packets = [p for p in stage_packets if p["tool"] != "sandbox_exec"]
+                self.assertEqual(len(task_packets), 3)
+                self.assertEqual(task_packets[0], {"tool": "begin_task", "summary": "Task workload initialized by the model."})
+                self.assertEqual(task_packets[1]["tool"], "stage_advance")
+                self.assertEqual(task_packets[1]["status"], "forced_partial")
+                self.assertIn("BACKEND · FORCED_PARTIAL", task_packets[1]["summary"])
+                self.assertIn("sandbox_exec × 5", task_packets[1]["summary"])
+                self.assertEqual(task_packets[2]["tool"], "stage_advance")
+                self.assertEqual(task_packets[2]["status"], "done")
+                self.assertIn("MODEL · DONE", task_packets[2]["summary"])
+                self.assertIn("Tools (admitted): none", task_packets[2]["summary"])
+                self.assertIn("[TASK][model][stage_advance][done]", logs)
+                self.assertEqual(result, ["Final"])
+                self.assertEqual(len(executed), 5)
+                self.assertEqual(ctx.agent_control.stages[0]["status"], "forced_partial")
+                self.assertEqual(ctx.agent_control.stages[1]["status"], "done")
+                self.assertEqual(ctx.agent_control.task_status, "partial")
+                self.assertEqual(payloads[-1]["tool_choice"], "none")
+                self.assertEqual(payloads[-1]["tools"], [])
+                self.assertEqual(ctx.agent_control.stages[0]["rejections"], 1)
+                self.assertFalse(actions)
+        asyncio.run(run())
+
+
+    def test_backend_fallback_logs_initialization_only_in_bubble(self):
+        async def run():
+            controller = Controller.__new__(Controller)
+            controller.desktop = MagicMock(enabled=False)
+            controller.assistant_model = "assistant"
+            tc = controller.tool_controller = ToolController.__new__(ToolController)
+            tc.get_available_tools = MagicMock(return_value=TASK_TOOLS)
+            ctx = ExecutionContext()
+            ctx.chat_id = "test-chat"
+            ctx.tool_calling_budget = 10
+            rounds = 0
+
+            async def stream(payload, owner, ctx, accumulated_tools):
+                nonlocal rounds
+                rounds += 1
+                if rounds == 1:
+                    self.assertEqual([t["function"]["name"] for t in payload["tools"]], ["begin_task"])
+                    yield "Ignored required tool"
+                elif rounds == 2:
+                    accumulated_tools[0] = {"id": "pause", "type": "function",
+                        "function": {"name": "stop_task", "arguments": '{"reason":"User requested pause"}'}}
+                else:
+                    self.assertEqual(payload["tool_choice"], "none")
+                    yield "Paused"
+            controller._stream_llm_with_tools = stream
+            terminal = io.StringIO()
+            with tempfile.TemporaryDirectory() as tmp, patch.object(
+                    assistant_module, "main_journal", return_value=Path(tmp)/"fallback.json"), redirect_stdout(terminal):
+                result = [part async for part in controller.callAssistant(
+                    "Implement the backend task controller, refactor the frontend graph and fix the existing "
+                    "worker reporting edges. Add regression tests for the new runtime rules and ensure existing "
+                    "tools retain their behavior. Output a standalone .patch file.", ctx)]
+            self.assertEqual(result, ["Paused"])
+            self.assertIn("[TASK][backend][begin_task][requested]", terminal.getvalue())
+            self.assertIn("[TASK][backend][begin_task][ok]", terminal.getvalue())
+            self.assertIn("[TASK][model][stop_task][requested]", terminal.getvalue())
+            self.assertIn("[TASK][model][stop_task][ok]", terminal.getvalue())
+            self.assertIn("[TASK][backend][task_status][paused]", terminal.getvalue())
+            self.assertEqual(ctx.stream_queue.get_nowait()[1]["backend_stage"],
+                             {"tool": "begin_task", "summary": "Task workload initialized by the backend."})
+            self.assertTrue(ctx.stream_queue.empty())
+        asyncio.run(run())
 
 
 class EngineTests(unittest.TestCase):
@@ -107,6 +244,42 @@ class EngineTests(unittest.TestCase):
                     self.assertFalse(resources._is_loaded("observer"))
                 router.terminate()
                 self.assertIsNone(router.process_group_id)
+
+    def test_main_adaptive_effort_negotiates_after_load(self):
+        async def run_case(name, menu, expected):
+            with patch.dict(os.environ, EXPECT_EFFORT=expected, EXPECT_THINKING_BUDGET="6144"):
+                router = self.router(name)
+                router.start()
+                controller = Controller.__new__(Controller)
+                controller.resources = ResourceManager(router.url)
+                controller.resources.router = controller.router = router
+                controller.assistant_model = "assistant"
+                controller.chat_endpoint = router.url + "/v1/chat/completions"
+                controller.request_timeout = 4
+                ctx = ExecutionContext()
+                ctx.model = "assistant"
+                ctx.assistant_thinking_mode = menu
+                ctx.assistant_thinking_budget = 8192
+                ctx.agent_control = AgentControl("Consider this")
+                ctx.agent_control.begin_round()
+                output = []
+                try:
+                    async for token in controller._stream_llm_with_tools(
+                            {"model": "assistant", "stream": True, "tool_choice": "auto"},
+                            "assistant", ctx, {}):
+                        output.append(token)
+                    self.assertEqual(output, ["OK"])
+                    self.assertEqual(ctx.agent_control.effective_effort_ceiling, expected)
+                    self.assertEqual(ctx.agent_control.last_policy["reasoning_effort"], expected)
+                    self.assertEqual(ctx.agent_control.last_policy["thinking_budget_tokens"], 6144)
+                finally:
+                    router.terminate()
+
+        for name, menu, expected in [("llama", "high", "medium"),
+                                      ("strata", "xhigh", "high"),
+                                      ("basalt", "xhigh", "high")]:
+            with self.subTest(engine=name):
+                asyncio.run(run_case(name, menu, expected))
 
     def test_abort_and_restore(self):
         for name in ("llama", "strata", "basalt"):
