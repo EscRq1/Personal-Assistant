@@ -64,7 +64,7 @@ class CapabilityTests(unittest.TestCase):
         c.phase = "implement"
         self.assertEqual(c.decision("xhigh", 8192, capabilities=nano)["reasoning_effort"], "low")
         self.assertEqual(c.effective_effort_ceiling, "high")
-        self.assertEqual(c.last_policy["thinking_budget_tokens"], 2048)
+        self.assertEqual(c.last_policy["thinking_budget_tokens"], 1792)
 
     def test_all_nonempty_subsets_and_menu_caps(self):
         for size in range(1, len(EFFORT_RANK)+1):

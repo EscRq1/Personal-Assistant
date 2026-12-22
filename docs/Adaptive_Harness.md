@@ -10,24 +10,122 @@ flowchart TD
     I --> D{Model response}
     D -->|Direct answer| F[Finalize]
     D -->|Ordinary tool| T[Existing tool dispatch]
-    D -->|begin_task| P[Structured objective, plan, criteria]
-    P --> C[Checkpoint and choose next effort]
-    T --> S[Observe output / evaluate signals]
-    S -->|Complexity threshold| P2[Promote to structured mode]
-    P2 --> C
-    S -->|Normal progress or repair| C
-    C --> K[Append evidence without rewriting history]
-    K --> I
-    D -->|complete_task| V[Optional sandbox acceptance checks]
-    V -->|Failed| S
-    V -->|Passed or partial| C
-    S -->|Convergence stop / user iteration ceiling| R[Final response without tools]
+    D -->|begin_task| P[Ordered stage plan, criteria and priorities]
+    P --> C[Checkpoint and select active stage]
+    D -->|Structured tool call| G{Stage ID and quota gate}
+    G -->|Admitted and charged| T
+    G -->|Rejected| S
+    T --> S[Observe output and convergence signals]
+    S -->|Weighted routing threshold| P2[Require begin_task]
+    P2 --> I
+    S -->|Stage limit reached| A[Checkpoint forced_partial and advance]
+    D -->|marked_current_stage_done| B[Checkpoint done and advance]
+    A --> C
+    B --> C
+    C -->|More stages| I
+    C -->|All stages done| V[Optional sandbox acceptance checks]
+    V -->|Pass| F
+    V -->|Failure| R[Partial final response]
+    C -->|Final stage forced or earlier partial| R
+    S -->|Convergence stop or user iteration ceiling| H[Pause and persist]
+    D -->|stop_task| H
+    D -->|cancel_task| Q{User approval}
+    Q -->|Decline| I
+    Q -->|Approve| X[Close cancelled task]
+    H --> F
+    X --> F
     R --> F
+
 ```
 
-A direct answer does not need to call a router or task tool. The first inference uses the selected ceiling for unknown requests; high-precision trivial greetings and acknowledgements downshift to low/256; short, plain definition requests downshift to medium/2048. The model calls `begin_task` alone for a substantive task. The controller also promotes tool-based work automatically when weighted routing evidence crosses its configured threshold. Promotion does not spawn workers. A conservative initial rule also routes explicit multi-component software patch requests directly into structured mode. A structured but undeclared task now has a mandatory initialization gate: the next round exposes only `begin_task` and accepts only a standalone declaration with nonempty steps and criteria. Other or malformed calls are never dispatched. If the model ignores the gate, the backend creates a provisional task locally and resumes normal dispatch, without another planning retry. The model can refine this provisional declaration once. If no tool rounds remain, the backend initializes locally without raising the user's budget. The checkpoint records `task_declared`, `task_origin` (model/backend/worker), `task_initialization_required`, `task_initialized_by_gate`, and `backend_task_initialized` as applicable. Duplicate or missing engine tool call IDs are normalized before dispatch so repeated IDs cannot suppress the runtime call counter. The three task control tools count against the existing tool-round limit.
+Normal conversation and lightweight tool execution are the default; neither multiple
+calls nor worker delegation inherently requires a structured task. The model should
+voluntarily call `begin_task` only for a genuinely large deliverable with distinct
+substantial stages (for example, implementation, integration and verification).
+Questions, research, ordinary edits, small experiments and worker/capability smoke
+tests stay lightweight. A narrow short-prompt probe rule hides voluntary
+`begin_task` for obvious agent smoke tests and rejects undeclared calls of that name
+in that case; real runtime complexity can still trigger the mandatory gate.
+The initial backend rule is reserved for explicit multi-component patch deliverables
+(200+ characters, at least three distinct modification keywords including the patch
+request, and software context). Other tasks can start normally and escalate on actual
+runtime evidence. An append after a closed task does not recreate its previous plan.
 
-Optional structured checks are command/file checks in the original main sandbox using the existing worker acceptance-check implementation. Do not use main acceptance checks for an unadopted worker candidate. Commands must run with sandbox restrictions; they cannot grant new capabilities. A passing check does not prove all prose criteria are met. An incomplete structured task is recorded as unverified, and unmet executable checks produce a warning.
+A structured but undeclared task has a mandatory initialization gate: the next round
+exposes only `begin_task` and accepts a standalone declaration with nonempty stages
+and criteria. Other or malformed calls are never dispatched. If the model ignores the
+gate, the backend creates a fallback task locally and resumes normal dispatch, without
+another planning retry. The fallback has concrete inspection, implementation,
+verification and delivery stages; it cannot be reinitialized to reset budgets. If
+no tool rounds remain, the backend initializes locally without raising the user's
+budget. Task declaration flags and unique call-ID normalization are unchanged.
+All task control tools count against the existing tool-round limit.
+
+
+### Stage quotas and task lifecycle
+
+The main task plan has 2–6 major stages, each with a stable ID, phase, priority and title.
+Every ordinary tool invocation (including swarm controls, access requests and individual
+members of a batch) requires a matching `stage_id` and action `summary`. Metadata is
+not passed to the underlying executor. The backend charges admitted calls before execution,
+so execution failures and cancellation cannot refund quotas. A batch that would exceed
+the remaining quota is rejected atomically.
+
+| Priority | Tool calls |
+|---|---:|
+| 0 – highest | 30 |
+| 1 | 18 |
+| 2 | 10 |
+| 3 – lowest | 5 |
+
+Phase ceilings also apply: exploration 18, implementation 30, verification 10, delivery
+5, planning 10 and diagnosis 18. The lower cap wins. One major exploration stage is
+allowed; subsequent stages have at most three ancillary inspection calls. Detection covers
+`repo_inspect` and recognizable read-only shell commands, not arbitrary shell/Python
+semantics. Repair work can occur in the current implementation or verification stage,
+within its original quota. Backward stage transitions and quota resets are not supported.
+
+The backend warns when five calls remain (or four for a five-call stage) and as they
+decrease. After the last admitted call's observation, the stage is automatically flagged
+`forced_partial`, checkpointed and advanced. Five rejected/non-progressing rounds also
+force advancement. An explicit `marked_current_stage_done` before exhaustion advances
+with status `done`. Forced advancement never means success. If any stage was forced,
+final task status is partial. Successful final advancement closes the task without asking
+permission; it is deliberately distinct from cancellation.
+
+- `task_checkpoint`: record a summary, next action and optional observed evidence IDs
+  (up to three explicit milestones per stage); automatic checkpoints also record stage transitions.
+- `update_task`: only authorized once per applied user append or resumed new turn. Can
+  change future pending stages, objective and criteria, but never reset current/previous budgets.
+- `stop_task`: pause and preserve state. Global tool-round or convergence exhaustion also pauses.
+- `resume_task`: explicit same-chat continuation on a new turn. Restores quotas, stage position
+  and milestones, not previous tool permissions or verification claims.
+- `cancel_task`: early termination requires direct user's approval via the existing
+  approval broker; decline or expiry leaves the task active. Existing files are not deleted.
+- `complete_task`: legacy name is rejected for an active stage plan; use stage advancement.
+
+Optional structured command/file checks run after all stages are marked done in the original
+main sandbox using the existing acceptance-check implementation. Checks are persisted as
+pending until they finish; failure yields partial, and passing tests do not prove every prose
+criterion. The global user tool-round ceiling remains authoritative. Workers retain their
+assignment-specific iteration quotas and progress checks; they do not receive the main
+assistant's stage metadata.
+
+### Task observability
+
+The thinking bubble displays successful task initialization and stage advancements, identifying
+whether the model called `begin_task` or the backend supplied its fallback plan, and whether
+the model marked the stage `done` or the backend forced `forced_partial` advancement.
+Advancement notes show stage call usage, destination and per-tool admitted call counts,
+including failed or interrupted attempts charged to the stage budget. The counts persist
+across resumes; older journals without sufficient evidence label unidentifiable calls
+`unknown`. Rejected calls and task-control calls (which do not consume the stage quota)
+are not included in these counts. Ordinary tool and worker telemetry are unchanged. All task-control requests, results, rejected actions, stage
+budget warnings, automatic milestones, stage transitions, acceptance checks and terminal
+task statuses are printed to the backend terminal as `[TASK][model|backend][name][status]`.
+Model calls include their call ID for request/result correlation and bounded summaries;
+raw arguments and full persistent state are not dumped. Automatic events are attributed
+to the backend, not presented as tool calls emitted by the model.
 
 ## Inference policy
 
@@ -35,16 +133,26 @@ The control menu is still the authority. The menu effort and thinking-token budg
 
 | Phase | Proposed effort | Proposed thinking tokens |
 |---|---|---:|
-| Routine action | low | 256 |
-| Explore | low | 768 |
-| Plan | high | 4096 |
-| Implement | medium | 2048 |
-| Diagnose | high | 4096 |
-| Recover | xhigh | 8192 |
-| Verify | low | 512 |
-| Finalize | low | 512 |
+| Routine action | low | 192 |
+| Explore | low | 640 |
+| Plan | high | 3072 |
+| Implement | medium | 1792 |
+| Diagnose | high | 3072 |
+| Recover | high | 6144 |
+| Verify | low | 384 |
+| Finalize | low | 384 |
 
-These are proposals, clamped to user limits; e.g. high + 8192 yields recover at high + 8192, explore at low + 768, and verify at low + 512. A zero budget requests no reasoning; -1 means no user budget ceiling. No separate classification inference. Engine/model support for effort and budget fields is required; the controller does not forcibly interrupt internal reasoning at a token boundary. Existing engines and runtime endpoints are unchanged.
+These proposals are clamped to the user and worker limits. For general first-round
+direct requests the controller proposes high/6144 (even when the menu is unlimited),
+medium/1536 for simple definitions and explicit agent smoke probes, and low/192
+for greetings. Explicit demanding direct reasoning such as proofs and derivations
+can use the selected effort with up to 8192 thinking tokens. Recovery defaults to
+high/6144; xhigh is reserved for compounded stagnation and at least three consecutive
+failures. A zero budget requests no reasoning; -1 means no user budget ceiling,
+not an unlimited controller proposal. No extra classification inference is used.
+Engine/model capability negotiation remains authoritative and the controller does
+not forcibly interrupt internal reasoning at a token boundary.
+
 
 ## Model-specific reasoning capability negotiation
 
@@ -126,17 +234,18 @@ resource diagnostics; they no longer trigger structured mode by themselves.
 |---|---:|
 | sandbox_exec / swarm_exec | 3 |
 | repo_inspect | 2 |
-| desktop_act / request_package | 1 |
-| delegate_worker / delegate_workers | 2 |
+| desktop_act / request_package / delegate_worker / delegate_workers | 0 |
 | web_call / memory_call / read-only lookups / unknown tools | 0 |
-| Both execution and repo_inspect in the last 12 non-meta attempted tools | +6 (once) |
+| Both execution and repo_inspect in the last 12 non-meta attempted tools | +5 (once) |
 
-Default threshold: **12**. Four sandbox executions, six repository inspections, or a mix of
-two sandbox executions and one repository inspection reach it. One sandbox execution plus
-one repository inspection scores 11; the next weighted action may trigger initialization.
-Six sandbox executions and two inspections score 28, although routing will have triggered
-earlier. The base accumulates within the current request revision; the mixed bonus is recent
-and never stacks. Structured mode does not revert when the mixed bonus expires.
+Default threshold: **18**. Six sandbox executions, nine repository inspections,
+or three executions plus two inspections reach it. Two executions and one
+inspection score 13 and stay lightweight. Six executions plus two inspections
+score 27. Both the base and mixed bonus use the recent 12-call window, so scattered
+isolated calls do not indefinitely accumulate into a forced task. Lifetime counts
+and weighted base are retained for diagnostics; structured mode does not revert
+when the recent score falls.
+
 
 The next inference uses the existing mandatory initialization gate, never an advisory-only
 prompt. The terminal prints `[AGENT ROUTING]` with score, threshold, tool counts, mixed bonus,
@@ -149,7 +258,7 @@ mode and task declaration status. The same breakdown is stored in the task check
 
 | Signal | Default trigger |
 |---|---|
-| routing_score_threshold | 12 weighted routing points (main assistant only) |
+| routing_score_threshold | 18 weighted recent routing points (main assistant only) |
 | mixed_execution_inspection | execution and repo inspection in recent routing window |
 | round_threshold | 5 model rounds |
 | tool_call_threshold | 8 observed tool results |
@@ -181,7 +290,14 @@ Structured and tool-based main tasks checkpoint atomically under
 `${XDG_STATE_HOME:-$HOME/.local/state}/personal-assistant/tasks/`.
 All state files contain local task metadata (objective, criteria, findings, signals, verification and completion). Direct answers do not create task files. Chat saving rebinds draft context IDs; chat deletion removes matching main task checkpoints.
 
-To explicitly continue a previous incomplete task in the same conversation, the model calls `begin_task` with `resume_latest: true`. It restores the most recent matching structured checkpoint among the newest 200 files, not past tool execution authority. It never reruns old commands, inherits previous approval, or treats previous verification as current. The existing sandbox workspace is independently managed; files must be re-inspected. Previous observation contents are not automatically restored across turns. A new user update invalidates the existing plan, acceptance and completion.
+To explicitly continue a previous unfinished staged task in the same conversation,
+the model calls `resume_task`. The latest checkpoint restores the logical task ID,
+stage counters and milestones. A terminal completed/partial/cancelled task is not
+resumed; create a new task instead. Pre-stage legacy task journals lack enforceable
+quotas and cannot be resumed with this controller. The existing sandbox workspace is
+independently managed; past observations and approvals are not replayed. A user append
+authorizes one pending-plan revision without modifying already used budgets.
+
 
 Worker state is written as `adaptive_task.json` alongside existing assignment journals. Explicit worker resume continues to use the existing `resume_from` mechanism and saved workspace, with a fresh controller. Worker checks may be attempted before accepting `finish_task`, leaving up to two repair attempts within the original iteration limit, then the existing final acceptance gate remains authoritative. Worker errors or convergence stops preserve partial work and reports.
 
@@ -191,6 +307,7 @@ Run:
 
 ```bash
 python -m unittest discover -s tests -p test_agent_control.py -v
+python -m unittest discover -s tests -p test_task_plan.py -v
 python -m unittest discover -s tests -p test_reasoning_capabilities.py -v
 python -m unittest discover -s tests
 ```

@@ -17,21 +17,21 @@ from pathlib import Path
 from tools.estimate_tokens import estimate_tokens
 from agent_protocol import CHECK_SCHEMA, validate_checks
 from reasoning_capabilities import MENU_EFFORTS
+from task_plan import PLAN_SCHEMA, make_stages, inspection_call, staged_tools
 
 log = logging.getLogger(__name__)
 _journal_lock = threading.RLock()
 _context_aliases = {}
 EFFORTS = MENU_EFFORTS
-LEVELS = {"routine": ("low", 256), "explore": ("low", 768),
-          "implement": ("medium", 2048), "diagnose": ("high", 4096),
-          "recover": ("xhigh", 8192), "plan": ("high", 4096),
-          "verify": ("low", 512), "finalize": ("low", 512)}
-CONTROL_NAMES = {"begin_task", "update_task", "complete_task"}
+LEVELS = {"routine": ("low", 192), "explore": ("low", 640),
+          "implement": ("medium", 1792), "diagnose": ("high", 3072),
+          "recover": ("high", 6144), "plan": ("high", 3072),
+          "verify": ("low", 384), "finalize": ("low", 384)}
+CONTROL_NAMES = {"begin_task", "update_task", "complete_task", "task_checkpoint",
+                 "marked_current_stage_done", "stop_task", "resume_task", "cancel_task"}
 # Routing evidence is intentionally separate from health/progress counters.
-# Research, memory lookups, approval prompts and status polling are zero-weight.
-ROUTING_WEIGHTS = {"sandbox_exec": 3, "swarm_exec": 3, "repo_inspect": 2,
-                   "desktop_act": 1, "request_package": 1,
-                   "delegate_worker": 2, "delegate_workers": 2}
+# Delegation, routine actions, research and permission prompts are zero-weight.
+ROUTING_WEIGHTS = {"sandbox_exec": 3, "swarm_exec": 3, "repo_inspect": 2}
 ROUTING_EXECUTION = {"sandbox_exec", "swarm_exec"}
 
 META = CONTROL_NAMES | {"report_progress", "finish_task", "workers_status",
@@ -64,17 +64,30 @@ def obj_schema(name, description, properties, required=()):
 STR = {"type": "string"}
 STRINGS = {"type": "array", "items": STR}
 TASK_TOOLS = [
-    obj_schema("begin_task", "Start a substantial multi-step task; no workers are created. "
-               "Set goal, plan and success criteria. Do not use for simple questions or actions.",
-               {"objective": STR, "steps": STRINGS, "success_criteria": STRINGS,
-                "acceptance": {"type": "array", "items": CHECK_SCHEMA, "description": "Optional checks in the MAIN sandbox, not worker candidate."},
-                "resume_latest": {"type": "boolean", "description": "Only if the user asks to continue an earlier task in this conversation; restore the latest incomplete checkpoint."}}, ("objective",)),
-    obj_schema("update_task", "Update the active task at a meaningful milestone, not every round. "
-               "Record findings, current step or unresolved blockers; phase is optional.",
-               {"phase": {"type": "string", "enum": list(LEVELS)}, "current_step": STR,
-                "findings": STRINGS, "blockers": STRINGS, "completed_steps": STRINGS}),
-    obj_schema("complete_task", "Mark a structured task completed, partial or blocked. "
-               "Cite actual tool call IDs for verification; claims alone are not proof. Then answer the user.",
+    obj_schema("begin_task", "Optional structured execution for genuinely large workloads with a concrete "
+               "deliverable requiring several distinct implementation/verification stages. Default to normal tool use. "
+               "Do not initialize for questions, research, small edits, quick experiments, agent spawning, delegation, "
+               "or capability smoke tests; multiple calls or workers alone are not enough. If uncertain, work normally "
+               "and initialize later if complexity becomes evident. If required by the backend, call once with 2–6 "
+               "ordered major stages. Reuse existing work. Priority 0=30, 1=18, 2=10, 3=5; phase caps apply.",
+               {"objective": STR, "steps": PLAN_SCHEMA, "success_criteria": STRINGS,
+                "acceptance": {"type": "array", "items": CHECK_SCHEMA}}, ("objective", "steps", "success_criteria")),
+    obj_schema("update_task", "Only after an explicit user append or resuming on a new turn. "
+               "Replace pending stages only; current and previous stages and budgets are immutable.",
+               {"objective": STR, "steps": PLAN_SCHEMA | {"minItems": 0}, "success_criteria": STRINGS,
+                "acceptance": {"type": "array", "items": CHECK_SCHEMA}}, ()),
+    obj_schema("task_checkpoint", "Save an in-stage milestone, evidence and next action without advancing.",
+               {"stage_id": STR, "summary": STR, "next_action": STR, "evidence_ids": STRINGS},
+               ("stage_id", "summary", "next_action")),
+    obj_schema("marked_current_stage_done", "Mark the current stage done and automatically checkpoint/advance. "
+               "Only mark genuinely finished stages; cite observed tool IDs where available.",
+               {"stage_id": STR, "summary": STR, "evidence_ids": STRINGS}, ("stage_id", "summary")),
+    obj_schema("stop_task", "Pause the task without resetting its stages or budgets.", {"reason": STR}, ("reason",)),
+    obj_schema("resume_task", "Resume the latest unfinished task in this chat ONLY when the user requests continuation.",
+               {}, ()),
+    obj_schema("cancel_task", "Request early cancellation. The user must approve; denial leaves task running.",
+               {"reason": STR}, ("reason",)),
+    obj_schema("complete_task", "Legacy final reporting. Cannot bypass the stage plan or its automatic completion.",
                {"status": {"type": "string", "enum": ["completed", "partial", "blocked"]},
                 "evidence_ids": STRINGS, "summary": STR}, ("status", "summary")),
 ]
@@ -82,8 +95,8 @@ TASK_TOOLS = [
 
 @dataclass(frozen=True)
 class Thresholds:
-    routing_score: int = 12
-    routing_mixed_bonus: int = 6
+    routing_score: int = 18
+    routing_mixed_bonus: int = 5
     routing_window: int = 12
     rounds: int = 5
     calls: int = 8
@@ -109,9 +122,10 @@ def bounded_list(value):
 
 
 class AgentControl:
-    def __init__(self, objective, *, worker=False, journal=None, thresholds=None, context_id=None):
+    def __init__(self, objective, *, worker=False, journal=None, thresholds=None, context_id=None, event_sink=None):
         self.id = Path(journal).stem if journal and not worker else uuid.uuid4().hex
         self.worker = worker
+        self.event_sink = event_sink
         self.context_id = context_id
         self.observed_paths = set()
         self.last_policy = None
@@ -151,6 +165,14 @@ class AgentControl:
         self.current_round_chars = 0
         self.current_usage = None
         self.resumed_from = None
+        self.stages = []
+        self.stage_index = 0
+        self.milestones = []
+        self.task_status = "inactive"
+        self.plan_update_allowed = False
+        self.cancel_requested_revision = None
+        self.stage_notice_signature = None
+        self.logical_task_id = self.id
         self.route_initial()
 
     def snapshot(self):
@@ -165,7 +187,9 @@ class AgentControl:
                     reasoning_capabilities=self.effort_capabilities, effective_effort_ceiling=self.effective_effort_ceiling,
                     context_estimate=self.context_estimate, observed_paths=sorted(self.observed_paths), mode=self.mode, phase=self.phase, objective=self.objective,
                     revision=self.revision, task_declared=self.task_declared, task_origin=self.task_origin,
-                    routing=self.routing_snapshot(), plan=self.plan, criteria=self.criteria, current_step=self.current_step,
+                    routing=self.routing_snapshot(), plan=self.plan,
+                    stages=self.stages, stage_index=self.stage_index, task_status=self.task_status, logical_task_id=self.logical_task_id,
+                    milestones=self.milestones, plan_update_allowed=self.plan_update_allowed, criteria=self.criteria, current_step=self.current_step,
                     acceptance=self.acceptance, verification_results=self.verification_results, finalized=self.finalized,
                     findings=self.findings, blockers=self.blockers, completed_steps=self.completed_steps,
                     rounds=self.rounds, tool_calls=self.calls, generated_tokens=self.generated,
@@ -196,20 +220,35 @@ class AgentControl:
 
     def revised(self, text):
         self.revision += 1
-        self.task_declared = False
-        self.task_origin = None
+        terminal = self.task_status in {"completed", "partial", "cancelled", "checking"}
+        # An append after closure is a fresh objective, not a reason to recreate the old plan.
+        self.objective = (text if terminal else self.objective + "\nUser update: " + text)[-16000:]
         self.routing_counts.clear()
         self.routing_recent.clear()
-        self.objective = (self.objective + "\nUser update: " + text)[-16000:]
-        self.completion = None
-        self.verified = False
-        self.criteria, self.plan, self.completed_steps = [], [], []
-        self.acceptance, self.verification_results = [], []
-        self.current_step = ""
         self.active_flags.clear()
         self.consecutive_failures = 0
         self.last_progress_round = self.rounds
-        self.phase = "plan"
+        if self.task_status in {"active", "paused"}:
+            if self.task_status == "paused":
+                self.task_status, self.completion = "active", None
+            self.plan_update_allowed = True
+            self.verified = False
+        else:
+            if terminal and self.journal:
+                self.journal = self.journal.with_name(uuid.uuid4().hex + ".json")
+                self.id = self.journal.stem
+                self.logical_task_id = self.id
+            self.task_declared = False
+            self.task_origin = None
+            self.task_status = "inactive"
+            self.stages, self.plan, self.milestones = [], [], []
+            self.stage_index = 0
+            self.criteria, self.completed_steps = [], []
+            self.acceptance, self.verification_results = [], []
+            self.completion, self.verified = None, False
+            self.mode, self.phase = "direct", "initial"
+            self.plan_update_allowed = False
+            self.stage_notice_signature = None
         self.flag("user_update")
         self.route_initial()
         self.checkpoint()
@@ -254,7 +293,7 @@ class AgentControl:
         obj = decoded(value)
         d = obj if isinstance(obj, dict) else {}
         args = args if isinstance(args, dict) else {"raw": str(args)}
-        signature = digest([name, {k: v for k, v in args.items() if k != "summary"}])
+        signature = digest([name, {k: v for k, v in args.items() if k not in {"summary", "stage_id"}}])
         outcome = digest(obj)
         code = d.get("exit_code", d.get("returncode"))
         status = d.get("status")
@@ -280,7 +319,7 @@ class AgentControl:
                     paths = [paths]
                 if isinstance(paths, list):
                     self.observed_paths.update(p[:1024] for p in paths if isinstance(p, str) and len(self.observed_paths) < 128)
-            if self.completion is not None:
+            if self.completion is not None and self.task_status == "inactive":
                 self.completion = None
                 self.verified = False
                 self.verification_results = []
@@ -334,7 +373,7 @@ class AgentControl:
             self.flag("repository_scan_limit")
         self.outcomes[call_id] = {"tool": name, "failed": bool(failure), "denied": bool(denied),
                                   "cancelled": bool(cancelled), "exit_code": code if type(code) is int else None,
-                                  "round": self.rounds, "revision": self.revision}
+                                  "round": self.rounds, "revision": self.revision, "stage_id": args.get("stage_id")}
         self.evaluate()
         self.checkpoint()
 
@@ -363,29 +402,41 @@ class AgentControl:
             self.events.append({"round": self.rounds, "signal": "weighted_routing", **routing})
 
     def routing_snapshot(self):
-        base = sum(ROUTING_WEIGHTS.get(name, 0) * count for name, count in self.routing_counts.items())
-        recent = set(self.routing_recent)
+        recent_counts = Counter(self.routing_recent)
+        base = sum(ROUTING_WEIGHTS.get(name, 0) * count for name, count in recent_counts.items())
+        lifetime_base = sum(ROUTING_WEIGHTS.get(name, 0) * count for name, count in self.routing_counts.items())
+        recent = set(recent_counts)
         mixed = bool(recent & ROUTING_EXECUTION and "repo_inspect" in recent)
         bonus = self.thresholds.routing_mixed_bonus if mixed else 0
         return {"score": base + bonus, "base": base, "mixed_bonus": bonus,
-                "threshold": self.thresholds.routing_score, "tool_counts": dict(self.routing_counts),
+                "lifetime_base": lifetime_base, "threshold": self.thresholds.routing_score,
+                "tool_counts": dict(self.routing_counts), "recent_tool_counts": dict(recent_counts),
                 "recent_window": self.thresholds.routing_window,
                 "recent_tools": list(self.routing_recent)}
 
+    def simple_agent_probe(self):
+        """Narrow, cheap recognition of explicit capability smoke tests, not a classifier."""
+        prompt = self.objective.lower().strip()
+        if len(prompt) > 240 or not re.search(r"\b(?:subagents?|agents?|workers?|swarm|delegation)\b", prompt):
+            return False
+        if re.search(r"\b(?:implement|build|fix|refactor|patch|modify|rewrite|redesign|update|change|"
+                     r"deliver|develop|structured task|task mode|begin_task|execution plan)\b", prompt):
+            return False
+        return bool(re.search(r"\b(?:smoke[ -]test|test (?:the )?(?:app|application|agents?|subagents?|workers?|swarm|delegation|capabilities)|"
+                              r"(?:test|check|verify) (?:the )?capabilities|try (?:spawning|delegating|launching|starting))\b", prompt))
+
     def route_initial(self):
-        """High-precision early routing; runtime thresholds cover uncertain requests."""
+        """Only unmistakable large patch deliverables route before runtime evidence."""
         if self.worker or self.task_declared or self.mode == "structured":
             return
         prompt = self.objective.lower()
-        # Explicit deliverable + source changes, or several concrete change requests.
-        # Avoid turning ordinary questions about implementation into execution tasks.
+        # Questions and ordinary small patches should remain normal tool flows.
         if re.match(r"\s*(?:how (?:would|could|can|does|do|should)|what (?:is|are)|why|can you explain)\b", prompt):
             return
-        actions = set(re.findall(r"\b(?:implement|patch|fix|refactor|customize|modify|update|add|change|redesign|build|collect)\b", prompt))
+        actions = set(re.findall(r"\b(?:implement|patch|fix|refactor|customize|modify|update|add|change|redesign|build)\b", prompt))
         software = re.search(r"\b(?:backend|frontend|repository|code|module|tool|graph|app|tests|source|implementation)\b", prompt)
-        artifact = (re.search(r"\b(?:output|return|provide|generate|create|prepare|deliver)\b[^\n.]{0,100}\bpatch\b", prompt)
-                    or re.search(r"\b(?:output|return|provide|generate|create|prepare|deliver)\b[^\n]{0,100}\.patch\b", prompt))
-        if software and ((artifact and actions) or (len(prompt) >= 300 and len(actions) >= 3)):
+        artifact = re.search(r"\b(?:output|return|provide|generate|create|prepare|deliver)\b[^\n]{0,100}\bpatch\b", prompt)
+        if software and artifact and len(prompt) >= 200 and len(actions) >= 3:
             self.mode, self.phase = "structured", "plan"
             self.flag("initial_task_route")
 
@@ -410,7 +461,7 @@ class AgentControl:
         if len(calls) != 1 or (calls[0].get("function") or {}).get("name") != "begin_task":
             raise ValueError("Required standalone begin_task was not returned")
         args = json.loads(calls[0]["function"].get("arguments") or "{}")
-        if not isinstance(args, dict) or not any(bounded_list(args.get("steps", []))) or not any(bounded_list(args.get("success_criteria", []))):
+        if not isinstance(args, dict) or not any(bounded_list(args.get("success_criteria", []))):
             raise ValueError("Task initialization requires nonempty steps and success criteria")
         result = self.control("begin_task", args)
         self.flag("task_initialized_by_gate")
@@ -424,9 +475,11 @@ class AgentControl:
             raise ValueError("No pending task initialization")
         result = self.control("begin_task", {
             "objective": self.objective.strip() or "Complete the current user request",
-            "steps": ["Review existing evidence and remaining requirements",
-                      "Carry out the remaining authorized work",
-                      "Verify the result and report any unmet requirements"],
+            "steps": [
+                {"id": "inspect", "title": "Review only remaining requirements and evidence", "phase": "explore", "priority": 1},
+                {"id": "implement", "title": "Carry out remaining authorized work", "phase": "implement", "priority": 0},
+                {"id": "verify", "title": "Verify results and resolve defects", "phase": "verify", "priority": 2},
+                {"id": "deliver", "title": "Deliver requested output", "phase": "finalize", "priority": 3}],
             "success_criteria": ["Satisfy the latest user request; report any unverified or unfinished requirements"],
         })
         self.task_origin = "backend"
@@ -477,31 +530,37 @@ class AgentControl:
         return policy
 
     def _decision(self, effort, cap, enabled=True, final=False):
-        # First call uses the selected ceilings: a direct response may require deep reasoning.
         if not enabled:
             return {"reasoning_effort": "none", "thinking_budget_tokens": 0}
         upper = effort if effort in EFFORTS else "low"
         upper_cap = cap if type(cap) is int and cap >= -1 else -1
         if self.rounds <= 1 and not self.calls and not final and not self.worker and self.mode == "direct":
-            # Only high-precision trivial requests are downshifted before any model output.
-            if re.fullmatch(r"(hi|hello|hey|thanks|thank you|ok|okay)[!. ]*", self.objective.strip(), re.I):
-                level = "low"
-                budget = 256 if upper_cap == -1 else min(256, upper_cap)
-            elif (len(self.objective) <= 100 and
-                  re.fullmatch(r"(what (?:is|are)|define|what does) [^?!.;\n]+[?]?", self.objective.strip(), re.I)
-                  and not re.search(r"\b(prove|derive|compare|analyze|analyse|debug|implement|current|latest|today|my|our)\b", self.objective, re.I)):
-                level = EFFORTS[min(EFFORTS.index(upper), EFFORTS.index("medium"))]
-                budget = 2048 if upper_cap == -1 else min(2048, upper_cap)
+            prompt = self.objective.strip()
+            if re.fullmatch(r"(hi|hello|hey|thanks|thank you|ok|okay)[!. ]*", prompt, re.I):
+                level, budget = LEVELS["routine"]
+            elif self.simple_agent_probe():
+                level, budget = "medium", 1536
+            elif (len(prompt) <= 100 and
+                  re.fullmatch(r"(what (?:is|are)|define|what does) [^?!.;\n]+[?]?", prompt, re.I)
+                  and not re.search(r"\b(prove|derive|compare|analyze|analyse|debug|implement|current|latest|today|my|our)\b", prompt, re.I)):
+                level, budget = "medium", 1536
+            elif re.search(r"\b(?:prove|derive|deep (?:analysis|reasoning)|in-depth analysis|debug)\b", prompt, re.I):
+                # Explicitly demanding direct reasoning still gets a larger allowance.
+                level, budget = upper, 8192
             else:
-                level, budget = upper, upper_cap
+                # Unknown requests receive room to reason, not the full menu ceiling by default.
+                level, budget = "high", 6144
         else:
+            recovery_signals = self.active_flags & {"stagnation", "consecutive_failures", "repeated_observation", "acceptance_failed"}
             phase = ("finalize" if final or self.completion else
-                     "recover" if self.active_flags & {"stagnation", "consecutive_failures", "repeated_observation", "acceptance_failed"}
-                     else self.phase)
+                     "recover" if recovery_signals else (self.active_stage() or {}).get("phase", self.phase))
             level, budget = LEVELS.get(phase, LEVELS["plan"])
-            level = EFFORTS[min(EFFORTS.index(upper), EFFORTS.index(level))]
-            if upper_cap >= 0:
-                budget = min(upper_cap, budget)
+            # Reserve xhigh for compounded persistent failures, not every recovery round.
+            if phase == "recover" and "stagnation" in recovery_signals and self.consecutive_failures >= 3:
+                level = "xhigh"
+        level = EFFORTS[min(EFFORTS.index(upper), EFFORTS.index(level))]
+        if upper_cap >= 0:
+            budget = min(upper_cap, budget)
         if budget == 0:
             return {"reasoning_effort": "none", "thinking_budget_tokens": 0}
         return {"reasoning_effort": level, "thinking_budget_tokens": budget}
@@ -546,98 +605,298 @@ class AgentControl:
                 previous = json.loads(candidate.read_text(encoding="utf8"))
                 if previous.get("context_id") != self.context_id or previous.get("mode") != "structured":
                     continue
-                if (previous.get("completion") or {}).get("status") == "completed":
-                    continue
+                if previous.get("task_status") in {"completed", "partial", "cancelled"} or (previous.get("completion") or {}).get("status") == "completed":
+                    raise RuntimeError("Latest task is terminal; start a new task")
                 return previous
             except (OSError, ValueError, TypeError, AttributeError):
                 continue
         raise ValueError("No incomplete checkpoint found for this conversation")
 
-    def control(self, name, args):
-        if not isinstance(args, dict):
-            raise ValueError("Expected object")
-        allowed = {
-            "begin_task": {"objective", "steps", "success_criteria", "acceptance", "resume_latest"},
-            "update_task": {"phase", "current_step", "findings", "blockers", "completed_steps"},
-            "complete_task": {"status", "evidence_ids", "summary"}}
-        if name not in allowed or set(args) - allowed[name]:
-            raise ValueError("Unknown task control or argument")
-        if self.worker:
-            raise ValueError("Worker assignment is managed by coordinator")
-        if name == "begin_task":
-            objective = bounded_text(args.get("objective"), 16000)
-            if not objective:
-                raise ValueError("Empty objective")
-            resume = args.get("resume_latest", False)
-            if type(resume) is not bool:
-                raise ValueError("resume_latest must be boolean")
-            if self.task_declared and self.task_origin != "backend":
-                raise ValueError("Task already started; use update_task")
-            previous = self.resume_latest() if resume else {}
-            plan, criteria = bounded_list(args.get("steps", previous.get("plan", []))), bounded_list(args.get("success_criteria", previous.get("criteria", [])))
-            checks = validate_checks(args.get("acceptance", previous.get("acceptance", [])))
-            if previous:
-                self.resumed_from = previous.get("id")
-                self.findings = bounded_list(previous.get("findings", []))
-                self.blockers = bounded_list(previous.get("blockers", []))
-                self.completed_steps = bounded_list(previous.get("completed_steps", []))
-                self.current_step = bounded_text(previous.get("current_step", ""))
-                self.flag("task_resumed")
-            self.task_declared = True
-            self.task_origin = "model"
-            self.objective, self.plan, self.criteria = objective, plan, criteria
-            self.acceptance, self.verification_results = list(checks), []
-            self.mode, self.phase = "structured", "plan"
-            self.completion, self.verified = None, False
-        elif not self.task_declared:
-            raise ValueError("No initialized task; use begin_task")
-        elif name == "update_task":
-            phase = args.get("phase", self.phase)
-            if phase not in LEVELS and phase != self.phase:
-                raise ValueError("Unknown phase")
-            current = bounded_text(args.get("current_step", self.current_step))
-            findings = bounded_list(args.get("findings", []))
-            blockers = bounded_list(args.get("blockers", self.blockers))
-            completed = bounded_list(args.get("completed_steps", []))
-            self.phase, self.current_step, self.blockers = phase, current, blockers
-            self.findings = list(dict.fromkeys(self.findings + findings))[-24:]
-            self.completed_steps = list(dict.fromkeys(self.completed_steps + completed))[-24:]
-        else:
-            status = args.get("status")
-            if status not in {"completed", "partial", "blocked"}:
-                raise ValueError("Invalid completion status")
-            summary = bounded_text(args.get("summary"))
-            ids = bounded_list(args.get("evidence_ids", []))
-            if any(i not in self.outcomes for i in ids):
-                raise ValueError("Unknown evidence ID")
-            positive = [i for i in ids if self.outcomes[i]["exit_code"] == 0 and
-                        self.outcomes[i]["revision"] == self.revision and
-                        not any(self.outcomes[i][k] for k in ("failed", "denied", "cancelled"))]
-            # A successful command is evidence, not proof all semantic criteria passed.
-            if status == "completed" and (self.consecutive_failures or any(
-                    self.outcomes[i]["failed"] for i in ids)):
-                return {"error": "unresolved_failure", "instruction": "Repair or report partial/blocked."}
-            self.completion = {"status": status, "summary": summary, "evidence_ids": ids,
-                               "successful_command_ids": positive, "criteria_verified": False}
-            self.phase = "finalize"
+    def emit_task_event(self, name, status, summary, *, source="backend"):
+        """Optional UI/terminal observer; never changes execution or model history."""
+        if self.event_sink is not None:
+            try:
+                self.event_sink(name, status, summary, source=source)
+            except Exception:
+                log.warning("Task telemetry delivery failed", exc_info=True)
+
+    def active_stage(self):
+        if self.task_status == "active" and self.stage_index < len(self.stages):
+            return self.stages[self.stage_index]
+        return None
+
+    @staticmethod
+    def public_stage(stage):
+        return {k: v for k, v in stage.items() if k not in {"call_ids", "tool_counts"}} if stage else None
+
+    def task_state(self):
+        return {"task_id": self.logical_task_id, "task_status": self.task_status, "mode": self.mode,
+                "task_origin": self.task_origin, "phase": self.phase, "stages": [self.public_stage(s) for s in self.stages],
+                "active_stage": self.public_stage(self.active_stage()), "plan": self.plan, "criteria": self.criteria,
+                "acceptance": self.acceptance, "completion": self.completion,
+                "findings": self.findings, "resumed_from": self.resumed_from,
+                "milestones": [{k: v for k, v in m.items() if k not in {"stage", "evidence_ids"}} for m in self.milestones[-3:]],
+                "plan_update_allowed": self.plan_update_allowed, "flags": sorted(self.active_flags)}
+
+    def task_tools(self, tools):
+        stage = self.active_stage()
+        if not stage:
+            allowed = {"begin_task", "resume_task"}
+            if self.simple_agent_probe() and not self.initialization_required():
+                allowed.discard("begin_task")
+            return [t for t in tools if t["function"]["name"] not in CONTROL_NAMES - allowed]
+        tools = [t for t in tools if t["function"]["name"] not in
+                 {"begin_task", "resume_task", "complete_task"} and
+                 (t["function"]["name"] != "update_task" or self.plan_update_allowed)]
+        return staged_tools(tools, stage["id"], CONTROL_NAMES)
+
+    @staticmethod
+    def stage_tool_counts(stage, outcomes):
+        """Upgrade earlier staged journals without inventing missing call names."""
+        if "tool_counts" not in stage:
+            counts = Counter(outcomes.get(i, {}).get("tool") or "unknown"
+                             for i in stage.get("call_ids", []))
+            missing = stage.get("calls", 0) - sum(counts.values())
+            if missing > 0:
+                counts["unknown"] += missing
+            stage["tool_counts"] = dict(counts)
+        return Counter(stage["tool_counts"])
+
+    def charge_stage_calls(self, calls, available_names):
+        """Atomic admission of an ordinary batch. Failed executions consume budget."""
+        stage = self.active_stage()
+        if not stage:
+            return
+        reads = 0
+        if stage["calls"] + len(calls) > stage["budget"]:
+            raise ValueError("Batch exceeds remaining stage budget; split it")
+        for call in calls:
+            fn = call.get("function") or {}
+            args = json.loads(fn.get("arguments") or "{}")
+            if fn.get("name") not in available_names or not isinstance(args, dict):
+                raise ValueError("Tool is unavailable or arguments are invalid")
+            if args.get("stage_id") != stage["id"] or not isinstance(args.get("summary"), str) or not args["summary"].strip() or len(args["summary"]) > 500:
+                raise ValueError("Every call requires current stage_id and nonempty summary")
+            reads += int(inspection_call(fn["name"], args))
+        if stage["phase"] != "explore" and stage["reads"] + reads > 3:
+            self.flag("stage_inspection_limit")
+            raise ValueError("Ancillary inspection limit (3) reached; advance actual stage work")
+        ids = [call["id"] for call in calls]
+        if len(set(ids)) != len(ids) or set(ids) & set(stage["call_ids"]):
+            raise ValueError("Duplicate stage call IDs")
+        counts = self.stage_tool_counts(stage, self.outcomes)
+        counts.update(call["function"]["name"] for call in calls)
+        stage["tool_counts"] = dict(counts)
+        stage["calls"] += len(calls)
+        stage["reads"] += reads
+        stage["call_ids"].extend(ids)
         self.checkpoint()
-        return {"task_id": self.id, "mode": self.mode, "task_origin": self.task_origin, "phase": self.phase, "completion": self.completion,
-                "plan": self.plan, "criteria": self.criteria, "acceptance": self.acceptance,
-                "current_step": self.current_step, "findings": self.findings, "blockers": self.blockers,
-                "completed_steps": self.completed_steps, "resumed_from": self.resumed_from,
-                "flags": sorted(self.active_flags)}
+
+    def stage_notice(self):
+        stage = self.active_stage()
+        if not stage:
+            return None
+        remaining = stage["budget"] - stage["calls"]
+        signature = (stage["id"], remaining if remaining <= min(5, stage["budget"] - 1) else None, stage["rejections"])
+        if signature == self.stage_notice_signature:
+            return None
+        self.stage_notice_signature = signature
+        if signature[1] is not None:
+            self.flag("stage_budget_warning")
+            self.emit_task_event("stage_budget", "warning",
+                                 f"Stage {stage['id']}: {remaining} calls remaining ({stage['calls']}/{stage['budget']} used)")
+        return ("Backend execution stage: " + canonical(self.public_stage(stage)) +
+                f". {remaining} ordinary calls remain. Mark done before exhaustion; "
+                "at the exact cap or after 5 rejected/non-progressing rounds, the backend force-advances as forced_partial. "
+                "Later stages may perform at most 3 ancillary inspection calls each; no backwards transitions.")
+
+    def milestone(self, summary, next_action="", ids=(), *, automatic=False, persist=True):
+        stage = self.active_stage()
+        entry = {"id": uuid.uuid4().hex, "stage_id": stage["id"] if stage else None,
+                 "summary": summary, "next_action": next_action, "evidence_ids": list(ids),
+                 "automatic": automatic, "round": self.rounds,
+                 "stage": dict(stage) if stage else None}
+        self.milestones = (self.milestones + [entry])[-64:]
+        if persist:
+            self.checkpoint()
+        if automatic:
+            self.emit_task_event("task_checkpoint", "recorded",
+                                 f"Stage {entry['stage_id'] or 'none'}: {summary}. Next: {next_action or 'preserve current state'}")
+        return entry
+
+    def advance_stage(self, status, summary, ids=()):
+        stage = self.active_stage()
+        if not stage:
+            raise ValueError("No active stage")
+        stage.update(status=status, note=summary)
+        evidence = list(dict.fromkeys([*ids, *(i for i in stage["call_ids"] if i in self.outcomes)]))
+        next_action = self.stages[self.stage_index + 1]["title"] if self.stage_index + 1 < len(self.stages) else "Final reporting"
+        self.milestone(summary, next_action, ids=evidence, automatic=True, persist=False)
+        if status == "done":
+            self.completed_steps.append(stage["id"])
+        else:
+            self.flag("stage_forced_partial")
+        self.stage_index += 1
+        self.last_progress_round = self.rounds
+        self.active_flags.difference_update({"stage_budget_warning", "stage_inspection_limit",
+                                              "stagnation", "repeated_action", "repeated_observation"})
+        if self.stage_index == len(self.stages):
+            all_done = all(s["status"] == "done" for s in self.stages)
+            self.close_task("checking" if all_done and self.acceptance else "completed" if all_done else "partial",
+                            "Final stage reached")
+        else:
+            self.stages[self.stage_index]["status"] = "active"
+            self.phase = self.stages[self.stage_index]["phase"]
+            self.current_step = self.stages[self.stage_index]["id"]
+        self.checkpoint()
+        next_stage = self.active_stage()
+        destination = (f"{next_stage['id']} ({next_stage['budget']} calls)" if next_stage else self.task_status)
+        counts = self.stage_tool_counts(stage, self.outcomes)
+        invoked = ", ".join(f"{name} × {count}" for name, count in counts.items()) or "none"
+        self.emit_task_event("stage_advance", status,
+                             f"Stage {stage['id']} ({stage['calls']}/{stage['budget']} calls) -> {destination}. "
+                             f"Tools (admitted): {invoked}. {summary[:200]}",
+                             source="model" if status == "done" else "backend")
+        return self.task_state()
+
+    def reject_stage_attempt(self, reason="Non-progressing or rejected action"):
+        stage = self.active_stage()
+        if stage:
+            stage["rejections"] += 1
+            self.flag("stage_gate_rejected")
+            self.checkpoint()
+            self.emit_task_event("stage_gate", "rejected",
+                                 f"Stage {stage['id']} ({stage['rejections']}/5 rejected rounds): {reason}")
+
+    def enforce_stage_limit(self):
+        stage = self.active_stage()
+        if stage and (stage["calls"] >= stage["budget"] or stage["rejections"] >= 5):
+            reason = "call quota exhausted" if stage["calls"] >= stage["budget"] else "five rejected or non-progressing rounds"
+            return self.advance_stage("forced_partial", f"Backend stage {reason}; completion not established")
+        return None
+
+    def close_task(self, status, reason):
+        self.task_status = status
+        self.completion = {"status": status, "summary": reason, "criteria_verified": False}
+        self.phase = "finalize"
+        self.checkpoint()
+        self.emit_task_event("task_status", status, reason)
+
+    def control(self, name, args, *, cancellation_approved=False):
+        if self.worker or not isinstance(args, dict) or name not in CONTROL_NAMES:
+            raise ValueError("Invalid main task control")
+        schemas = {t["function"]["name"]: t["function"]["parameters"] for t in TASK_TOOLS}
+        schema = schemas[name]
+        if set(args) - set(schema["properties"]) or set(schema["required"]) - set(args):
+            raise ValueError("Missing or unknown task control arguments")
+        if name == "begin_task":
+            if self.simple_agent_probe() and not self.initialization_required():
+                raise ValueError("Routine agent capability probe: use normal tools without task initialization")
+            if self.task_declared:
+                raise ValueError("Task already started; no budget reset")
+            objective = bounded_text(args["objective"], 16000)
+            criteria = bounded_list(args["success_criteria"])
+            if not objective or not any(criteria):
+                raise ValueError("Objective and success criteria required")
+            stages = make_stages(args["steps"])
+            checks = validate_checks(args.get("acceptance", []))
+            self.objective, self.criteria, self.stages, self.acceptance = objective, criteria, stages, list(checks)
+            self.stage_index = 0
+            self.stages[0]["status"] = "active"
+            self.plan = [s["title"] for s in stages]
+            self.mode, self.task_status, self.task_origin, self.task_declared = "structured", "active", "model", True
+            self.phase, self.current_step = stages[0]["phase"], stages[0]["id"]
+            self.completion, self.verified = None, False
+        elif name == "resume_task":
+            if self.task_declared:
+                raise ValueError("Current turn already initialized a task")
+            previous = self.resume_latest()
+            if not previous.get("stages") or previous.get("task_status") not in {"paused", "active", "checking"}:
+                raise ValueError("No resumable staged task")
+            self.resumed_from = previous["id"]
+            self.logical_task_id = previous.get("logical_task_id", previous["id"])
+            self.stages, self.stage_index = previous["stages"], previous["stage_index"]
+            for stage in self.stages:
+                self.stage_tool_counts(stage, previous.get("outcomes", {}))
+            self.plan, self.criteria = previous["plan"], previous["criteria"]
+            self.acceptance = previous.get("acceptance", [])
+            self.milestones = previous.get("milestones", [])
+            self.completed_steps = previous.get("completed_steps", [])
+            self.findings = previous.get("findings", [])
+            self.objective = previous["objective"]
+            self.mode, self.task_status, self.task_origin, self.task_declared = "structured", "active", "resumed", True
+            self.plan_update_allowed = True
+            if previous["task_status"] == "checking":
+                self.close_task("checking", "Resuming unfinished acceptance verification")
+            else:
+                self.phase = self.stages[self.stage_index]["phase"]
+                self.current_step = self.stages[self.stage_index]["id"]
+                self.enforce_stage_limit()
+            self.flag("task_resumed")
+        elif not self.active_stage():
+            raise ValueError("No active stage")
+        elif name == "update_task":
+            if not self.plan_update_allowed:
+                raise ValueError("Task revision requires a user append or resumed new turn")
+            prefix = self.stages[:self.stage_index + 1]
+            pending = make_stages(args["steps"], minimum=0) if "steps" in args else self.stages[self.stage_index + 1:]
+            if (len(prefix) + len(pending) > 6 or {s["id"] for s in prefix} & {s["id"] for s in pending}
+                    or sum(s["phase"] == "explore" for s in prefix + pending) > 1):
+                raise ValueError("Revision must preserve unique prior/current stages, one exploration stage and maximum 6 stages")
+            objective = bounded_text(args.get("objective", self.objective), 16000)
+            criteria = bounded_list(args.get("success_criteria", self.criteria))
+            checks = validate_checks(args.get("acceptance", self.acceptance))
+            if not objective or not any(criteria):
+                raise ValueError("Objective and criteria required")
+            self.stages = prefix + pending
+            self.plan = [s["title"] for s in self.stages]
+            self.objective, self.criteria, self.acceptance = objective, criteria, list(checks)
+            self.plan_update_allowed = False
+        elif name in {"task_checkpoint", "marked_current_stage_done"}:
+            stage = self.active_stage()
+            if args["stage_id"] != stage["id"]:
+                raise ValueError("Stage ID does not match current stage")
+            summary = bounded_text(args["summary"])
+            ids = bounded_list(args.get("evidence_ids", []))
+            if not summary or any(i not in self.outcomes for i in ids):
+                raise ValueError("A summary and valid evidence IDs are required")
+            if name == "marked_current_stage_done":
+                observations = [self.outcomes[i] for i in stage["call_ids"] if i in self.outcomes]
+                if any(self.outcomes[i]["failed"] for i in ids) or (observations and observations[-1]["failed"]):
+                    raise ValueError("Latest stage execution or cited evidence failed; repair or pause instead of marking done")
+                return self.advance_stage("done", summary, ids)
+            if sum(m["stage_id"] == stage["id"] and not m["automatic"] for m in self.milestones) >= 3:
+                raise ValueError("Maximum 3 explicit checkpoints per stage")
+            self.milestone(summary, bounded_text(args["next_action"]), ids)
+        elif name == "stop_task":
+            reason = bounded_text(args["reason"])
+            if not reason:
+                raise ValueError("Provide a pause reason")
+            self.milestone(reason, automatic=True, persist=False)
+            self.close_task("paused", reason)
+        elif name == "cancel_task":
+            if not cancellation_approved:
+                raise ValueError("Early cancellation requires user approval")
+            reason = bounded_text(args["reason"])
+            if not reason:
+                raise ValueError("Provide a cancellation reason")
+            self.milestone(reason, automatic=True, persist=False)
+            self.close_task("cancelled", reason)
+        else:
+            raise ValueError("Mark each stage done; use stop_task or request cancellation if blocked")
+        self.checkpoint()
+        return self.task_state()
 
     def apply_verification(self, checks):
         self.verification_results = checks
         self.verified = bool(checks) and all(c.get("status") == "passed" for c in checks)
         if self.verified:
             self.active_flags.discard("acceptance_failed")
-            if self.completion:
-                self.completion["acceptance_checks_passed"] = True
+            self.close_task("completed", "Final stage and acceptance checks passed")
+            self.completion["acceptance_checks_passed"] = True
         else:
             self.flag("acceptance_failed")
-            self.phase = "diagnose"
-            self.completion = None
+            self.close_task("partial", "Final acceptance checks failed")
         self.checkpoint()
         return {"passed": self.verified, "checks": checks}
 

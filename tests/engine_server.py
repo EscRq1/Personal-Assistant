@@ -74,7 +74,7 @@ class Handler(BaseHTTPRequestHandler):
         if os.getenv("EXPECT_EFFORT"):
             if (data.get("reasoning_effort") != os.environ["EXPECT_EFFORT"]
                     or data.get("chat_template_kwargs", {}).get("reasoning_effort") != os.environ["EXPECT_EFFORT"]
-                    or data.get("thinking_budget_tokens") != 8192):
+                    or data.get("thinking_budget_tokens") != int(os.getenv("EXPECT_THINKING_BUDGET", "8192"))):
                 return self.reply({"error": "Incorrect negotiated reasoning fields", "payload": data}, 400)
         if not data["stream"]:
             return self.reply({"choices": [{"message": {"content": "OK"}}]})
