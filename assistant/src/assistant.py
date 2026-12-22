@@ -10,7 +10,7 @@ from copy import deepcopy
 
 import model_prompts
 from reasoning_capabilities import apply_effort_policy
-from agent_control import AgentControl, TASK_TOOLS, OBSERVATION_TOOL, CONTROL_NAMES as TASK_CONTROL_NAMES, main_journal
+from agent_control import AgentControl, TASK_TOOLS, CONTROL_NAMES as TASK_CONTROL_NAMES, main_journal
 from desktop_manager import DesktopManager
 from user_approvals import ask_desktop_access, filter_desktop_tools, ask_tool_access, has_tool_access
 from package_requests import request_package
@@ -1680,7 +1680,7 @@ class ToolController:
         self.tools = get_registered_tools()
         # The control tool is implemented here, independent of the external registry.
         self.tools.extend(live_tools())
-        self.tools.extend([*TASK_TOOLS, OBSERVATION_TOOL])
+        self.tools.extend(TASK_TOOLS)
 
     # ========================================================
     # STREAMED TOOL-CALL ACCUMULATION

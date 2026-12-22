@@ -26,9 +26,7 @@ LEVELS = {"routine": ("low", 256), "explore": ("low", 768),
           "implement": ("medium", 2048), "diagnose": ("high", 4096),
           "recover": ("xhigh", 8192), "plan": ("high", 4096),
           "verify": ("low", 512), "finalize": ("low", 512)}
-CONTROL_NAMES = {"begin_task", "update_task", "complete_task", "read_task_observation"}
-READABLE = {"sandbox_exec", "repo_inspect", "swarm_exec", "web_call", "memory_call",
-            "search_current_chat", "get_chat_turn", "read_task_observation"}
+CONTROL_NAMES = {"begin_task", "update_task", "complete_task"}
 # Routing evidence is intentionally separate from health/progress counters.
 # Research, memory lookups, approval prompts and status polling are zero-weight.
 ROUTING_WEIGHTS = {"sandbox_exec": 3, "swarm_exec": 3, "repo_inspect": 2,
@@ -80,10 +78,6 @@ TASK_TOOLS = [
                {"status": {"type": "string", "enum": ["completed", "partial", "blocked"]},
                 "evidence_ids": STRINGS, "summary": STR}, ("status", "summary")),
 ]
-OBSERVATION_TOOL = obj_schema("read_task_observation", "Read a previously archived observation from this task only. "
-                              "Use the observation ID in its compacted result; offset and limit are characters.",
-                              {"observation_id": STR, "offset": {"type": "integer"},
-                               "limit": {"type": "integer"}}, ("observation_id",))
 
 
 @dataclass(frozen=True)
@@ -100,8 +94,6 @@ class Thresholds:
     stop_no_progress: int = 8
     distinct_paths: int = 6
     elapsed: int = 180
-    context_tokens: int = 24000
-    preserve_recent: int = 8
 
 
 def bounded_text(value, size=2000):
@@ -155,11 +147,6 @@ class AgentControl:
         self.revision = 0
         self.completion = None
         self.verified = False
-        self.projection = {}
-        self.observations = {}
-        self.compactions = 0
-        self.prefix_chars = 0
-        self._previous_prefix = []
         self.journal = Path(journal) if journal else None
         self.current_round_chars = 0
         self.current_usage = None
@@ -188,7 +175,7 @@ class AgentControl:
                     active_flags=sorted(self.active_flags), health_score=confidence,
                     last_progress_round=self.last_progress_round, elapsed_seconds=round(time.monotonic()-self.started, 2),
                     outcomes=dict(list(self.outcomes.items())[-64:]), completion=self.completion,
-                    verified=self.verified, compactions=self.compactions, matching_prefix_components=self.prefix_chars,
+                    verified=self.verified,
                     events=list(self.events))
 
     def checkpoint(self):
@@ -572,12 +559,9 @@ class AgentControl:
         allowed = {
             "begin_task": {"objective", "steps", "success_criteria", "acceptance", "resume_latest"},
             "update_task": {"phase", "current_step", "findings", "blockers", "completed_steps"},
-            "complete_task": {"status", "evidence_ids", "summary"},
-            "read_task_observation": {"observation_id", "offset", "limit"}}
+            "complete_task": {"status", "evidence_ids", "summary"}}
         if name not in allowed or set(args) - allowed[name]:
             raise ValueError("Unknown task control or argument")
-        if name == "read_task_observation":
-            return self.read_observation(**args)
         if self.worker:
             raise ValueError("Worker assignment is managed by coordinator")
         if name == "begin_task":
@@ -657,71 +641,33 @@ class AgentControl:
         self.checkpoint()
         return {"passed": self.verified, "checks": checks}
 
-    def read_observation(self, observation_id, offset=0, limit=8000):
-        if not isinstance(observation_id, str) or observation_id not in self.observations:
-            raise ValueError("Unknown observation in this task")
-        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 16000:
-            raise ValueError("Invalid observation page")
-        raw = self.observations[observation_id]
-        return {"observation_id": observation_id, "content": raw[offset:offset+limit],
-                "next_offset": offset+limit if offset+limit < len(raw) else None}
-
     def prepare(self, messages, tools=(), context_size=None, reserve=4096):
-        """Project old large tool outputs only. Never drop user instructions or tool-call pairs.
-        Keep projections sticky across rounds until another deliberate compaction.
+        """Measure context pressure without projecting or rewriting history.
+
+        Native inference engines own all prefix/KV caching. A worker that
+        exceeds its configured capacity is stopped by the shared client.
         """
-        # Tool IDs are matched against actual assistant tool calls, not untrusted output.
-        names = {c.get("id"): (c.get("function") or {}).get("name")
-                 for m in messages if m.get("role") == "assistant" for c in (m.get("tool_calls") or [])}
-        def projected():
-            return [{**m, "content": self.projection[m["tool_call_id"]]} if
-                    m.get("role") == "tool" and m.get("tool_call_id") in self.projection else m
-                    for m in messages]
-        # Estimates are advisory; image URLs and templates prevent exact token accounting here.
-        limit = self.thresholds.context_tokens
-        if type(context_size) is int and context_size > 0:
-            limit = min(limit, max(1024, context_size-reserve))
-        view = projected()
-        def cost(m):
-            content = m.get("content")
-            if isinstance(content, list):
-                return estimate_tokens({**m, "content": [
-                    {"type": "image_url", "image_url": {"url": "[image]"}} if
-                    isinstance(x, dict) and x.get("type") == "image_url" else x for x in content]}) + 1024
-            return estimate_tokens(m)
-        estimated = sum(cost(m) for m in view) + estimate_tokens(tools)
-        if estimated > limit:
-            changed = False
-            for m in messages[:-self.thresholds.preserve_recent]:
-                i, raw = m.get("tool_call_id"), m.get("content")
-                if m.get("role") != "tool" or i in self.projection or names.get(i) not in READABLE:
-                    continue
-                if not isinstance(raw, str) or len(raw) < 1600:
-                    continue
-                self.observations[i] = raw
-                self.projection[i] = canonical({"archived_observation": i, "tool": names[i],
-                    "preview": raw[:550] + "\n...\n" + raw[-550:],
-                    "instruction": "Use read_task_observation for exact details."})
-                changed = True
-                estimated -= max(0, estimate_tokens(raw)-estimate_tokens(self.projection[i]))
-                if estimated <= int(limit*.75):
-                    break
-            if changed:
-                self.compactions += 1
-                self.flag("context_compacted")
-                view = projected()
-            if estimated > limit:
-                self.flag("context_pressure")
+        estimated = estimate_prompt_tokens(messages, tools)
+        self.context_estimate = estimated
+        if type(context_size) is int and context_size > 0 and estimated + reserve > context_size:
+            self.flag("context_pressure")
         else:
             self.active_flags.discard("context_pressure")
-        self.context_estimate = estimated
-        prefix = [digest(tools)] + [digest(m) for m in view]
-        # Diagnostic only: matching complete message count is not engine token/KV hit rate.
-        self.prefix_chars = next((i for i, (a,b) in enumerate(zip(prefix,self._previous_prefix)) if a != b),
-                                 min(len(prefix),len(self._previous_prefix)))
-        self._previous_prefix = prefix
         self.checkpoint()
-        return view
+        return messages
+
+
+def estimate_prompt_tokens(messages, tools=()):
+    """Advisory estimate; do not count base64 image bytes as text tokens."""
+    def cost(message):
+        content = message.get("content")
+        if isinstance(content, list):
+            return estimate_tokens({**message, "content": [
+                {"type": "image_url", "image_url": {"url": "[image]"}} if
+                isinstance(item, dict) and item.get("type") == "image_url" else item
+                for item in content]}) + 1024
+        return estimate_tokens(message)
+    return sum(cost(message) for message in messages) + estimate_tokens(tools)
 
 
 def task_directory():

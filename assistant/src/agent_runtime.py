@@ -1,7 +1,7 @@
 """Worker tool loop, structured reports, progress, and cancellation for shared slots."""
 from __future__ import annotations
 
-from agent_control import AgentControl, OBSERVATION_TOOL, EFFORTS
+from agent_control import AgentControl, EFFORTS
 
 import json
 import logging
@@ -218,7 +218,7 @@ class WorkerRuntime:
     def _run_worker(self, ctx, cancel, workspaces, name, task, session, journal, client, progress):
         from sandbox_tools import SANDBOX_EXEC_SCHEMA
         from package_requests import REQUEST_PACKAGE_SCHEMA
-        tools = [SANDBOX_EXEC_SCHEMA, REQUEST_PACKAGE_SCHEMA, PROGRESS_SCHEMA, FINISH_SCHEMA, OBSERVATION_TOOL, *PEER_TOOLS]
+        tools = [SANDBOX_EXEC_SCHEMA, REQUEST_PACKAGE_SCHEMA, PROGRESS_SCHEMA, FINISH_SCHEMA, *PEER_TOOLS]
         messages = [{"role": "system", "content": model_prompts.WORKER_POLICY},
                     {"role": "user", "content": task.task}]
         if (journal / "continuation.json").is_file():
@@ -386,13 +386,6 @@ class WorkerRuntime:
                         self._apply_report(result, report)
                         record_tool(call, {"accepted": True, "verification": "pending"})
                         break
-                    if function.get("name") == "read_task_observation":
-                        try:
-                            value = adaptive.control("read_task_observation", json.loads(function.get("arguments") or "{}"))
-                        except (ValueError, TypeError) as exc:
-                            value = {"error": "observation_read_failed", "message": str(exc)}
-                        record_tool(call, value)
-                        continue
                     if function.get("name") in ("ask_worker", "reply_worker", "peer_assignment"):
                         if cancel.is_set():
                             blocked("cancelled", "Request cancelled.", "cancelled")

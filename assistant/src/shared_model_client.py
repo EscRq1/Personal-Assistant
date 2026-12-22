@@ -16,6 +16,7 @@ import uuid
 from urllib.parse import urlsplit
 
 from reasoning_capabilities import apply_effort_policy
+from agent_control import estimate_prompt_tokens
 
 _clients = set()
 _registry_lock = threading.Lock()
@@ -73,46 +74,25 @@ class SharedModelClient:
     def wait_idle(self, cancel, timeout):
         self.router.sessions.wait_idle(timeout, cancel, self.spec.slot)
 
-    def _messages(self, messages, max_tokens):
-        """Bound old agent history, preserving initial instructions and tool pairs.
-
-        context_size is a per-agent prompt-budget hint, not a KV allocation.
-        The server's unified pool remains configured by the inference engine. Full worker
-        transcripts stay journaled by the runtime.
-        """
-        boundary = next((i for i, item in enumerate(messages) if item["role"] == "assistant"), len(messages))
-        prefix, groups = messages[:boundary], []
-        for item in messages[boundary:]:
-            if item["role"] == "tool" and groups and groups[-1][0]["role"] == "assistant":
-                groups[-1].append(item)
-            else:
-                groups.append([item])
-        reserve = max_tokens if max_tokens > 0 else 4096
-        allowance = max(8192, (self.spec.context_size - reserve) * 2)
-        used, tail = len(json.dumps(prefix).encode()), []
-        for group in reversed(groups):
-            size = len(json.dumps(group).encode())
-            if used + size > allowance:
-                break
-            tail.insert(0, group)
-            used += size
-        return prefix + [item for group in tail for item in group]
-
     def complete(self, messages, tools, cancel, max_tokens, on_progress=None):
         # This lock serializes one conversation only. Other clients/slots run
         # concurrently and never acquire ResourceManager.lock during inference.
         with self._request_lock:
             if cancel.is_set():
                 raise InterruptedError("Shared request cancelled")
-            payload = {"model": self.model,
-                "messages": (self.adaptive_control.prepare(messages, tools, self.spec.context_size,
-                    reserve=max_tokens if max_tokens > 0 else 4096) if self.adaptive_control else
-                    self._messages(messages, max_tokens)), "tools": tools,
+            reserve = max_tokens if max_tokens > 0 else 4096
+            if self.adaptive_control:
+                self.adaptive_control.prepare(messages, tools, self.spec.context_size, reserve=reserve)
+                estimated = self.adaptive_control.context_estimate
+            else:
+                estimated = estimate_prompt_tokens(messages, tools)
+            if estimated + reserve > self.spec.context_size:
+                if self.adaptive_control:
+                    self.adaptive_control.flag("context_capacity_stop")
+                raise ValueError("Worker context capacity estimate exceeded; continue from saved transcript/workspace with a focused assignment.")
+            payload = {"model": self.model, "messages": messages, "tools": tools,
                 "tool_choice": "auto", "parallel_tool_calls": False,
                 "stream": True, "cache_prompt": True, "max_tokens": max_tokens}
-            if self.adaptive_control and self.adaptive_control.context_estimate + (max_tokens if max_tokens > 0 else 4096) > self.spec.context_size:
-                self.adaptive_control.flag("context_capacity_stop")
-                raise ValueError("Worker context capacity estimate exceeded; continue from saved transcript/workspace with a focused assignment.")
             policy = self.config
             payload["chat_template_kwargs"] = {
                 "enable_thinking": policy.enable_thinking,

@@ -89,27 +89,27 @@ class AdaptiveControlTests(unittest.TestCase):
             self.assertIsNone(c.completion)
             self.assertEqual(json.loads(journal.read_text())["revision"], 1)
 
-    def test_projection_sticky_pairing_and_exact_observation(self):
-        c = AgentControl("Read repository", thresholds=Thresholds(context_tokens=1500, preserve_recent=2))
-        raw = "header\n" + "long output\n" * 400 + "tail"
+    def test_history_is_immutable_even_under_context_pressure(self):
+        c = AgentControl("Read repository")
+        raw = "header\n" + "long output\n" * 15000 + "tail"
         messages = [
             {"role": "system", "content": "instructions"},
             {"role": "user", "content": "request"},
             {"role": "assistant", "tool_calls": [{"id": "old", "function": {"name": "sandbox_exec"}}]},
-            {"role": "tool", "tool_call_id": "old", "content": raw},
-            {"role": "assistant", "content": "next"},
-            {"role": "user", "content": "more"}]
-        view = c.prepare(messages)
-        self.assertEqual(view[2], messages[2])
-        self.assertEqual(view[3]["tool_call_id"], "old")
-        self.assertIn("archived_observation", view[3]["content"])
-        self.assertEqual(messages[3]["content"], raw)
-        self.assertEqual(c.read_observation("old")["content"], raw)
-        self.assertEqual(c.prepare(messages), view)
-        self.assertEqual(c.compactions, 1)
-        self.assertGreaterEqual(c.prefix_chars, len(messages))
-        with self.assertRaises(ValueError):
-            c.read_observation("other")
+            {"role": "tool", "tool_call_id": "old", "content": raw}]
+        frozen = json.loads(json.dumps(messages))
+        self.assertIs(c.prepare(messages), messages)
+        self.assertGreater(c.context_estimate, 24000)
+        self.assertNotIn("context_pressure", c.active_flags)
+        for i in range(10):
+            messages.append({"role": "assistant", "content": str(i)})
+            self.assertIs(c.prepare(messages, context_size=65536), messages)
+            self.assertEqual(messages[:len(frozen)], frozen)
+        c.prepare(messages, context_size=1500)
+        self.assertIn("context_pressure", c.active_flags)
+        self.assertEqual(messages[:len(frozen)], frozen)
+        c.prepare(messages, context_size=1048576)
+        self.assertNotIn("context_pressure", c.active_flags)
 
     def test_usage_and_notice_dedup(self):
         c = AgentControl("Fix", thresholds=Thresholds(generated=20, calls=1, routing_score=3))

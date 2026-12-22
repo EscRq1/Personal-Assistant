@@ -16,7 +16,7 @@ flowchart TD
     S -->|Complexity threshold| P2[Promote to structured mode]
     P2 --> C
     S -->|Normal progress or repair| C
-    C --> K[Append evidence / compact old observations if necessary]
+    C --> K[Append evidence without rewriting history]
     K --> I
     D -->|complete_task| V[Optional sandbox acceptance checks]
     V -->|Failed| S
@@ -160,7 +160,7 @@ mode and task declaration status. The same breakdown is stored in the task check
 | elapsed_threshold | 180 seconds on a tool-based turn |
 | path_threshold | 6 distinct explicit path arguments (not verified modified files) |
 | convergence_stop | 8 rounds without new successful evidence AND repeated observations or consecutive failures |
-| context_compacted / context_pressure | estimated prompt exceeds 24k tokens |
+| context_pressure | estimated prompt and response reserve exceed supplied context size |
 | context_capacity_stop | worker estimated input and response reserve exceed per-worker context hint |
 
 Other flags distinguish failed sandbox execution/repository inspection, timeouts, denied approvals, cancellation, truncated outputs, repository scan limits, failed acceptance, user changes, invalid control operations and unverified completion. Historical flags remain available even if a current failure is resolved. The controller deduplicates notices and reduces repeated unchanged calls; progress reports alone do not establish actual successful execution. Thresholds are tunable in code and are not statistically calibrated. Main convergence stop does not override an active swarm's existing drain protocol.
@@ -171,10 +171,9 @@ The health score is an operational heuristic, not a calibrated probability that 
 
 - Reuse stable histories and append board updates only when meaningful state changes.
 - Worker budget and deadline reminders are appended at milestones instead of replaced every round.
-- Preserve initial instructions, user turns, assistant calls, paired tool messages and recent evidence.
-- At 24k estimated tokens, compact older large eligible observations to stable head/tail previews with IDs. Original in-turn observations remain recoverable through `read_task_observation`. Existing worker output caps still apply.
-- No extra model-based summarization and no engine KV allocation/reset commands. A one-time compaction necessarily invalidates the suffix's KV cache. Matching prefix components are a diagnostic, not a KV hit rate. Tool schema changes and existing desktop image retirement can also invalidate engine cache.
-- Main context is a soft threshold; worker context is checked against its configured size with an approximate count and response reserve. Token estimates are not exact model tokenization.
+- Preserve all submitted messages and tool-call/result pairs. Tool outputs retain their original per-call limits; the controller never retroactively projects or archives them.
+- KV and prefix caching belong exclusively to the selected engine. Native cache hints and engine-reported usage remain intact. Changes to tool schemas, reasoning templates, and desktop image retirement can still invalidate an engine prefix.
+- The main assistant relies on engine context limits. Workers stop explicitly when the estimated input and response reserve exceed their configured context hint; the full transcript remains available for a focused follow-up. Token estimates are not exact model tokenization.
 
 ## Persistent task state
 

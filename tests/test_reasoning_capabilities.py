@@ -209,16 +209,34 @@ class CapabilityTests(unittest.TestCase):
                         client.adaptive_control.phase = "diagnose"
                         client.adaptive_effort = "high"
                         client.adaptive_budget = 1024
+                        history = [{"role": "user", "content": "Task"},
+                            {"role": "assistant", "tool_calls": [{"id": "old",
+                                "function": {"name": "sandbox_exec", "arguments": "{}"}}]},
+                            {"role": "tool", "tool_call_id": "old", "content": "long output\n" * 6000}]
+                        history.extend({"role": "assistant", "content": str(i)} for i in range(8))
+                        originals = []
                         for _ in range(2):
                             client.adaptive_control.begin_round()
-                            message, finish = client.complete([{"role":"user","content":"Task"}],
-                                [], threading.Event(), 512)
+                            originals.append(json.loads(json.dumps(history)))
+                            message, finish = client.complete(history, [], threading.Event(), 512)
                             self.assertEqual((message["content"], finish), ("OK", "stop"))
+                            self.assertGreater(client.adaptive_control.context_estimate, 24000)
+                            history.append({"role": "user", "content": "Continue"})
                         self.assertEqual([kind for kind, _ in requests_seen], ["GET", "POST", "POST"])
-                        for kind, request in requests_seen[1:]:
+                        for (_, request), original in zip(requests_seen[1:], originals):
+                            self.assertEqual(request["messages"], original)
                             self.assertEqual(request["reasoning_effort"], "medium")
                             self.assertEqual(request["thinking_budget_tokens"], 1024)
                             self.assertEqual(request["chat_template_kwargs"]["reasoning_effort"], "medium")
+                        # Non-adaptive clients must also preserve complete history.
+                        client.adaptive_control = None
+                        client.complete(history, [], threading.Event(), 512)
+                        self.assertEqual(requests_seen[-1][1]["messages"], history)
+                        spec.context_size = 1024
+                        count = len(requests_seen)
+                        with self.assertRaisesRegex(ValueError, "context capacity"):
+                            client.complete(history, [], threading.Event(), 512)
+                        self.assertEqual(len(requests_seen), count)
                     finally:
                         client.close()
             finally:
