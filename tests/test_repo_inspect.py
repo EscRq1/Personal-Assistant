@@ -77,3 +77,67 @@ class Navigation(unittest.TestCase):
         Path("node_modules/noise.py").write_text("self.g()")
         Path("binary").write_bytes(b"x\0self.g()")
         self.assertEqual(len(inspect(dict(operation="search",query="self.g"))["rows"]), 1)
+
+    def test_batch_ranges_and_errors(self):
+        args = dict(operation="batch", operations=[
+            dict(operation="read", path="a.py", limit=1),
+            dict(operation="read", path="absent"),
+            dict(operation="read", path="a.py", offset=3, limit=100),
+        ])
+        self.assertEqual(json.loads(shlex.split(repo_command(args))[3]), args)
+        first, missing, last = inspect(args)["results"]
+        self.assertEqual(first["rows"], [[1, "import os"]])
+        self.assertIn("not found", missing["error"])
+        self.assertEqual(last["rows"], [[4, "        self.g()"]])
+        Path("link").symlink_to("a.py")
+        self.assertIn("error", inspect(dict(operation="batch", operations=[
+            dict(operation="read", path="link")]))["results"][0])
+
+    def test_batch_validation(self):
+        tree = dict(operation="tree")
+        for ops in ([], [tree]*7, [None], [dict(operation="batch", operations=[tree])],
+                    [dict(tree, path="../bad")], [dict(tree, include_source=True)],
+                    [dict(tree, limit=101)], [dict(operation="callees", query="f", exclude_calls=[1])]):
+            with self.assertRaises(ValueError):
+                repo_command(dict(operation="batch", operations=ops))
+        with self.assertRaisesRegex(ValueError, r"operations\[1\].*1 to 100"):
+            repo_command(dict(operation="batch", operations=[tree, dict(tree, limit=False)]))
+
+    def test_shared_output_limit(self):
+        from repo_inspect import encode, BATCH_BYTES
+        Path("many").write_text(("λ"*200 + "\n")*100)
+        args = dict(operation="batch", operations=[dict(operation="read", path="many", limit=100)]*6)
+        result = inspect(args)
+        self.assertLessEqual(len(encode(result)), BATCH_BYTES)
+        for item in result["results"]:
+            self.assertGreater(len(item["rows"]), 0)
+            self.assertEqual(item["next_offset"], len(item["rows"]))
+
+    @unittest.skipUnless(importlib.util.find_spec("tree_sitter"), "install sandbox parser wheels")
+    def test_source_filter_and_reuse(self):
+        from unittest.mock import patch
+        import repo_inspect
+        Path("a.py").write_text("def f():\n    a.append(json.loads(x))\n    project.loads(x)\n")
+        calls = dict(operation="callees", path="a.py", query="f")
+        args = dict(operation="batch", operations=[
+            dict(operation="definition", query="f", path="a.py", include_source=True),
+            dict(calls, exclude_calls=["append", "json.loads"]), calls])
+        repo_command(args)
+        parser = Mock(wraps=repo_inspect.parser_for("python"))
+        with patch.object(repo_inspect, "parser_for", return_value=parser):
+            definition, filtered, full = inspect(args)["results"]
+        self.assertEqual(parser.parse.call_count, 1)
+        self.assertEqual(definition["rows"][0][-1], dict(source=Path("a.py").read_text().rstrip(), read_offset=None))
+        self.assertEqual(filtered["filtered"], 2)
+        self.assertEqual(filtered["rows"], [["a.py", 3, "f", "project.loads"]])
+        self.assertEqual(len(full["rows"]), 3)
+
+    @unittest.skipUnless(importlib.util.find_spec("tree_sitter"), "install sandbox parser wheels")
+    def test_source_resume(self):
+        Path("a.py").write_text("def f():\n" + "".join(f"    run({n})\n" for n in range(900)))
+        result = inspect(dict(operation="definition", query="f", include_source=True))
+        body = result["rows"][0][-1]
+        offset = body["read_offset"]
+        self.assertEqual(offset, len(body["source"].splitlines()))
+        resumed = inspect(dict(operation="read", path="a.py", offset=offset))
+        self.assertEqual(resumed["rows"][0], [offset+1, f"    run({offset-1})"])

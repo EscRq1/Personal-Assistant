@@ -132,7 +132,7 @@ SANDBOX_EXEC_SCHEMA: dict[str, Any] = {
     "function": {
         "name": "sandbox_exec",
         "description": (
-            "Run a Bash command in the current chat's copied /workspace. Use ls/find/grep/cat, "
+            "Run a Bash command in the current chat's copied /workspace. Use rg --files, rg -n, ls, find, grep or sed for bounded reads and searches, "
             "edit files, run Python/pytest or git. Files persist between calls; each command "
             "gets a fresh non-root container, so shell variables, /tmp and background processes "
             "do not persist. No network or host file access. Only files imported by the backend "
