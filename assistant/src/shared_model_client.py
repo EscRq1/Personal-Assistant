@@ -15,6 +15,8 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
+from reasoning_capabilities import apply_effort_policy
+
 _clients = set()
 _registry_lock = threading.Lock()
 
@@ -119,12 +121,13 @@ class SharedModelClient:
             # embedded Qwen template sees the explicitly selected role effort.
             payload["reasoning_effort"] = policy.reasoning_effort if policy.enable_thinking else "none"
             if self.adaptive_control:
+                caps = self.router.reasoning_capabilities(self.model)
+                if cancel.is_set():
+                    raise InterruptedError("Shared request cancelled during capability discovery")
                 decision = self.adaptive_control.decision(self.adaptive_effort or policy.reasoning_effort,
-                    self.adaptive_budget, enabled=policy.enable_thinking, final=self.adaptive_final)
-                payload.update(decision)
-                payload["chat_template_kwargs"] = {
-                    "enable_thinking": policy.enable_thinking and decision["reasoning_effort"] != "none",
-                    "reasoning_effort": decision["reasoning_effort"]}
+                    self.adaptive_budget, enabled=policy.enable_thinking, final=self.adaptive_final,
+                    capabilities=caps)
+                apply_effort_policy(payload, decision)
             payload = self.router.sessions.request(payload, self.spec.slot)
             parts = urlsplit(self.url)
             if parts.scheme not in {"http", "https"} or not parts.hostname:

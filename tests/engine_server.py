@@ -25,6 +25,8 @@ elif kind == "basalt":
 else:
     assert arg("--models-max") == "1" and Path(arg("--models-preset")).is_file()
 
+efforts = ["low", "medium", "xhigh"] if kind == "llama" else ["low", "high", "max"]
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -41,9 +43,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({"service": kind, "model": names[0], "loaded": bool(resident)})
         if path == ("/models" if kind == "llama" else "/v1/models"):
             return self.reply({"data": [{"id": n, "status": {"value": "loaded" if n == resident
-                                                            else "unloaded"}} for n in names]})
+                                                            else "unloaded"},
+                                         "reasoning": {"supported_efforts": efforts}} for n in names]})
         if path == "/props":
-            return self.reply({"total_slots": 9})
+            return self.reply({"total_slots": 9, "chat_template_caps": {"reasoning_effort_levels": efforts}})
         if path == "/slots":
             return self.reply([{"id": i, "is_processing": False} for i in range(9)])
         self.reply({}, 404)
@@ -68,6 +71,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply({}, 400)
         if kind != "llama" and any(k in data for k in ("id_slot", "parse_tool_calls", "cache_prompt")):
             return self.reply({}, 400)
+        if os.getenv("EXPECT_EFFORT"):
+            if (data.get("reasoning_effort") != os.environ["EXPECT_EFFORT"]
+                    or data.get("chat_template_kwargs", {}).get("reasoning_effort") != os.environ["EXPECT_EFFORT"]
+                    or data.get("thinking_budget_tokens") != 8192):
+                return self.reply({"error": "Incorrect negotiated reasoning fields", "payload": data}, 400)
         if not data["stream"]:
             return self.reply({"choices": [{"message": {"content": "OK"}}]})
         self.send_response(200)

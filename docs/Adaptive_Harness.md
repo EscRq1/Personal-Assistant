@@ -46,6 +46,74 @@ The control menu is still the authority. The menu effort and thinking-token budg
 
 These are proposals, clamped to user limits; e.g. high + 8192 yields recover at high + 8192, explore at low + 768, and verify at low + 512. A zero budget requests no reasoning; -1 means no user budget ceiling. No separate classification inference. Engine/model support for effort and budget fields is required; the controller does not forcibly interrupt internal reasoning at a token boundary. Existing engines and runtime endpoints are unchanged.
 
+## Model-specific reasoning capability negotiation
+
+Before the first inference on each loaded model, the router queries read-only metadata
+for the **resident** model. No additional model is loaded and no generation probe runs.
+Llama.cpp and Strata first try `GET /props?model=<actual-id>`; Basalt first tries
+`GET /v1/models`. The alternate endpoint is tried if the first lacks a complete list.
+Llama.cpp's `chat_template_caps.reasoning_effort_levels` (minus rejected values) and
+Basalt's `reasoning.supported_efforts` are recognized, alongside explicit equivalent
+metadata fields. For Strata, the actual ID returned by its native server is used, not
+the app alias unless the two coincide.
+
+Use the global menu order `low < medium < high < xhigh < max` (also recognize the
+engine-specific `minimal` tier below low, and `none` for off). The effective maximum
+is the greatest advertised positive effort not exceeding the chosen menu value:
+
+| Model tiers | Menu | Effective maximum |
+|---|---|---|
+| low, medium, xhigh | high | medium |
+| low, high, max | xhigh | high |
+| low, high, max | medium | low |
+| low, high, max | max | max |
+
+The phase's desired effort is then floored to a feasible supported value. If the
+phase wants less than the smallest feasible positive tier, use that smallest tier
+without exceeding the menu. Workers additionally retain their existing role-based
+effort and budget limits. Thinking-token caps are independent of the effort mapping.
+If no positive tier fits, request thinking disabled with zero budget; send the
+literal `none` only when advertised. A model that forcibly reasons or ignores the
+request fields cannot be guaranteed to stop thinking by the harness.
+
+Metadata is cached per server process and model alias, shared by main/worker clients,
+and invalidated before model reload or process replacement. Unknown metadata can
+be retried after 30 seconds. Normal adaptive rounds perform no further metadata
+requests while that cache is valid.
+
+Not every engine version publishes a complete tier list. When it does not, the
+discovery order is an explicit app-owned fallback file, an inferred literal
+reject-guard in the server-provided chat template (never execute the template
+locally), then a narrowly scoped Nano or Qwen4 family fallback. Explicit engine
+metadata always wins. These fallbacks are logged as inferred/configured rather
+than advertised. A remaining unknown or explicitly unsupported model requests
+thinking off instead of silently sending an unsupported positive tier. Configure
+an older server with a sidecar next to its config, e.g.
+`strata_models.json.reasoning.json`:
+
+```json
+{
+  "Mistral 5 Nano": ["low", "high", "max"],
+  "Qwen4 35B-A3B": ["low", "medium", "high", "xhigh"]
+}
+```
+
+Keys must match the app's aliases. Use `models.ini.reasoning.json` for llama.cpp or
+`basalt_config.json.reasoning.json` for Basalt when those are the native config
+filenames. No existing profile files or control menu values are modified.
+
+The terminal logs `[REASONING CAPS]` once on discovery and
+`[REASONING POLICY]` for each main inference. Task and worker checkpoints store
+`reasoning_capabilities`, `effective_effort_ceiling` and `last_policy`.
+Explicit negative declarations are distinguished from missing metadata. These
+are capability negotiation and request limits, not verification of any model's
+internal reasoning behavior.
+
+Engine metadata references:
+[llama.cpp server documentation](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md),
+[Basalt model effort metadata](https://github.com/jesdga95/basalt/blob/main/docs/changelog/0.7.3.md),
+[Strata metadata and thinking options](https://github.com/Niko1221/Strata/blob/main/docs/DETAILS.md).
+
 ## Weighted adaptive routing
 
 Successful and genuinely failed tool operations count once per observed result. Approval denial,
@@ -124,6 +192,7 @@ Run:
 
 ```bash
 python -m unittest discover -s tests -p test_agent_control.py -v
+python -m unittest discover -s tests -p test_reasoning_capabilities.py -v
 python -m unittest discover -s tests
 ```
 

@@ -16,11 +16,12 @@ from pathlib import Path
 
 from tools.estimate_tokens import estimate_tokens
 from agent_protocol import CHECK_SCHEMA, validate_checks
+from reasoning_capabilities import MENU_EFFORTS
 
 log = logging.getLogger(__name__)
 _journal_lock = threading.RLock()
 _context_aliases = {}
-EFFORTS = ("low", "medium", "high", "xhigh", "max")
+EFFORTS = MENU_EFFORTS
 LEVELS = {"routine": ("low", 256), "explore": ("low", 768),
           "implement": ("medium", 2048), "diagnose": ("high", 4096),
           "recover": ("xhigh", 8192), "plan": ("high", 4096),
@@ -122,6 +123,8 @@ class AgentControl:
         self.context_id = context_id
         self.observed_paths = set()
         self.last_policy = None
+        self.effort_capabilities = None
+        self.effective_effort_ceiling = None
         self.context_estimate = 0
         self.thresholds = thresholds or Thresholds()
         self.objective = str(objective)[:16000]
@@ -172,6 +175,7 @@ class AgentControl:
                                  - 5 * len(self.active_flags & {"tool_timeout", "context_pressure", "tool_output_truncated", "unverified_completion"})
                                  + (10 if self.verified else 0)))
         return dict(id=self.id, context_id=self.context_id, resumed_from=self.resumed_from, last_policy=self.last_policy,
+                    reasoning_capabilities=self.effort_capabilities, effective_effort_ceiling=self.effective_effort_ceiling,
                     context_estimate=self.context_estimate, observed_paths=sorted(self.observed_paths), mode=self.mode, phase=self.phase, objective=self.objective,
                     revision=self.revision, task_declared=self.task_declared, task_origin=self.task_origin,
                     routing=self.routing_snapshot(), plan=self.plan, criteria=self.criteria, current_step=self.current_step,
@@ -463,9 +467,27 @@ class AgentControl:
             return True
         return False
 
-    def decision(self, effort, cap, enabled=True, final=False):
-        self.last_policy = self._decision(effort, cap, enabled, final)
-        return self.last_policy
+    def decision(self, effort, cap, enabled=True, final=False, capabilities=None):
+        policy = self._decision(effort, cap, enabled, final)
+        if capabilities is not None:
+            self.effort_capabilities = capabilities.snapshot()
+            self.effective_effort_ceiling = capabilities.ceiling(effort)
+            if capabilities.levels is None:
+                self.flag("reasoning_capabilities_unknown")
+            else:
+                self.active_flags.discard("reasoning_capabilities_unknown")
+            if policy["reasoning_effort"] == "none":
+                policy = capabilities.off_fields()
+            else:
+                selected = capabilities.choose(policy["reasoning_effort"], effort)
+                if selected is None:
+                    self.flag("no_supported_effort_under_ceiling")
+                    policy = capabilities.off_fields()
+                else:
+                    self.active_flags.discard("no_supported_effort_under_ceiling")
+                    policy["reasoning_effort"] = selected
+        self.last_policy = policy
+        return policy
 
     def _decision(self, effort, cap, enabled=True, final=False):
         # First call uses the selected ceilings: a direct response may require deep reasoning.

@@ -11,6 +11,7 @@ from pathlib import Path
 import requests
 
 from swarm_sessions import Sessions
+from reasoning_capabilities import EffortDiscovery, load_overrides
 
 
 def executable(path):
@@ -51,6 +52,13 @@ class RouterProcess:
         self.lock = threading.RLock()
         self.http = requests.Session()
         self.http.trust_env = False
+        self.effort_discovery = EffortDiscovery(self, load_overrides(config))
+
+    def reasoning_capabilities(self, alias):
+        return self.effort_discovery.get(alias)
+
+    def invalidate_reasoning_capabilities(self, alias=None):
+        self.effort_discovery.invalidate(alias)
 
     def environment(self):
         env = os.environ.copy()

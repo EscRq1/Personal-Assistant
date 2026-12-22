@@ -183,6 +183,8 @@ class ResourceManager:
             f"Timed out waiting for '{model_name}' to unload"
         )
     def _load_model(self, model_name: str, cancel=None) -> None:
+        if self.router:
+            self.router.invalidate_reasoning_capabilities(model_name)
         if self.router and self.router.native:
             self.router.load(model_name, cancel=cancel)
             if not self._is_loaded(model_name):

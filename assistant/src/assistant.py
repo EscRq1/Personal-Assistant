@@ -9,6 +9,7 @@ from copy import deepcopy
 
 
 import model_prompts
+from reasoning_capabilities import apply_effort_policy
 from agent_control import AgentControl, TASK_TOOLS, OBSERVATION_TOOL, CONTROL_NAMES as TASK_CONTROL_NAMES, main_journal
 from desktop_manager import DesktopManager
 from user_approvals import ask_desktop_access, filter_desktop_tools, ask_tool_access, has_tool_access
@@ -231,6 +232,22 @@ class Controller:
                 self._queue_put(loop, queue, ("done", None))
                 return
 
+            # Query the actually resident model, not an unloaded alias. The
+            # ResourceManager lock prevents model switching during discovery.
+            if owner == "assistant" and ctx.agent_control is not None:
+                caps = self.router.reasoning_capabilities(payload["model"])
+                if ctx.cancel_event.is_set() or ctx.update_event.is_set():
+                    self._queue_put(loop, queue, ("done", None))
+                    return
+                policy = ctx.agent_control.decision(ctx.assistant_thinking_mode,
+                    ctx.assistant_thinking_budget, final=payload.get("tool_choice") == "none",
+                    capabilities=caps)
+                payload = apply_effort_policy(dict(payload), policy)
+                print(f"{Fore.CYAN}[REASONING POLICY] model={payload['model']} "
+                      f"menu={ctx.assistant_thinking_mode} "
+                      f"effective_ceiling={ctx.agent_control.effective_effort_ceiling} "
+                      f"selected={policy.get('reasoning_effort', 'off')} "
+                      f"budget={policy['thinking_budget_tokens']}")
             ctx.begin_llm(payload["model"])
 
             try:
@@ -691,15 +708,12 @@ class Controller:
             else:
                 available_tools = self.tool_controller.get_available_tools(web_enabled=web_enabled) if iteration < MAX_ITERATIONS else []
             control.begin_round()
-            policy = control.decision(ctx.assistant_thinking_mode, ctx.assistant_thinking_budget,
-                                      final=iteration >= MAX_ITERATIONS)
             inference_messages = control.prepare(messages, available_tools)
             payload = {
                 "model": ctx.model or self.assistant_model,
                 "messages": inference_messages,
                 "temperature": target_temp,
                 "max_tokens": -1,
-                **policy,
                 "stream": True,
                 "cache_prompt": True,
                 "tools": available_tools,

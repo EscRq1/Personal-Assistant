@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "assistant/src"))
 from agent_config import AgentConfig
+from agent_control import AgentControl
 from inference_router import create_router
 from resource_manager import ResourceManager
 from router_process import _session_members
@@ -107,6 +108,41 @@ class EngineTests(unittest.TestCase):
                     self.assertFalse(resources._is_loaded("observer"))
                 router.terminate()
                 self.assertIsNone(router.process_group_id)
+
+    def test_main_adaptive_effort_negotiates_after_load(self):
+        async def run_case(name, menu, expected):
+            with patch.dict(os.environ, EXPECT_EFFORT=expected):
+                router = self.router(name)
+                router.start()
+                controller = Controller.__new__(Controller)
+                controller.resources = ResourceManager(router.url)
+                controller.resources.router = controller.router = router
+                controller.assistant_model = "assistant"
+                controller.chat_endpoint = router.url + "/v1/chat/completions"
+                controller.request_timeout = 4
+                ctx = ExecutionContext()
+                ctx.model = "assistant"
+                ctx.assistant_thinking_mode = menu
+                ctx.assistant_thinking_budget = 8192
+                ctx.agent_control = AgentControl("Consider this")
+                ctx.agent_control.begin_round()
+                output = []
+                try:
+                    async for token in controller._stream_llm_with_tools(
+                            {"model": "assistant", "stream": True, "tool_choice": "auto"},
+                            "assistant", ctx, {}):
+                        output.append(token)
+                    self.assertEqual(output, ["OK"])
+                    self.assertEqual(ctx.agent_control.effective_effort_ceiling, expected)
+                    self.assertEqual(ctx.agent_control.last_policy["reasoning_effort"], expected)
+                finally:
+                    router.terminate()
+
+        for name, menu, expected in [("llama", "high", "medium"),
+                                      ("strata", "xhigh", "high"),
+                                      ("basalt", "xhigh", "high")]:
+            with self.subTest(engine=name):
+                asyncio.run(run_case(name, menu, expected))
 
     def test_abort_and_restore(self):
         for name in ("llama", "strata", "basalt"):
