@@ -12,7 +12,7 @@ import model_prompts
 from reasoning_capabilities import apply_effort_policy
 from agent_control import AgentControl, TASK_TOOLS, CONTROL_NAMES as TASK_CONTROL_NAMES, main_journal
 from desktop_manager import DesktopManager
-from user_approvals import ask_desktop_access, filter_desktop_tools, ask_tool_access, has_tool_access, approvals
+from user_approvals import ask_desktop_access, ask_tool_access, has_tool_access, approvals, permission_snapshot, tool_access_error, TOOL_ACCESS
 from package_requests import request_package
 from tools.desktop_tools import (
     DESKTOP_INSTRUCTIONS, DESKTOP_NAMES,
@@ -699,6 +699,11 @@ class Controller:
         ctx.continuation_messages = messages
         control = ctx.agent_control = AgentControl(prompt, journal=main_journal(), context_id=ctx.chat_id or ctx.sandbox_context_id,
                                                   event_sink=ctx.task_event, routing_enabled=ctx.adaptive_routing)
+        # Freeze the entire main-turn catalog, including permission-gated tools.
+        # A live permission change affects admission and an appended notice only.
+        base_tools = deepcopy(self.tool_controller.get_available_tools(web_enabled=web_enabled))
+        prompt_tools = control.prompt_tools(base_tools)
+        previous_permissions = None
         swarm_snapshot = None
         iteration = 0
         final_rejections = 0
@@ -756,6 +761,11 @@ class Controller:
                 if m.get("role") == "tool" and m.get("tool_call_id") not in control.seen:
                     observed_now = True
                     fn = calls_by_id.get(m.get("tool_call_id"), {})
+                    # An approval result can be superseded before the next round.
+                    # Repeat the authoritative state after any approval response,
+                    # even if its net state equals the previous snapshot.
+                    if fn.get("name") in {request for _, request in TOOL_ACCESS.values()}:
+                        previous_permissions = None
                     receipt = control.observe(fn.get("name", m.get("name", "")), m.get("tool_call_id"),
                                               fn.get("arguments", "{}"), m.get("content"))
                     if receipt is not None:
@@ -836,8 +846,14 @@ class Controller:
                 messages.append({"role": "user", "content": "Task paused with unfinished stages; report actual progress and explain it can be resumed. " + json.dumps(control.task_state(), ensure_ascii=False)})
             # Separate the model-visible catalog from backend admission. Changing
             # tools or tool_choice can rewrite the *start* of the engine template.
-            base_tools = self.tool_controller.get_available_tools(web_enabled=web_enabled)
-            prompt_tools = control.prompt_tools(base_tools)
+            permissions = permission_snapshot(prompt_tools, ctx)
+            if permissions != previous_permissions:
+                if permissions:
+                    messages.append({"role": "user", "content":
+                        "Backend tool access state (current turn; schemas are not authorization): " +
+                        json.dumps(permissions, ensure_ascii=False, separators=(",", ":")) +
+                        ". Use only allowed tools for each access group, subject to task-stage restrictions and final-reporting gates."})
+                previous_permissions = permissions
             if initialize_task:
                 control.phase = "plan"
                 control.flag("task_initialization_required")
@@ -974,7 +990,11 @@ class Controller:
                 continue
             # A visible schema is not permission to execute a tool. Gate the
             # entire batch before any special or ordinary dispatcher runs.
-            if any((call.get("function") or {}).get("name") not in admitted_names for call in tool_calls):
+            # Recheck live permissions *after* inference: they may have changed
+            # while tokens were streaming. Existing tool handlers also check access.
+            denied = {call["id"]: error for call in tool_calls
+                      if (error := tool_access_error(ctx, (call.get("function") or {}).get("name")))}
+            if denied or any((call.get("function") or {}).get("name") not in admitted_names for call in tool_calls):
                 iteration += 1
                 active_stage = control.active_stage()
                 if not ctx.pending_updates:
@@ -983,8 +1003,10 @@ class Controller:
                     content="".join(content_parts), tool_calls=tool_calls))
                 for call in tool_calls:
                     result = {"status": "not_executed",
-                              "error": "stage_gate" if active_stage else "tool_unavailable",
-                              "message": "Tool unavailable in current task state or permissions; no calls executed."}
+                              "error": "permission_gate" if denied else "stage_gate" if active_stage else "tool_unavailable",
+                              "message": denied.get(call["id"], "Tool unavailable in current task state or permissions; no calls executed.")}
+                    if denied:
+                        result["message"] += " No calls in the batch were executed."
                     _task_result_log(ctx, call, result)
                     messages.append({"role": "tool", "tool_call_id": call["id"],
                                      "content": json.dumps(result)})
@@ -2247,11 +2269,14 @@ class ToolController:
         self,
         web_enabled: bool = True,
     ) -> list[dict]:
-        return filter_desktop_tools([
-            tool
-            for tool in self.tools
-            if tool.get("function", {}).get("name") != "sandbox_install"
-        ], _execution_context.get())
+        """Registered main-turn catalog, not a list of currently authorized calls."""
+        names = {tool["function"]["name"] for tool in self.tools}
+        # Do not advertise an approval request when its actual capability is
+        # absent (e.g. desktop disabled at startup or no memory provider).
+        orphan_requests = {request for actual, request in TOOL_ACCESS.values()
+                           if not names.intersection(actual)}
+        return [tool for tool in self.tools
+                if tool["function"]["name"] not in orphan_requests | {"sandbox_install"}]
 
     @staticmethod
     def print_tool_batch(

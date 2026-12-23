@@ -26,17 +26,50 @@ def has_tool_access(ctx, kind):
                 and not ctx.cancel_event.is_set())
 
 
-def filter_desktop_tools(tools, ctx):
-    result = list(tools)
+def access_state(ctx, kind):
+    """Live authorization, independent of whether a schema is advertised."""
+    if ctx is None or ctx.cancel_event.is_set():
+        return "disabled"
+    if kind == "memory" and not getattr(ctx, "extended_rag", True):
+        return "disabled"
+    return "granted" if has_tool_access(ctx, kind) else "approval_required"
+
+
+def tool_access_error(ctx, name):
+    """Return a model-readable denial for a gated call, or None."""
     for kind, (actual, request) in TOOL_ACCESS.items():
-        if kind == "memory" and not getattr(ctx, "extended_rag", True):
-            result = [tool for tool in result if tool["function"]["name"] not in actual | {request}]
+        if name not in actual and name != request:
             continue
-        allowed = has_tool_access(ctx, kind)
-        result = [tool for tool in result
-                  if (tool['function']['name'] not in actual or allowed)
-                  and (tool['function']['name'] != request or not allowed)]
+        state = access_state(ctx, kind)
+        if state == "disabled":
+            return f"{kind.title()} access is disabled; neither its tools nor its approval request may run."
+        if name in actual and state != "granted":
+            return f"{kind.title()} access is not granted. Request it with {request} first; wait for approval. Do not repeat a denied request unless the user asks."
+        if name == request and state == "granted":
+            return f"{kind.title()} access is already granted. Use the operational tools without requesting again."
+    return None
+
+
+def permission_snapshot(tools, ctx):
+    """Small deterministic, model-facing state notice; no tokens or secrets."""
+    names = {tool["function"]["name"] for tool in tools}
+    result = {}
+    for kind, (actual, request) in TOOL_ACCESS.items():
+        registered = sorted(names & actual)
+        if not registered:
+            continue
+        state = access_state(ctx, kind)
+        result[kind] = {
+            "state": state,
+            "allowed": registered if state == "granted" else
+                       [request] if state == "approval_required" and request in names else [],
+        }
     return result
+
+
+def filter_desktop_tools(tools, ctx):
+    """Legacy admission filter; never use it to construct an inference catalog."""
+    return [tool for tool in tools if tool_access_error(ctx, tool["function"]["name"]) is None]
 
 
 @dataclass
@@ -103,7 +136,7 @@ approvals = ApprovalBroker()
 ASK_DESKTOP_SCHEMA = {
     'type': 'function', 'function': {
         'name': 'ask_desktop_access',
-        'description': "Request permission to view and control the desktop this turn.",
+        'description': "Request permission to view and control the desktop this turn, only if not already granted.",
         'parameters': {'type': 'object', 'properties': {
             'reason': {'type': 'string', 'description': "Describe the intended desktop actions to the user."}
         }, 'required': ['reason'], 'additionalProperties': False},
@@ -120,14 +153,14 @@ def ask_desktop_access(ctx, reason):
     if status == 'approved' and not ctx.cancel_event.is_set():
         ctx.desktop_access = True
     return {'status': status, 'scope': 'current_turn',
-            'message': 'Desktop tools are now available.' if has_desktop_access(ctx)
+            'message': 'Desktop access granted for this turn. You may use desktop_observe and desktop_act.' if has_desktop_access(ctx)
             else 'Desktop access was not granted. Do not use desktop tools.'}
 
 
 def access_schema(kind):
     return {"type": "function", "function": {
         "name": TOOL_ACCESS[kind][1],
-        "description": f"Request {kind} access for this turn.",
+        "description": f"Request {kind} access for this turn, only if not already granted.",
         "parameters": {"type": "object", "properties": {
             "reason": {"type": "string", "description": "Tell the user why access is needed."}
         }, "required": ["reason"], "additionalProperties": False},
@@ -149,5 +182,5 @@ def ask_tool_access(ctx, kind, reason):
     if status == "approved" and ctx is not None and not ctx.cancel_event.is_set():
         setattr(ctx, kind + "_access", True)
     return {"status": status, "scope": "current_turn",
-            "message": f"{kind.title()} tools are now available." if has_tool_access(ctx, kind)
+            "message": f"{kind.title()} access granted for this turn. You may use its operational tools." if has_tool_access(ctx, kind)
             else f"{kind.title()} access was not granted. Do not use these tools."}

@@ -22,11 +22,12 @@ from inference_router import create_router
 from resource_manager import ResourceManager
 from router_process import _session_members
 from shared_model_client import SharedModelClient
+from user_approvals import TOOL_ACCESS, ask_tool_access, ask_desktop_access
 
 # Keep the real controller, watchdog, client, resource and router code. Exclude
 # unrelated desktop, sandbox and retrieval imports from this CPU-only suite.
 with patch.dict(sys.modules, {k: MagicMock() for k in (
-    "desktop_manager", "user_approvals", "package_requests", "tools.desktop_tools",
+    "desktop_manager", "package_requests", "tools.desktop_tools",
     "tools.web_search", "tools.current_chat_search", "tools.tool_registry", "tools.execute",
     "memory_manager", "tools.estimate_tokens", "sandbox_tools", "live_swarm")}):
     import assistant as assistant_module
@@ -57,6 +58,99 @@ class StageDispatchTests(unittest.TestCase):
         self.assertIn("changed_fields=thinking_budget_tokens", lines[1])
         self.assertIn("changed_fields=tools", lines[2])
         self.assertNotIn("private", output.getvalue())
+
+    def test_permission_grant_revocation_and_disabled_memory_keep_catalog(self):
+        async def run():
+            controller = Controller.__new__(Controller)
+            controller.desktop = MagicMock(enabled=False)
+            controller.assistant_model = "assistant"
+            tc = controller.tool_controller = ToolController.__new__(ToolController)
+            tc.tools = [obj_schema(name, "Test", {}) for actual, ask in TOOL_ACCESS.values()
+                        for name in sorted(actual | {ask})]
+            tc.tools += [obj_schema("sandbox_exec", "Test", {})]
+            tc.compress_web_batch = lambda results: results
+            ctx = ExecutionContext()
+            ctx.adaptive_routing = False
+            ctx.tool_calling_budget = 40
+            ctx.chat_id = "static-permission-test"
+            actions = [
+                ("web_call",),  # No access.
+                ("ask_web_access", "web_call"),  # Atomic rejection; no approval or search.
+                ("ask_web_access",),
+                ("ask_web_access",),  # Already granted, no duplicate approval.
+                ("web_call",),
+                ("web_call",),  # Revoke while streaming this call.
+                ("ask_memory_access",),  # Extended RAG disabled.
+                ("memory_call",),
+                ("ask_memory_access",),  # Re-enable extended RAG.
+                ("memory_call",),
+                ("ask_desktop_access",),
+                ("desktop_observe",),
+                ("desktop_act",),  # Revoke while streaming this call.
+                ("ask_desktop_access",),  # This time the user denies.
+                ("desktop_observe",),
+                (),
+            ]
+            payloads, executed = [], []
+            async def stream(payload, owner, ctx, accumulated_tools):
+                payloads.append(json.loads(json.dumps(payload)))
+                round_no = len(payloads)
+                if round_no == 6:
+                    ctx.web_access = False
+                    ctx.extended_rag = False
+                if round_no == 9:
+                    ctx.extended_rag = True
+                if round_no == 13:
+                    ctx.desktop_access = False
+                for i, name in enumerate(actions[round_no-1]):
+                    accumulated_tools[i] = {"id": f"call_{round_no}_{i}", "type": "function",
+                        "function": {"name": name, "arguments": '{"reason":"Test access"}'}}
+                if not actions[round_no-1]:
+                    yield "Final"
+
+            def execute(calls):
+                results = []
+                for call in calls:
+                    name = call["function"]["name"]
+                    executed.append(name)
+                    if name == "ask_desktop_access":
+                        result = ask_desktop_access(ctx, "Test access")
+                    elif name.startswith("ask_"):
+                        result = ask_tool_access(ctx, name.split("_")[1], "Test access")
+                    else:
+                        result = {"status": "ok"}
+                    results.append({"tool_call_id": call["id"], "name": name,
+                                    "content": json.dumps(result)})
+                return results
+
+            controller._stream_llm_with_tools = stream
+            with tempfile.TemporaryDirectory() as tmp, patch.object(
+                    assistant_module, "main_journal", return_value=Path(tmp)/"task.json"), \
+                    patch.object(tc, "execute_tool_calls", side_effect=execute), \
+                    patch.object(assistant_module, "prepare_desktop_results", side_effect=lambda r: r), \
+                    patch.object(assistant_module, "append_tool_results", side_effect=lambda m, r, _: m.extend({"role": "tool", **x} for x in r)), \
+                    patch.object(assistant_module.approvals, "request", side_effect=["approved", "approved", "approved", "denied"]) as approve, redirect_stdout(io.StringIO()):
+                result = [part async for part in controller.callAssistant("Test access", ctx)]
+            self.assertEqual(result, ["Final"])
+            self.assert_stable_prompt(payloads)
+            self.assertEqual(executed, ["ask_web_access", "web_call", "ask_memory_access", "memory_call",
+                                        "ask_desktop_access", "desktop_observe", "ask_desktop_access"])
+            self.assertEqual(approve.call_count, 4)
+            self.assertEqual({t["function"]["name"] for t in payloads[0]["tools"]},
+                             {t["function"]["name"] for t in tc.tools})
+            def state(payload):
+                notices = [m["content"] for m in payload["messages"]
+                           if isinstance(m.get("content"), str) and m["content"].startswith("Backend tool access state")]
+                return json.JSONDecoder().raw_decode(notices[-1].split(": ", 1)[1])[0]
+            self.assertEqual(state(payloads[0])["web"]["state"], "approval_required")
+            self.assertEqual(state(payloads[3])["web"]["state"], "granted")
+            self.assertEqual(state(payloads[6])["web"]["state"], "approval_required")
+            self.assertEqual(state(payloads[6])["memory"]["state"], "disabled")
+            self.assertEqual(state(payloads[9])["memory"]["state"], "granted")
+            self.assertEqual(state(payloads[11])["desktop"]["state"], "granted")
+            self.assertEqual(state(payloads[13])["desktop"]["state"], "approval_required")
+            self.assertIn("permission_gate", str(payloads[-1]["messages"]))
+        asyncio.run(run())
 
     def test_completed_task_rejects_final_tool_call_and_preserves_catalog(self):
         async def run():

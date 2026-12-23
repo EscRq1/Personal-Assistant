@@ -16,7 +16,7 @@ from package_requests import REQUEST_PACKAGE_SCHEMA
 from repo_tool import normalize
 from sandbox_tools import SANDBOX_EXEC_SCHEMA
 from tools.tool_registry import TOOLS
-from user_approvals import TOOL_ACCESS, filter_desktop_tools
+from user_approvals import TOOL_ACCESS, filter_desktop_tools, permission_snapshot, tool_access_error
 from worker_chat import PEER_TOOLS
 
 
@@ -67,6 +67,17 @@ class PromptContracts(unittest.TestCase):
             for kind, (actual, ask) in TOOL_ACCESS.items():
                 allowed = getattr(ctx, kind + "_access")
                 self.assertEqual(available & (actual | {ask}), actual if allowed else {ask})
+                self.assertEqual(set(permission_snapshot(TOOLS, ctx)[kind]["allowed"]),
+                                 actual if allowed else {ask})
+                self.assertEqual(tool_access_error(ctx, ask) is None, not allowed)
+                for name in actual:
+                    self.assertEqual(tool_access_error(ctx, name) is None, allowed)
+        ctx.extended_rag = False
+        self.assertEqual(permission_snapshot(TOOLS, ctx)["memory"], {"state": "disabled", "allowed": []})
+        self.assertIsNotNone(tool_access_error(ctx, "ask_memory_access"))
+        self.assertIsNotNone(tool_access_error(ctx, "memory_call"))
+        ctx.cancel_event.set()
+        self.assertTrue(all(item["state"] == "disabled" for item in permission_snapshot(TOOLS, ctx).values()))
 
     def test_context_and_compaction(self):
         data = ["PROFILE1", "NOTES2", "HISTORY3", "CURRENT4"]
