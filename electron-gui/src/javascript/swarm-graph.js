@@ -111,16 +111,7 @@
             html("p", "swarm-inspector-copy", "Control paths and real peer messages appear here.")
         );
         graphLayout.append(canvas, inspector);
-        const legend = html("div", "swarm-graph-legend");
-        for (const [className, label] of [
-            ["control", "Orchestrator control"], ["pending", "Pending question"],
-            ["reply", "Reply"], ["delivered", "Message delivered"]
-        ]) {
-            const item = html("span");
-            item.append(html("i", `swarm-legend-line ${className}`), document.createTextNode(label));
-            legend.appendChild(item);
-        }
-        graphPanel.append(graphLayout, legend);
+        graphPanel.append(graphLayout);
 
         const statesPanel = panels.get("states");
         const stateList = html("div", "swarm-state-list");
@@ -150,8 +141,10 @@
         let expanded = false;
         let frame = null;
         let pendingStage = null;
+        let lastStage = null;
         let pendingTelemetry = null;
         let lastSignature = "";
+        let animationTimer = null;
         let finished = false;
         let hasPresented = false;
 
@@ -191,6 +184,7 @@
                     phase: asText(rawAgent.phase, "waiting"),
                     status: asText(rawAgent.status, "running"),
                     done: rawAgent.done === true,
+                    collected: rawAgent.collected === true || Boolean(rawAgent.disposition),
                     used: asNumber(rawAgent.iterations_used),
                     allocated: asNumber(rawAgent.iterations_allocated),
                     changed: !previous || previous.phase !== asText(rawAgent.phase) ||
@@ -225,8 +219,10 @@
                     name: asText(item.name, "unknown"), arguments: asText(item.arguments),
                     result: asText(item.result), error: asText(item.error),
                     status: asText(item.status, "running"),
-                    startedAt: Number.isFinite(item.started_at) ? item.started_at : 0,
-                    finishedAt: Number.isFinite(item.finished_at) ? item.finished_at : 0,
+                    startedAt: Number.isFinite(item.started_at) ?
+                        (item.started_at < 1e12 ? item.started_at * 1000 : item.started_at) : 0,
+                    finishedAt: Number.isFinite(item.finished_at) ?
+                        (item.finished_at < 1e12 ? item.finished_at * 1000 : item.finished_at) : 0,
                     duration: Number.isFinite(item.duration_ms) ? item.duration_ms : 0
                 }));
             const messages = asList(incoming.messages).filter(item => item && typeof item === "object")
@@ -247,9 +243,55 @@
             for (const message of telemetry.messages) byKey.set(messageKey(message), message);
             return [...byKey.values()];
         }
+        function collectionSucceeded(activity, workerName) {
+            if (!activity || activity.actor !== "orchestrator" || activity.status !== "completed" || activity.error) return false;
+            if (!["collect_worker", "collect_workers"].includes(activity.name)) return false;
+            let args = activity.args;
+            if (!args) {
+                try { args = JSON.parse(activity.arguments || "{}"); } catch (_) { return false; }
+            }
+            const requested = activity.name === "collect_worker" ?
+                [args.task_id] : asList(args.task_ids);
+            if (!requested.map(String).includes(workerName)) return false;
+            const rawResult = typeof activity.result === "string" ? activity.result : "";
+            let result = activity.result;
+            if (typeof result === "string") {
+                try { result = JSON.parse(result); } catch (_) { result = null; }
+            }
+            // Telemetry previews can truncate long JSON results. A completed
+            // single collection still proves success when its review flag is
+            // visible in the preview; batch results must match the target task.
+            if (activity.name === "collect_worker") {
+                if (result && typeof result === "object") {
+                    return result.reviewed === true || result.already_reviewed === true;
+                }
+                return /"(?:reviewed|already_reviewed)"\s*:\s*true/.test(rawResult);
+            }
+            if (result && typeof result === "object") {
+                // Batch collection returns one result per requested task. A failed
+                // or skipped item must not remove that worker's box.
+                const item = asList(result.results).find(entry => entry && String(entry.task_id) === workerName);
+                return Boolean(item && (item.reviewed === true || item.already_reviewed === true));
+            }
+            const escaped = workerName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            const truncatedItem = new RegExp(
+                `"task_id"\\s*:\\s*"${escaped}"[\\s\\S]{0,300}?"(?:reviewed|already_reviewed)"\\s*:\\s*true`
+            );
+            return truncatedItem.test(rawResult);
+        }
+
+        function isCollectedWorker(agent) {
+            if (!agent || agent.kind !== "worker") return false;
+            if (agent.collected) return true;
+            return controlActivities(agent.name).some(activity => collectionSucceeded(activity, agent.name));
+        }
+
+        function visibleWorkers() {
+            return [...agents.values()].filter(agent => agent.kind === "worker" && !isCollectedWorker(agent));
+        }
+
         function layout(width, height) {
-            const workers = [...agents.values()].filter(agent => agent.kind === "worker")
-                .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+            const workers = visibleWorkers().sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
             const count = Math.max(1, workers.length);
             const centerX = width * 0.5;
             const centerY = height * 0.5;
@@ -266,6 +308,11 @@
             return workers;
         }
 
+        function orchestratorPosition(width, height) {
+            const orchestrator = agents.get("orchestrator");
+            orchestrator.x = width * 0.5;
+            orchestrator.y = height * 0.68;
+        }
         function nodeSize(agent) {
             return agent.kind === "orchestrator" ? { width: 126, height: 64 } : { width: 150, height: 72 };
         }
@@ -413,27 +460,116 @@
 
         function controlActivities(workerName) {
             const activities = [];
-            for (const tool of telemetry.tools) {
-                if (tool.actor !== "orchestrator") continue;
+            telemetry.tools.forEach((tool, order) => {
+                if (tool.actor !== "orchestrator") return;
                 let args = {};
                 try { args = JSON.parse(tool.arguments || "{}"); } catch (_) { /* Keep malformed telemetry harmless. */ }
                 if (!args || typeof args !== "object" || Array.isArray(args)) args = {};
-                const activity = { ...tool, args };
+                const activity = { ...tool, args, order };
                 activity.targets = controlTargets(activity);
                 if (activity.targets.includes(workerName)) activities.push(activity);
-            }
+            });
             return activities;
         }
 
-        function workerStatusActivity(workerName) {
-            let latest = null;
-            for (const tool of telemetry.tools) {
-                if (tool.actor !== workerName) continue;
-                const name = tool.name;
-                if (name !== "report_progress") continue;
-                latest = { ...tool, args: {} };
+        function workerStatusActivities(workerName) {
+            const reports = [];
+            telemetry.tools.forEach((tool, order) => {
+                if (tool.actor !== workerName || tool.name !== "report_progress") return;
+                let args = {};
+                try { args = JSON.parse(tool.arguments || "{}"); } catch (_) { /* Keep malformed telemetry harmless. */ }
+                if (!args || typeof args !== "object" || Array.isArray(args)) args = {};
+                reports.push({ ...tool, args, order });
+            });
+            return reports;
+        }
+
+        function activityCategory(activity) {
+            if (!activity) return "control";
+            if (isCancelActivity(activity)) return "cancel";
+            if (isResumeActivity(activity)) return "resume";
+            return CONTROL_ACTIONS[activity.name] || "control";
+        }
+
+        function isRecentActivity(activity, now) {
+            if (!activity.startedAt) return false;
+            const elapsed = now - activity.startedAt;
+            return elapsed >= 0 && elapsed <= 5000;
+        }
+
+        function workerToolActivities(workerName) {
+            return telemetry.tools.map((tool, order) => ({ ...tool, order }))
+                .filter(tool => tool.actor === workerName && tool.name !== "report_progress");
+        }
+
+        function isPendingTool(activity) {
+            return ["running", "pending"].includes(activity.status);
+        }
+
+        function workerEdgeState(workerName) {
+            const activities = controlActivities(workerName);
+            const reports = workerStatusActivities(workerName);
+            const workerTools = workerToolActivities(workerName);
+            const events = [...activities, ...reports, ...workerTools]
+                .sort((a, b) => a.order - b.order);
+            let latest = events[events.length - 1] || null;
+            const latestReport = reports[reports.length - 1] || null;
+            const reportExamined = Boolean(latestReport && activities.some(activity =>
+                activity.name !== "workers_status" && activity.order > latestReport.order));
+            const pendingReport = Boolean(latestReport && !reportExamined);
+            if (pendingReport && latestReport) latest = latestReport;
+            const now = Date.now();
+            const category = activityCategory(latest);
+            const color = pendingReport ? "yellow" : CONTROL_COLORS[category] || "blue";
+            const descriptions = events.map(activity => {
+                const action = activity.actor === workerName && activity.name === "report_progress" ?
+                    "Worker report" : activity.name.replaceAll("_", " ");
+                return `${action} · ${activity.status}`;
+            });
+            // Pending calls keep flowing until completion. Completed calls use
+            // the same five-second lifetime as the existing edge animation.
+            const recentTool = events.some(activity => isPendingTool(activity) || isRecentActivity(activity, now));
+            return {
+                key: `control:${workerName}`,
+                kind: "control", color, from: "orchestrator", to: workerName,
+                active: recentTool || pendingReport,
+                shimmer: recentTool || pendingReport,
+                reverse: pendingReport,
+                latestActivity: latest,
+                events,
+                description: pendingReport ?
+                    `Pending worker report · ${phaseLabel(agents.get(workerName)?.phase)}` :
+                    latest ? `${latest.name.replaceAll("_", " ")} · ${phaseLabel(agents.get(workerName)?.phase)}` :
+                    `Control path · ${phaseLabel(agents.get(workerName)?.phase)}`,
+                detail: descriptions.length ? descriptions.join("\n") :
+                    `${statusLabel(agents.get(workerName)?.status)} · ${agents.get(workerName)?.used || 0}/${agents.get(workerName)?.allocated || 0} rounds`,
+                activities, reports, pendingReport
+            };
+        }
+
+        function scheduleAnimationRefresh() {
+            if (finished) return;
+            if (animationTimer !== null) clearTimeout(animationTimer);
+            animationTimer = null;
+            const now = Date.now();
+            let delay = null;
+            for (const agent of visibleWorkers()) {
+                const state = workerEdgeState(agent.name);
+                if (!state.active) continue;
+                const future = (state.events || state.activities)
+                    .filter(activity => activity.startedAt && now - activity.startedAt >= 0 && now - activity.startedAt < 5000)
+                    .map(activity => 5000 - (now - activity.startedAt));
+                if (future.length) delay = delay === null ? Math.min(...future) : Math.min(delay, ...future);
             }
-            return latest;
+            if (delay === null) return;
+            animationTimer = setTimeout(() => {
+                animationTimer = null;
+                lastSignature = "";
+                // Animation expiry must redraw the current state even when the
+                // previous update has already consumed its pending stage.
+                if (!pendingStage && lastStage) pendingStage = lastStage;
+                schedule();
+            }, Math.max(16, delay + 16));
         }
 
         function selectConnection(connection) {
@@ -444,41 +580,60 @@
             inspector.appendChild(html("strong", "swarm-inspector-title",
                 `${connection.from} → ${connection.to}`));
             inspector.appendChild(html("p", "swarm-inspector-copy", connection.description));
+            if (connection.latestActivity) {
+                inspector.appendChild(html("p", "swarm-inspector-latest",
+                    `Latest: ${connection.latestActivity.name.replaceAll("_", " ")} · ${connection.latestActivity.status}`));
+            }
             if (connection.question && connection.reply) {
                 inspector.appendChild(html("p", "swarm-inspector-question",
                     `Question #${connection.question.id}: ${connection.question.text || "No message preview"}`));
                 inspector.appendChild(html("p", "swarm-inspector-detail",
                     `Reply #${connection.reply.id}: ${connection.reply.text || "No message preview"}`));
+            } else if (connection.events || connection.activities || connection.reports) {
+                const events = connection.events || [...(connection.activities || []), ...(connection.reports || [])]
+                    .sort((a, b) => a.order - b.order);
+                if (events.length) {
+                    const list = html("div", "swarm-inspector-operations");
+                    events.forEach((activity, index) => {
+                        const action = activity.actor === connection.to && activity.name === "report_progress" ?
+                            "Worker report" : activity.name.replaceAll("_", " ");
+                        const row = html("div", `swarm-inspector-operation${index === events.length - 1 ? " latest" : ""}`,
+                            `${action} · ${activity.status}`);
+                        list.appendChild(row);
+                    });
+                    inspector.appendChild(list);
+                } else if (connection.detail) {
+                    inspector.appendChild(html("p", "swarm-inspector-detail", connection.detail));
+                }
             } else if (connection.detail) {
                 inspector.appendChild(html("p", "swarm-inspector-detail", connection.detail));
             }
         }
 
-        function makeEdge(connection, from, to, lane = 0, actionLane = 0) {
+        function makeEdge(connection, from, to, lane = 0) {
             const selected = selectedConnectionKey !== null && connection.key === selectedConnectionKey;
             if (selected) selectedEdge = connection;
-            let bend = 0;
-            if (connection.kind === "status") bend = 42 + actionLane * 24;
-            else if (connection.kind === "control") bend = 24 + actionLane * 24;
-            else bend = peerEdgeBend(from, to, agents.get("orchestrator"), lane);
+            // Orchestrator control paths are always straight. Only peer
+            // conversations use curved lanes to avoid the orchestrator node.
+            const isPeer = connection.from !== "orchestrator" && connection.to !== "orchestrator";
+            const bend = isPeer ? peerEdgeBend(from, to, agents.get("orchestrator"), lane) : 0;
             const control = edgeControl(from, to, bend);
-            // Clip against the curve tangent, not merely the center-to-center ray.
             const points = {
                 start: borderPoint(from, control, from),
                 end: borderPoint(to, control, to)
             };
-            const d = edgePath(points.start, points.end, bend);
+            const d = bend === 0 ?
+                `M ${points.start.x} ${points.start.y} L ${points.end.x} ${points.end.y}` :
+                edgePath(points.start, points.end, bend);
             const path = svg("path", {
                 d,
-                class: `swarm-edge ${connection.kind}${connection.color ? ` ${connection.color}` : ""}${connection.active ? " active" : ""}${selected ? " selected" : ""}`,
+                class: `swarm-edge ${connection.kind}${connection.color ? ` ${connection.color}` : ""}${connection.active ? " active" : ""}${connection.shimmer ? " shimmer" : ""}${connection.reverse ? " reverse" : ""}${selected ? " selected" : ""}`,
                 role: "button", tabindex: "0",
                 "aria-label": `${connection.from} to ${connection.to}: ${connection.description}`
             });
             const title = svg("title");
             title.textContent = `${connection.from} → ${connection.to}: ${connection.description}`;
             path.appendChild(title);
-            // Keep a wide, transparent hit target above the visible stroke. This
-            // makes thin curves easy to click without adding visible labels.
             const hitPath = svg("path", {
                 d, class: "swarm-edge-hit", "aria-hidden": "true", tabindex: "-1"
             });
@@ -507,46 +662,6 @@
 
         function drawEdges() {
             const orchestrator = agents.get("orchestrator");
-            for (const agent of agents.values()) {
-                if (agent.kind !== "worker") continue;
-                const activities = controlActivities(agent.name);
-                const status = workerStatusActivity(agent.name);
-                // A status report is a separate, yellow path back to the
-                // orchestrator. Control actions remain directed outward.
-                if (status) {
-                    const connection = {
-                        key: `status:${status.key}:${agent.name}`,
-                        kind: "status", color: "yellow", from: agent.name, to: "orchestrator",
-                        active: status.status === "running",
-                        description: `Worker status report · ${status.name.replaceAll("_", " ")}`,
-                        detail: `${status.status} · ${agent.used}/${agent.allocated} rounds`
-                    };
-                    makeEdge(connection, agent, orchestrator, 0, 0);
-                }
-                // Keep every action selectable instead of letting a later
-                // collection or inspection hide an earlier control action.
-                const shownActivities = activities.length ? activities : [null];
-                let actionLane = 0;
-                for (const activity of shownActivities) {
-                    const action = activity ? activity.name.replaceAll("_", " ") : "Control path";
-                    const category = activity && isCancelActivity(activity) ? "cancel" :
-                        activity && isResumeActivity(activity) ? "resume" :
-                        activity ? CONTROL_ACTIONS[activity.name] || "control" : "control";
-                    const color = CONTROL_COLORS[category] || "blue";
-                    const connection = {
-                        key: activity ? `control:${activity.key}:${agent.name}` : `control:idle:${agent.name}`,
-                        kind: "control", color, from: "orchestrator", to: agent.name,
-                        active: Boolean(activity && activity.status === "running"),
-                        description: activity ? `${action} · ${phaseLabel(agent.phase)}` :
-                            `Control path · ${phaseLabel(agent.phase)}`,
-                        detail: activity ? `${activity.status} · ${agent.used}/${agent.allocated} rounds` :
-                            `${statusLabel(agent.status)} · ${agent.used}/${agent.allocated} rounds`
-                    };
-                    makeEdge(connection, orchestrator, agent, 0, actionLane);
-                    actionLane += 1;
-                }
-            }
-
             const messages = currentMessages();
             const byId = new Map(messages.map(message => [message.id, message]));
             const repliesByQuestion = new Map();
@@ -555,18 +670,34 @@
                     repliesByQuestion.set(message.replyTo, message);
                 }
             }
-            // Each unanswered question gets its own edge. Once answered, its
-            // question edge disappears and the reply takes its conversation slot.
             const conversations = messages.filter(message => !message.replyTo).map(question => ({
                 question,
                 reply: repliesByQuestion.get(question.id) || null
             }));
+
+            for (const agent of visibleWorkers()) {
+                const state = workerEdgeState(agent.name);
+                // Orchestrator/worker conversations share the same single edge.
+                // Its inspector retains the question and reply just like peer edges.
+                const conversation = conversations.filter(item =>
+                    (item.question.from === "orchestrator" && item.question.to === agent.name) ||
+                    (item.question.from === agent.name && item.question.to === "orchestrator")
+                ).pop();
+                if (conversation) {
+                    state.question = conversation.question;
+                    state.reply = conversation.reply;
+                    if (!conversation.reply) state.active = true;
+                }
+                makeEdge(state, orchestrator, agent);
+            }
+
             const pairLanes = new Map();
             for (const conversation of conversations) {
                 const { question, reply } = conversation;
                 const from = agents.get(question.from);
                 const to = agents.get(question.to);
-                if (!from || !to) continue;
+                if (!from || !to || isCollectedWorker(from) || isCollectedWorker(to)) continue;
+                if (question.from === "orchestrator" || question.to === "orchestrator") continue;
                 const pairKey = [question.from, question.to].sort().join(":");
                 const lane = pairLanes.get(pairKey) || 0;
                 pairLanes.set(pairKey, lane + 1);
@@ -576,6 +707,7 @@
                 const connection = {
                     key: `conversation:${messageKey(question)}`,
                     kind, from: shown.from, to: shown.to,
+                    active: !isReply,
                     description: isReply ? `Reply #${reply.id} to question #${question.id} · ${reply.delivery}` :
                         question.delivery === "undelivered" ? `Undelivered question #${question.id}` :
                         `Question #${question.id} · ${question.delivery}`,
@@ -590,6 +722,7 @@
             const graph = canvas.querySelector("svg");
             for (const agent of agents.values()) {
                 const orchestrator = agent.kind === "orchestrator";
+                if (!orchestrator && isCollectedWorker(agent)) continue;
                 const group = svg("g", {
                     class: `swarm-node ${agent.kind} ${statusClass(agent.status)}${isActive(agent) ? " active" : ""}${agent.done ? " done" : ""}`,
                     transform: `translate(${agent.x} ${agent.y})`,
@@ -622,10 +755,17 @@
         }
 
         function drawGraph() {
-            const workers = [...agents.values()].filter(agent => agent.kind === "worker");
+            const workers = visibleWorkers();
             const width = Math.max(520, canvas.clientWidth || 520);
-            const height = Math.max(250, Math.min(390, 190 + workers.length * 28));
+            const height = workers.length === 1 ? 280 :
+                Math.max(320, Math.min(430, 240 + workers.length * 35));
             layout(width, height);
+            if (workers.length === 1) {
+                const worker = workers[0];
+                worker.x = width * 0.5;
+                worker.y = height * 0.24;
+                orchestratorPosition(width, height);
+            }
             canvas.replaceChildren();
             const graph = svg("svg", {
                 class: "swarm-graph-svg", viewBox: `0 0 ${width} ${height}`,
@@ -639,7 +779,7 @@
 
         function drawStates() {
             stateList.replaceChildren();
-            const ordered = [...agents.values()].sort((a, b) => {
+            const ordered = [...agents.values()].filter(agent => agent.kind === "orchestrator" || !isCollectedWorker(agent)).sort((a, b) => {
                 if (a.kind !== b.kind) return a.kind === "orchestrator" ? -1 : 1;
                 return a.name.localeCompare(b.name, undefined, { numeric: true });
             });
@@ -721,6 +861,7 @@
             if (!pendingStage || !root.isConnected) return;
             const stage = pendingStage;
             pendingStage = null;
+            lastStage = stage;
             if (stage.agents && typeof stage.agents === "object" && !Array.isArray(stage.agents)) {
                 updateAgents(stage.agents, asText(stage.status, "running"), stage.done === true);
             }
@@ -748,7 +889,7 @@
             batchLabel.textContent = currentBatch ? `Batch ${currentBatch.slice(0, 8)}` : "Live batch";
 
             const workers = [...agents.values()].filter(agent => agent.kind === "worker");
-            const activeCount = workers.filter(isActive).length;
+            const activeCount = visibleWorkers().filter(isActive).length;
             const doneCount = workers.filter(agent => agent.done).length;
             activeMetric.textContent = `${activeCount} active`;
             doneMetric.textContent = `${doneCount}/${workers.length} finished`;
@@ -757,6 +898,7 @@
             drawGraph();
             drawStates();
             renderTools();
+            scheduleAnimationRefresh();
         }
 
         function schedule() {
@@ -774,6 +916,8 @@
                 schedule();
             },
             finish() {
+                if (animationTimer !== null) clearTimeout(animationTimer);
+                animationTimer = null;
                 if (frame !== null) cancelAnimationFrame(frame);
                 frame = null;
                 if (pendingStage && root.isConnected) draw();
@@ -788,6 +932,8 @@
             },
             destroy() {
                 finished = true;
+                if (animationTimer !== null) clearTimeout(animationTimer);
+                animationTimer = null;
                 if (frame !== null) cancelAnimationFrame(frame);
                 root.remove();
             },

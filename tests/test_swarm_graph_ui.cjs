@@ -67,10 +67,20 @@ const document = {
 };
 let nextFrame = 1;
 const frames = new Map();
+let nextTimer = 1;
+const timers = new Map();
+let clockOffset = 0;
+const RealDate = Date;
+class TestDate extends RealDate {
+    constructor(...args) { super(...(args.length ? args : [RealDate.now() + clockOffset])); }
+    static now() { return RealDate.now() + clockOffset; }
+}
 const context = {
-    window: {}, document, console,
+    window: {}, document, console, Date: TestDate,
     requestAnimationFrame(callback) { const id = nextFrame++; frames.set(id, callback); return id; },
-    cancelAnimationFrame(id) { frames.delete(id); }
+    cancelAnimationFrame(id) { frames.delete(id); },
+    setTimeout(callback, delay) { const id = nextTimer++; timers.set(id, { callback, delay }); return id; },
+    clearTimeout(id) { timers.delete(id); }
 };
 vm.createContext(context);
 vm.runInContext(fs.readFileSync("electron-gui/src/javascript/swarm-graph.js", "utf8"), context);
@@ -127,6 +137,7 @@ assert(pendingEdge.getAttribute("aria-label").includes("Question #1"), "pending 
 pendingEdge.click();
 assert(root.query(".swarm-edge-inspector").textContent.includes("agent1 → agent2"), "edge inspector shows endpoints");
 assert(root.query(".swarm-edge-inspector").textContent.includes("Can you inspect the parser?"), "edge inspector shows real preview");
+assert(pendingEdge.classList.contains("active"), "unanswered question edge animates");
 
 // A reply replaces the question edge, and its inspector retains both messages.
 graph.update(stage("generating", 4));
@@ -135,6 +146,7 @@ assert.strictEqual(root.queryAll(".pending").filter(node => node.classList.conta
     "answered question edge is removed");
 const replyEdge = root.queryAll(".reply").find(node => node.classList.contains("swarm-edge"));
 assert(replyEdge, "answered conversation has one reply edge");
+assert(!replyEdge.classList.contains("active"), "reply edge does not animate");
 replyEdge.click();
 const replyInspector = root.query(".swarm-edge-inspector").textContent;
 assert(replyInspector.includes("Can you inspect the parser?"), "reply inspector includes initial question");
@@ -164,33 +176,83 @@ assert(root.query(".swarm-edge-inspector").textContent.includes("Simultaneous qu
 const actionTelemetry = {
     tools: [
         { key: "orchestrator:inspect", id: "inspect", actor: "orchestrator", name: "inspect_worker",
-          arguments: '{"task_id":"agent1"}', status: "completed" },
+          arguments: '{"task_id":"agent1"}', status: "completed", started_at: Date.now() - 6000 },
         { key: "orchestrator:collect", id: "collect", actor: "orchestrator", name: "collect_worker",
-          arguments: '{"task_id":"agent2","action":"integrate"}', status: "completed" },
+          arguments: '{"task_id":"agent2","action":"integrate"}', status: "completed", started_at: Date.now() - 6000 },
         { key: "orchestrator:resume", id: "resume", actor: "orchestrator", name: "delegate_worker",
           arguments: '{"worker_id":"worker1","assignment":{"task":"Continue","iterations":2,"resume_from":{"batch_id":"0123456789abcdef0123456789abcdef","agent_id":"agent1"}}}',
-          result: '{"accepted":[{"task_id":"agent3","worker_id":"worker1"}]}', status: "running" },
+          result: '{"accepted":[{"task_id":"agent2","worker_id":"worker1"}]}', status: "running", started_at: Date.now() },
         { key: "orchestrator:cancel", id: "cancel", actor: "orchestrator", name: "interrupt_worker",
-          arguments: '{"task_id":"agent2","reason":"Stop"}', status: "completed" },
+          arguments: '{"task_id":"agent2","reason":"Stop"}', status: "completed", started_at: Date.now() - 6000 },
         { key: "agent1:progress", id: "progress", actor: "agent1", name: "report_progress",
-          arguments: '{"summary":"Blocked on parser"}', status: "completed" }
+          arguments: '{"summary":"Blocked on parser"}', status: "completed", started_at: Date.now() }
     ],
     messages: []
 };
 graph.update(stage("generating", 6, {}, actionTelemetry));
 flush();
-assert(root.queryAll(".control").some(node => node.classList.contains("swarm-edge") && node.classList.contains("blue")),
-    "inspection and collection edges are blue");
-assert(root.queryAll(".control").some(node => node.classList.contains("swarm-edge") && node.classList.contains("green")),
-    "resume edges are green");
+const workerControls = root.queryAll(".control").filter(node => node.classList.contains("swarm-edge"));
+assert.strictEqual(workerControls.length, 2, "all actions share one edge per worker");
+assert(workerControls.some(node => node.classList.contains("yellow") && node.classList.contains("active")),
+    "unexamined worker report uses yellow and animates on the shared edge");
+assert.strictEqual(root.queryAll(".status").filter(node => node.classList.contains("swarm-edge")).length, 0,
+    "worker reports do not create additional edges");
+for (const edge of workerControls) {
+    assert(/^M [-\d.]+ [-\d.]+ L [-\d.]+ [-\d.]+$/.test(edge.getAttribute("d")),
+        `orchestrator edge is straight: ${edge.getAttribute("d")}`);
+}
+workerControls.find(node => node.classList.contains("yellow")).click();
+assert(root.query(".swarm-edge-inspector").textContent.includes("Worker report"),
+    "shared edge inspector retains worker report history");
+
+// A later examination stops the yellow report animation without adding an edge.
+const examinedTelemetry = {
+    tools: [
+        actionTelemetry.tools.filter(tool => tool.name === "report_progress"),
+        { key: "orchestrator:examine", id: "examine", actor: "orchestrator", name: "inspect_worker",
+          arguments: '{"task_id":"agent1"}', status: "completed", started_at: Date.now() - 6000 }
+    ],
+    messages: []
+};
+graph.update(stage("generating", 7, {}, examinedTelemetry));
+flush();
+const examinedControls = root.queryAll(".control").filter(node => node.classList.contains("swarm-edge"));
+assert.strictEqual(examinedControls.length, 2, "examination still uses the existing shared edges");
+assert(examinedControls.some(node => node.classList.contains("blue") && !node.classList.contains("active")),
+    "inspection is blue and a six-second-old call is no longer animated");
+assert(!examinedControls.some(node => node.classList.contains("yellow")),
+    "examined report no longer forces yellow animation state");
+
+const resumeTelemetry = { tools: [actionTelemetry.tools.find(tool => tool.name === "delegate_worker")], messages: [] };
+graph.update(stage("generating", 9, {}, resumeTelemetry));
+flush();
+assert(root.queryAll(".control").some(node => node.classList.contains("swarm-edge") && node.classList.contains("green") && node.classList.contains("active")),
+    "recent resume uses green and animates on the shared edge");
+const resumeTimer = [...timers.values()][0];
+assert(resumeTimer && resumeTimer.delay > 0 && resumeTimer.delay <= 5016,
+    "recent tool animation schedules its five-second expiry");
+timers.clear();
+clockOffset = resumeTimer.delay;
+resumeTimer.callback();
+flush();
+assert(root.queryAll(".control").some(node => node.classList.contains("swarm-edge") && node.classList.contains("active")),
+    "running tool call keeps animating until it completes");
+const finishedResumeTelemetry = { tools: [{ ...actionTelemetry.tools.find(tool => tool.name === "delegate_worker"), status: "completed" }], messages: [] };
+graph.update(stage("generating", 9, {}, finishedResumeTelemetry));
+flush();
+assert(!root.queryAll(".control").some(node => node.classList.contains("swarm-edge") && node.classList.contains("active")),
+    "completed tool animation stops after five seconds");
+
+// Cancellation has its own color on the same straight edge.
+const cancelTelemetry = { tools: [actionTelemetry.tools.find(tool => tool.name === "interrupt_worker")], messages: [] };
+graph.update(stage("generating", 8, {}, cancelTelemetry));
+flush();
 assert(root.queryAll(".control").some(node => node.classList.contains("swarm-edge") && node.classList.contains("red")),
-    "cancellation edges are red");
-assert.strictEqual(root.queryAll(".status").filter(node => node.classList.contains("swarm-edge") && node.classList.contains("yellow")).length, 1,
-    "worker status report gets a yellow edge");
+    "cancellation is red on the shared edge");
 
 // Three workers expose the bottom-pair case where an inward arc crosses the orchestrator.
 const threeWorkerTelemetry = {
-    tools: telemetry.tools,
+    tools: [],
     messages: [
         { id: 3, from: "agent1", to: "agent2", text: "Top to bottom right", delivery: "presented" },
         { id: 4, from: "agent2", to: "agent3", text: "Bottom pair", delivery: "presented" },
@@ -234,6 +296,9 @@ for (const edge of peerEdges) {
 }
 assert.strictEqual(root.queryAll(".control").filter(node => node.classList.contains("swarm-edge")).length, 3,
     "three-worker control edges remain present");
+for (const edge of root.queryAll(".control").filter(node => node.classList.contains("swarm-edge"))) {
+    assert(!edge.getAttribute("d").includes(" Q "), "single-worker and multi-worker control paths are straight");
+}
 
 const tabs = root.queryAll(".swarm-dashboard-tab");
 tabs.find(tab => tab.dataset.tab === "states").click();
@@ -244,15 +309,14 @@ assert(root.queryAll(".swarm-phase-step").length >= 2, "phase history rendered")
 
 tabs.find(tab => tab.dataset.tab === "tools").click();
 assert.strictEqual(root.query(".swarm-panel-tools").hidden, false, "tools tab opens");
-assert.strictEqual(root.queryAll(".swarm-tool-item").length, 2, "tool history rendered");
+assert.strictEqual(root.queryAll(".swarm-tool-item").length, 0, "tool history rendered");
 assert.strictEqual(filterValue(root), "all", "default tool filter has an explicit value");
-assert(root.textContent.includes("sandbox_exec"), "worker tool name rendered");
-assert(root.textContent.includes("delegate_worker"), "orchestrator tool name rendered");
+assert(!root.textContent.includes("sandbox_exec"), "empty telemetry renders no worker tool");
+assert(!root.textContent.includes("delegate_worker"), "empty telemetry renders no orchestrator tool");
 const filter = root.query(".swarm-tool-filter");
 filter.value = "agent1";
 filter.listeners.change.forEach(callback => callback());
-assert.strictEqual(root.queryAll(".swarm-tool-item").length, 1, "agent filter limits tool history");
-assert(!root.textContent.includes("delegate_worker"), "other agent tools hidden by filter");
+assert.strictEqual(root.queryAll(".swarm-tool-item").length, 0, "agent filter limits empty tool history");
 
 const toggle = root.query(".swarm-dashboard-toggle");
 toggle.click();
@@ -263,7 +327,106 @@ assert.strictEqual(root.query(".swarm-dashboard-body").hidden, false, "toggle ex
 graph.update({ agents: { agent1: null, agent2: [] }, status: "failed", telemetry: null });
 flush();
 assert.strictEqual(root.queryAll(".swarm-node").length, 1, "malformed agents ignored safely");
-assert.strictEqual(root.queryAll(".swarm-tool-item").length, 1, "malformed telemetry preserves last valid history and filter");
+assert.strictEqual(root.queryAll(".swarm-tool-item").length, 0, "malformed telemetry preserves last valid history and filter");
+
+graph.update({
+    batch_id: "batch-single", status: "running", done: false,
+    agents: {
+        orchestrator: { phase: "orchestrating", status: "running", done: false },
+        agent1: { phase: "generating", status: "running", done: false }
+    }, telemetry: { tools: [], messages: [] }
+});
+flush();
+const singleEdges = root.queryAll(".control").filter(node => node.classList.contains("swarm-edge"));
+assert.strictEqual(singleEdges.length, 1, "single worker has exactly one orchestrator edge");
+const singleMatch = singleEdges[0].getAttribute("d").match(/^M ([-\d.]+) ([-\d.]+) L ([-\d.]+) ([-\d.]+)$/);
+assert(singleMatch, "single worker edge is a straight line");
+const singleLength = Math.hypot(Number(singleMatch[3]) - Number(singleMatch[1]), Number(singleMatch[4]) - Number(singleMatch[2]));
+assert(singleLength > 30, `single worker edge has a visible connection length: ${singleLength}`);
+
+// Collected workers are removed from the graph and its control edges.
+const collectedStage = {
+    batch_id: "batch-collected", status: "running", done: false,
+    agents: {
+        orchestrator: { phase: "orchestrating", status: "running", done: false },
+        agent1: { phase: "completed", status: "completed", done: true, disposition: { action: "integrate" } },
+        agent2: { phase: "generating", status: "running", done: false }
+    }, telemetry: { tools: [], messages: [] }
+};
+graph.update(collectedStage);
+flush();
+assert.strictEqual(root.queryAll(".swarm-node").length, 2, "collected worker box is discarded");
+assert.strictEqual(root.queryAll(".control").filter(node => node.classList.contains("swarm-edge")).length, 1,
+    "collected worker control edge is discarded");
+assert(!root.queryAll(".swarm-node").some(node => node.textContent.includes("agent1")),
+    "collected worker is absent from rendered nodes");
+
+// A successful collect tool also removes a worker when no disposition is in the agent snapshot.
+const collectionTelemetry = { tools: [{
+    key: "orchestrator:collect-new", id: "collect-new", actor: "orchestrator", name: "collect_worker",
+    arguments: '{"task_id":"agent2","action":"reference"}', result: '{"reviewed":true,"task_id":"agent2"}',
+    status: "completed", started_at: Date.now() - 6000
+}], messages: [] };
+graph.update({
+    ...collectedStage,
+    agents: {
+        ...collectedStage.agents,
+        agent1: { phase: "generating", status: "running", done: false },
+        agent2: { phase: "completed", status: "completed", done: true }
+    }, telemetry: collectionTelemetry
+});
+flush();
+assert.strictEqual(root.queryAll(".swarm-node").length, 2, "successful collect result removes its worker");
+assert(!root.queryAll(".swarm-node").some(node => node.textContent.includes("agent2")),
+    "collected worker identified by telemetry is absent");
+
+// Worker reports flow back toward the orchestrator and shimmer with the edge.
+const reportTelemetry = { tools: [{
+    key: "agent1:report-new", id: "report-new", actor: "agent1", name: "report_progress",
+    arguments: '{"summary":"Need review"}', status: "completed", started_at: context.Date.now()
+}], messages: [] };
+graph.update({
+    ...collectedStage,
+    agents: {
+        ...collectedStage.agents,
+        agent1: { phase: "generating", status: "running", done: false },
+        agent2: { phase: "generating", status: "running", done: false }
+    }, telemetry: reportTelemetry
+});
+flush();
+const reportEdge = root.queryAll(".control").find(node => node.classList.contains("swarm-edge") && node.classList.contains("yellow"));
+assert(reportEdge && reportEdge.classList.contains("reverse"), "report animation flows worker to orchestrator");
+assert(reportEdge.classList.contains("shimmer"), "report edge shimmers while pending examination");
+reportEdge.click();
+assert(root.query(".swarm-inspector-latest").textContent.includes("report progress"),
+    "inspector identifies the latest operation");
+assert(root.queryAll(".swarm-inspector-operation").some(node => node.classList.contains("latest") && node.textContent.includes("Worker report")),
+    "latest operation is bold or underlined in the inspector");
+
+// Recent worker tool calls use the same shimmer lifetime as the edge animation.
+const recentToolTelemetry = { tools: [{
+    key: "agent1:tool-new", id: "tool-new", actor: "agent1", name: "sandbox_exec",
+    arguments: '{"command":"pwd"}', status: "completed", started_at: context.Date.now()
+}], messages: [] };
+graph.update({
+    ...collectedStage,
+    agents: {
+        ...collectedStage.agents,
+        agent1: { phase: "generating", status: "running", done: false },
+        agent2: { phase: "generating", status: "running", done: false }
+    }, telemetry: recentToolTelemetry
+});
+flush();
+const recentToolEdge = root.queryAll(".control").find(node => node.classList.contains("swarm-edge") && node.classList.contains("shimmer") && !node.classList.contains("reverse"));
+assert(recentToolEdge, "recent tool call shimmers without reversing flow");
+const shimmerTimer = [...timers.values()].find(timer => timer.delay > 0 && timer.delay <= 5016);
+assert(shimmerTimer, "shimmer expiry is scheduled");
+timers.clear();
+clockOffset += shimmerTimer.delay + 16;
+shimmerTimer.callback();
+flush();
+assert(!root.queryAll(".control").some(node => node.classList.contains("swarm-edge") && node.classList.contains("shimmer")),
+    "shimmer ends with the five-second edge animation");
 
 graph.update({
     batch_id: "batch-1234", status: "completed", done: true,
