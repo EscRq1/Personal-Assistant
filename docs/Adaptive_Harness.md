@@ -2,11 +2,54 @@
 
 The controller is shared Python code, not another model or resident slot. The main assistant remains in slot 0. Worker delegation is optional and unchanged. Observer requests are not adaptive; they keep their existing dedicated policies.
 
+## Overview and controls
+
+The harness separates three concerns: **routing** decides whether a formal plan is
+needed; **adaptive inference** pins the model-compatible reasoning effort for the turn and selects
+a thinking-token budget for each generation; **execution control** enforces stage membership,
+quotas, verification and checkpointing. None requires a separate classifier LLM.
+
+| Run setting | Adaptive routing on (default) | Adaptive routing off |
+|---|---|---|
+| Main execution | Direct, lightweight or planned | Direct or ordinary tool calls |
+| Manual tool-round input | Disabled/dimmed; saved value retained | Editable; exact per-turn cap |
+| Weighted routing and advisory | Enabled | Disabled |
+| Task-control tools, stage gates and late penalties | Enabled when applicable | Hidden and rejected by backend |
+| Main adaptive convergence stop | Enabled outside active swarms | Disabled |
+| Adaptive reasoning and engine capability clamping | Enabled | Enabled |
+| Tool permissions, cancellation, worker assignment limits | Unchanged | Unchanged |
+
+The manual cap counts model rounds with tool calls, not individual batch members.
+Zero allows a direct answer without tool execution. When routing is enabled the
+main loop has **no user-set global iteration cap**; routing, active stage quotas
+and convergence checks regulate it instead. When disabled, the chosen manual
+cap applies even if workers are delegated; the controller does not silently
+increase it. Worker-specific limits and the worker session/drain protocol remain
+independent. Routing settings are persisted in Run settings and snapshotted at
+the start of each logical turn; changing the switch affects future requests.
+Turning routing off does not delete saved tasks, but it disables their resumption
+until routing is enabled again.
+
+### Components
+
+| Component | Responsibility |
+|---|---|
+| `assistant.py` | Main inference/tool loop; routing receipts; mandatory gate; manual limit; swarm dispatch |
+| `agent_control.py` | Request-scoped scoring, signals, reasoning policy, stages and checkpoint lifecycle |
+| `routing_intent.py` | Non-executing command-intent classification and base weights |
+| `task_plan.py` | Stage validation, priority/phase caps and ancillary inspection rules |
+| `reasoning_capabilities.py` / `shared_model_client.py` | Engine effort discovery, clamping and shared inference contract |
+| `agent_runtime.py` / `live_swarm.py` | Worker inference/progress, assignment isolation and collection |
+| `run_settings.py` / `main.py` / Electron Run menu | Persisted settings and per-turn backend authority |
+
 ## Main graph
 
 ```mermaid
 flowchart TD
-    U[User request / update] --> I[Adaptive inference within menu ceilings]
+    U[User request / update] --> M{Adaptive routing enabled?}
+    M -->|No| L[Ordinary execution with manual round cap]
+    L --> LF[Final answer]
+    M -->|Yes| I[Adaptive inference within menu ceilings]
     I --> D{Model response}
     D -->|Direct answer| F[Finalize]
     D -->|Ordinary tool| T[Existing tool dispatch]
@@ -16,7 +59,9 @@ flowchart TD
     G -->|Admitted and charged| T
     G -->|Rejected| S
     T --> S[Observe output and convergence signals]
-    S -->|Weighted routing threshold| P2[Require begin_task]
+    S -->|10 points, once| W[Suggest begin_task and warn of penalty]
+    W --> I
+    S -->|20 points| P2[Require begin_task; apply late penalty if warned]
     P2 --> I
     S -->|Stage limit reached| A[Checkpoint forced_partial and advance]
     D -->|marked_current_stage_done| B[Checkpoint done and advance]
@@ -27,7 +72,7 @@ flowchart TD
     V -->|Pass| F
     V -->|Failure| R[Partial final response]
     C -->|Final stage forced or earlier partial| R
-    S -->|Convergence stop or user iteration ceiling| H[Pause and persist]
+    S -->|Convergence stop| H[Pause and persist]
     D -->|stop_task| H
     D -->|cancel_task| Q{User approval}
     Q -->|Decline| I
@@ -55,11 +100,12 @@ A structured but undeclared task has a mandatory initialization gate: the next r
 exposes only `begin_task` and accepts a standalone declaration with nonempty stages
 and criteria. Other or malformed calls are never dispatched. If the model ignores the
 gate, the backend creates a fallback task locally and resumes normal dispatch, without
-another planning retry. The fallback has concrete inspection, implementation,
-verification and delivery stages; it cannot be reinitialized to reset budgets. If
-no tool rounds remain, the backend initializes locally without raising the user's
-budget. Task declaration flags and unique call-ID normalization are unchanged.
-All task control tools count against the existing tool-round limit.
+another planning retry. The normal fallback has inspection, implementation,
+verification and delivery stages; the penalized fallback may omit or cap
+exploration. A plan cannot be reinitialized to reset budgets. If convergence
+stops the turn during mandatory initialization, the backend creates and pauses
+the fallback without another inference round. Task-control calls do not consume
+ordinary stage tool quotas.
 
 
 ### Stage quotas and task lifecycle
@@ -97,7 +143,7 @@ permission; it is deliberately distinct from cancellation.
   (up to three explicit milestones per stage); automatic checkpoints also record stage transitions.
 - `update_task`: only authorized once per applied user append or resumed new turn. Can
   change future pending stages, objective and criteria, but never reset current/previous budgets.
-- `stop_task`: pause and preserve state. Global tool-round or convergence exhaustion also pauses.
+- `stop_task`: pause and preserve state. A convergence stop also pauses.
 - `resume_task`: explicit same-chat continuation on a new turn. Restores quotas, stage position
   and milestones, not previous tool permissions or verification claims.
 - `cancel_task`: early termination requires direct user's approval via the existing
@@ -107,7 +153,7 @@ permission; it is deliberately distinct from cancellation.
 Optional structured command/file checks run after all stages are marked done in the original
 main sandbox using the existing acceptance-check implementation. Checks are persisted as
 pending until they finish; failure yields partial, and passing tests do not prove every prose
-criterion. The global user tool-round ceiling remains authoritative. Workers retain their
+criterion. Workers retain their
 assignment-specific iteration quotas and progress checks; they do not receive the main
 assistant's stage metadata.
 
@@ -190,14 +236,23 @@ resource diagnostics; they no longer trigger structured mode by themselves.
 | sandbox_exec / swarm_exec: unclassified | 1 (no mixed bonus) |
 | desktop_act / request_package / delegate_worker / delegate_workers | 0 |
 | web_call / memory_call / other tools | 0 |
-| Both modification and inspection in the last 12 eligible calls | +5 (once) |
+| Both modification and inspection in the last 12 eligible calls | +3 |
+| A run of at least five consecutive inspections inside that window | +3 |
 
-Default threshold: **18**. Read-only inspection cannot cross it: the entire 12-call
-window contributes at most 12 points. Six modifications, nine compile/test calls,
-or four modifications plus one inspection cross or reach the threshold. Compilation
+The two bonuses represent alternative complexity signals and do not stack. A
+non-inspection eligible call breaks the streak; a qualifying streak remains
+active until it leaves the rolling window. Meta/rejected/cancelled calls do not
+enter the window. An attempted failed inspection still counts as routing evidence
+but cannot justify the stronger late-initialization penalty.
+
+Advisory threshold: **10**; mandatory threshold: **20**. Five successive inspections
+reach 8 (5 base + 3 bonus); seven reach the advisory at 10. Pure inspection reaches at most 15 with
+the 12-call window, so it receives a suggestion but never forces a task by
+itself. Seven modifications, ten compile/test calls,
+or six modifications plus one inspection cross or reach the threshold. Compilation
 and uncertain commands do not qualify as modification evidence for the mixed bonus.
 A compound call has one base score, with modification taking precedence over
-verification and inspection. Both base and mixed bonus use the recent 12-call window;
+verification and inspection. Both base and complexity bonus use the recent 12-call window;
 lifetime counts remain diagnostic only. Structured mode does not revert when the
 recent score falls.
 
@@ -207,8 +262,51 @@ arbitrary script side effects; opaque commands receive a weak score without the
 mixed bonus. This is a routing heuristic, not a security or filesystem-change check.
 
 
+Before task initialization, the next model inference receives a compact backend
+receipt for each tool result (batched in observation order): the detected intent,
+base points, any expired window points or bonus change, current score and
+remaining routing points. No global manual cap applies in this mode.
+For instance, `sandbox_exec: modify file +3; mixed bonus +3; score: 7/20;
+remaining routing budget: 13 points` after an inspection and an edit. Remaining
+routing points are not a fixed number of tool calls; old calls can leave the window.
+Receipts do not change tool responses, scoring, or task-stage quotas. Workers,
+declared tasks and manual routing do not receive pre-task receipts. Manual mode
+instead receives the remaining user-selected tool-round budget.
+
+### Advisory and late-initialization penalty
+
+At the first eligible inference boundary with a current score of at least 10
+but below mandatory escalation, the backend advises `begin_task` if substantial
+work remains. The model may answer directly if already finished. The warning is
+emitted once per routing revision and explains the prospective penalty.
+
+If the model continues and subsequently reaches 20 without declaring a task,
+the next inference exposes only `begin_task` and applies the late-initialization
+penalty. A single batch that jumps directly to 20 without a prior advisory
+cannot be penalized, since the model never had a chance to respond.
+
+- If at least five real inspections succeeded before escalation, the plan is
+  restricted to 2–3 stages without a dedicated exploration phase. The fallback
+  uses implementation, verification and delivery. Later stages retain their
+  existing allowance for up to three ancillary inspections each.
+- Otherwise, necessary exploration remains available but is capped at five
+  ordinary tool calls. Implementation and verification quotas are unchanged.
+- The tool schema, backend validation and fallback all enforce the restriction.
+  The model sees the reason and the actual limit; no skipped work is falsely
+  marked complete. The penalty is recorded in task state and terminal routing
+  diagnostics.
+- An explicit user append clears routing evidence/advisory for the revised
+  request, without replenishing any already-created stage quotas. A new logical
+  turn receives fresh routing counters.
+
+The penalty limits repeated reconnaissance, not the amount of actual required
+implementation or testing. A successful inspection count is a heuristic; it
+does not prove enough context was gathered. For unusual workloads the reduced
+exploration allowance can be too restrictive, and the user can explicitly
+replan or disable routing for a later turn.
+
 The next inference uses the existing mandatory initialization gate, never an advisory-only
-prompt. The terminal prints `[AGENT ROUTING]` with score, threshold, tool counts, intent counts, mixed bonus,
+prompt. The terminal prints `[AGENT ROUTING]` with score, threshold, tool counts, intent counts, bonus, inspection streak bonus, penalty,
 mode and task declaration status. The same breakdown is stored in the task checkpoint under
 `routing`. Weights and thresholds are heuristic starting values, configurable in code.
 
@@ -218,7 +316,10 @@ mode and task declaration status. The same breakdown is stored in the task check
 
 | Signal | Default trigger |
 |---|---|
-| routing_score_threshold | 18 weighted recent routing points (main assistant only) |
+| routing_advised | Advisory emitted at 10 weighted points |
+| inspection_streak_bonus | At least 5 consecutive eligible inspections |
+| late_task_initialization | Forced escalation after an earlier advisory |
+| routing_score_threshold | 20 weighted recent routing points (main assistant only) |
 | mixed_execution_inspection | modification and inspection in recent routing window |
 | round_threshold | 5 model rounds |
 | tool_call_threshold | 8 observed tool results |
@@ -232,7 +333,7 @@ mode and task declaration status. The same breakdown is stored in the task check
 | context_pressure | estimated prompt and response reserve exceed supplied context size |
 | context_capacity_stop | worker estimated input and response reserve exceed per-worker context hint |
 
-Other flags distinguish failed sandbox execution/repository inspection, timeouts, denied approvals, cancellation, truncated outputs, repository scan limits, failed acceptance, user changes, invalid control operations and unverified completion. Historical flags remain available even if a current failure is resolved. The controller deduplicates notices and reduces repeated unchanged calls; progress reports alone do not establish actual successful execution. Thresholds are tunable in code and are not statistically calibrated. Main convergence stop does not override an active swarm's existing drain protocol.
+Other flags distinguish failed sandbox execution/repository inspection, timeouts, denied approvals, cancellation, truncated outputs, repository scan limits, failed acceptance, user changes, invalid control operations and unverified completion. Historical flags remain available even if a current failure is resolved. The controller deduplicates notices and reduces repeated unchanged calls; progress reports alone do not establish actual successful execution. Thresholds are tunable in code and are not statistically calibrated. Main convergence stop is disabled in manual routing mode and does not override an active swarm's existing drain protocol.
 
 The health score is an operational heuristic, not a calibrated probability that the answer is correct. Evidence includes command exit status, changed observations, validation results and tool errors; neither arbitrary output changes nor positive exit status imply semantic correctness.
 
@@ -271,5 +372,20 @@ python -m unittest discover -s tests -p test_task_plan.py -v
 python -m unittest discover -s tests -p test_reasoning_capabilities.py -v
 python -m unittest discover -s tests
 ```
+
+Regression cases should include: 5 consecutive inspections (score 8), 7 consecutive inspections (advisory at 10), interrupted
+streak, overlapping mixed/streak bonuses (no double counting), bonus expiry, advisory
+followed by voluntary initialization, advisory followed by escalation, a single
+batch crossing both gates, failure-only inspection evidence, plan rejection and
+fallback, and manual mode on a complex prompt. Test both switch states using a
+manual budget of 1: adaptive mode may continue beyond one tool round, while
+manual mode must stop after one. Also check the disabled input visually on the
+Electron menu and confirm its saved value returns when routing is switched off.
+
+Removing the global manual cap in adaptive mode does not guarantee termination
+for every sequence of distinct successful lightweight calls; the convergence
+controller detects repeated failure/stagnation, not all forms of wasted work.
+The rolling score and inspection streak are deliberately bounded. Worker
+timeouts, engine limits and user cancellation remain available.
 
 Compare matched tasks before and after: elapsed time, completion quality and test outcomes; number of rounds and tool calls; measured or estimated generated tokens; cached tokens when the server exposes them; convergence stops and failed/partial rates. Reproduce on each enabled engine and model with actual streaming usage. Avoid optimizing only decode tokens/s: repeated prefills, unnecessary tool work and model-load switches can dominate end-to-end latency.

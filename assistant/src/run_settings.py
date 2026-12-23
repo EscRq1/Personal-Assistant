@@ -10,6 +10,7 @@ DEFAULTS = {
     "model": "",
     "thinking_mode": "low",
     "tool_budget": 8,
+    "adaptive_routing": True,
     "web_access": False,
     "memory_access": False,
     "desktop_access": False,

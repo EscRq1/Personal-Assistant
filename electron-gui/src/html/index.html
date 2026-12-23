@@ -96,12 +96,12 @@
 
                     <div class="hm-card">
                         <div class="hm-card-title">Tools</div>
-                        <p class="hm-card-desc">Maximum tool iterations per turn. Off tools can request access for one turn.</p>
+                        <p class="hm-card-desc">Adaptive routing uses backend-managed task limits. When disabled, set your own per-turn tool iteration limit. Off tools can request access for one turn.</p>
 
                         <div class="hm-field">
                             <span class="select-container" style="--snippet:'Set maximum tool iterations'">
                                 <input class="header-menu-input" id="hm-tools"
-                                       aria-label="Maximum tool iterations" type="number" min="0" step="1" value="8">
+                                       aria-label="Maximum tool iterations" type="number" min="0" step="1" value="8" disabled>
                             </span>
                         </div>
                         <div class="hm-field">
@@ -111,6 +111,14 @@
                                 <span class="switch-text">Web search</span>
                             </label>
                         </div>
+                        <div class="hm-field">
+                            <label class="switch tool-toggle">
+                                <input type="checkbox" id="hm-adaptive-routing" checked aria-label="Adaptive routing">
+                                <span class="slider round"></span>
+                                <span class="switch-text">Adaptive routing</span>
+                            </label>
+                        </div>
+                        <p class="hm-card-desc">On: adaptive routing and stage quotas, no manual tool-round cap. Off: ordinary tool execution with your chosen limit.</p>
                         <div class="hm-field">
                             <label class="switch tool-toggle">
                                 <input type="checkbox" id="hm-memory" aria-label="Memory retrieval">

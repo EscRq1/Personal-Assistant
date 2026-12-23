@@ -32,7 +32,7 @@ class AdaptiveControlTests(unittest.TestCase):
             self.assertEqual(AgentControl("Work").decision(effort, enabled=False)["thinking_budget_tokens"], 0)
         c = AgentControl("hello")
         c.begin_round()
-        self.assertEqual(c.decision("high", 8192)["thinking_budget_tokens"], 192)
+        self.assertEqual(c.decision("high", 8192)["thinking_budget_tokens"], 256)
         c = AgentControl("Prove a nontrivial theorem")
         c.begin_round()
         self.assertEqual(c.decision("high", 8192)["thinking_budget_tokens"], 8192)
@@ -55,6 +55,152 @@ class AdaptiveControlTests(unittest.TestCase):
         self.assertEqual(c.failures, 5)
         c.observe("sandbox_exec", "fixed", {}, {"error": "duplicate id"})
         self.assertEqual(c.calls, 6)
+
+    def test_pre_task_routing_receipts(self):
+        c = AgentControl("Inspect repository")
+        read = c.observe("repo_inspect", "read", {}, {})
+        self.assertIn("inspection +1; score: 1/20; remaining routing budget: 19 points", read)
+        compile = c.observe("sandbox_exec", "compile", {"command": "pytest"}, {"exit_code": 1})
+        self.assertIn("test/compile +2; score: 3/20; remaining routing budget: 17 points", compile)
+        edit = c.observe("sandbox_exec", "edit", {"command": "touch file"}, {"exit_code": 0})
+        self.assertIn("modify file +3; mixed bonus +3; score: 9/20; remaining routing budget: 11 points", edit)
+        denied = c.observe("sandbox_exec", "denied", {"command": "touch other"}, {"status": "denied"})
+        self.assertIn("not scored +0; score: 9/20", denied)
+        self.assertIsNone(c.observe("repo_inspect", "read", {}, {}))
+        self.assertEqual(c.routing_snapshot()["score"], 9)
+
+    def test_receipts_account_for_expiry_and_sticky_escalation(self):
+        c = AgentControl("Investigate", thresholds=Thresholds(routing_window=2, routing_score=7))
+        c.observe("repo_inspect", "read", {}, {})
+        edit = c.observe("sandbox_exec", "edit", {"command": "touch a"}, {})
+        self.assertIn("remaining routing budget: 0 points; begin_task required", edit)
+        self.assertTrue(c.initialization_required())
+        neutral = c.observe("web_call", "web", {}, {})
+        self.assertIn("neutral +0; window expiry -1; mixed bonus -3; score: 3/7", neutral)
+        self.assertIn("remaining routing budget: 4 points; begin_task required", neutral)
+        self.assertTrue(c.initialization_required())
+
+    def test_no_pre_task_receipts_for_workers_or_declared_tasks(self):
+        worker = AgentControl("Inspect", worker=True)
+        self.assertIsNone(worker.observe("repo_inspect", "read", {}, {}))
+        c = AgentControl("Inspect")
+        c.control("begin_task", {"objective": "Build", "steps": plan(), "success_criteria": ["works"]})
+        self.assertIsNone(c.observe("sandbox_exec", "edit", {"command": "touch a"}, {}))
+
+    def test_streak_bonus_nonstacking_and_expiry(self):
+        c = AgentControl("Investigate", thresholds=Thresholds(routing_score=100, routing_window=6))
+        for i in range(5):
+            receipt = c.observe("repo_inspect", str(i), {}, {"stdout": str(i)})
+        self.assertIn("inspection streak bonus +3; score: 8/100", receipt)
+        edit = c.observe("sandbox_exec", "edit", {"command": "touch a"}, {})
+        self.assertEqual(c.routing_snapshot()["score"], 11)
+        self.assertEqual(c.routing_snapshot()["bonus"], 3)
+        self.assertNotIn("bonus +3", edit)
+        for i in range(6):
+            c.observe("web_call", f"web{i}", {}, {})
+        self.assertEqual(c.routing_snapshot()["score"], 0)
+        for i in range(4):
+            c.observe("repo_inspect", f"read{i}", {}, {})
+        c.observe("web_call", "break", {}, {})
+        c.observe("repo_inspect", "read-after-break", {}, {})
+        self.assertEqual(c.routing_snapshot()["inspection_streak_bonus"], 0)
+
+    def test_advisory_and_late_initialization_skip_explore(self):
+        c = AgentControl("Investigate")
+        for i in range(7):
+            c.observe("repo_inspect", str(i), {}, {"stdout": str(i)})
+        self.assertIn("call begin_task now", c.routing_advisory())
+        self.assertIsNone(c.routing_advisory())
+        for i in range(4):
+            c.observe("sandbox_exec", f"edit{i}", {"command": f"touch f{i}"}, {})
+        self.assertTrue(c.initialization_required())
+        self.assertEqual(c.routing_penalty, "skip_explore")
+        self.assertIn("no standalone explore stage", c.penalty_notice())
+        schema = c.initialization_tools()[0]["function"]["parameters"]["properties"]["steps"]
+        self.assertEqual(schema["maxItems"], 3)
+        self.assertNotIn("explore", schema["items"]["properties"]["phase"]["enum"])
+        with self.assertRaises(ValueError):
+            c.control("begin_task", {"objective": "Build", "steps": [stage("read", "explore"), *plan()],
+                                     "success_criteria": ["works"]})
+        result = c.initialize_backend("invalid plan")
+        self.assertEqual([s["phase"] for s in result["stages"]], ["implement", "verify", "finalize"])
+        self.assertIn("late_task_initialization", result["flags"])
+
+    def test_late_modification_only_caps_exploration(self):
+        c = AgentControl("Investigate")
+        for i in range(4):
+            c.observe("sandbox_exec", str(i), {"command": f"touch f{i}"}, {})
+        self.assertIsNotNone(c.routing_advisory())
+        for i in range(4, 7):
+            c.observe("sandbox_exec", str(i), {"command": f"touch f{i}"}, {})
+        self.assertEqual(c.routing_penalty, "cap_explore")
+        result = c.initialize_backend("fallback")
+        self.assertEqual(result["stages"][0]["budget"], 5)
+        self.assertEqual(result["stages"][2]["budget"], 10)
+
+    def test_advisory_followed_by_voluntary_task_has_no_penalty(self):
+        c = AgentControl("Investigate")
+        for i in range(7):
+            c.observe("repo_inspect", str(i), {}, {"stdout": str(i)})
+        self.assertIsNotNone(c.routing_advisory())
+        result = c.control("begin_task", {"objective": "Build", "steps": [stage("inspect", "explore", 1), *plan()],
+                                         "success_criteria": ["works"]})
+        self.assertIsNone(c.routing_penalty)
+        self.assertEqual(result["stages"][0]["budget"], 18)
+
+    def test_failed_inspections_do_not_justify_skipping_exploration(self):
+        c = AgentControl("Investigate")
+        for i in range(7):
+            c.observe("repo_inspect", str(i), {}, {"error": "failed"})
+        self.assertEqual(c.routing_snapshot()["score"], 10)
+        self.assertIsNotNone(c.routing_advisory())
+        for i in range(4):
+            c.observe("sandbox_exec", f"edit{i}", {"command": f"touch f{i}"}, {})
+        self.assertTrue(c.initialization_required())
+        self.assertEqual(c.routing_penalty, "cap_explore")
+        self.assertEqual(c.initialize_backend("fallback")["stages"][0]["budget"], 5)
+
+    def test_no_penalty_without_prior_advisory_and_reset(self):
+        c = AgentControl("Investigate")
+        for i in range(7):
+            c.observe("sandbox_exec", str(i), {"command": f"touch f{i}"}, {})
+        self.assertTrue(c.initialization_required())
+        self.assertIsNone(c.routing_advisory())
+        self.assertIsNone(c.routing_penalty)
+        c.revised("New request")
+        self.assertFalse(c.routing_advised)
+        self.assertIsNone(c.routing_penalty)
+        self.assertEqual(c.successful_inspections, 0)
+
+    def test_disabled_routing_blocks_task_controls(self):
+        from agent_control import TASK_TOOLS, obj_schema
+        from model_prompts import main_policy
+        c = AgentControl("Implement the backend, refactor the frontend and fix the graph. "
+                         "Please implement the changes and output a standalone patch. " * 3,
+                         routing_enabled=False)
+        self.assertFalse(c.initialization_required())
+        for i in range(30):
+            c.begin_round()
+            self.assertIsNone(c.observe("sandbox_exec", str(i), {"command": "touch a"}, {"exit_code": 1}))
+        self.assertEqual(c.mode, "lightweight")
+        self.assertEqual(c.routing_snapshot()["score"], 0)
+        self.assertIsNone(c.routing_advisory())
+        self.assertFalse(c.should_stop())
+        self.assertEqual(c.task_tools([*TASK_TOOLS, obj_schema("sandbox_exec", "", {})])[0]["function"]["name"], "sandbox_exec")
+        self.assertEqual(len(c.task_tools(TASK_TOOLS)), 0)
+        self.assertNotIn("begin_task", main_policy(False))
+        with self.assertRaises(ValueError):
+            c.control("begin_task", {"objective": "Build", "steps": plan(), "success_criteria": ["works"]})
+
+    def test_run_setting_default_and_persistence(self):
+        from run_settings import RunSettings
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            self.assertTrue(RunSettings(path).snapshot()["adaptive_routing"])
+            RunSettings(path).update({"adaptive_routing": False, "tool_budget": 19})
+            values = RunSettings(path).snapshot()
+            self.assertFalse(values["adaptive_routing"])
+            self.assertEqual(values["tool_budget"], 19)
 
     def test_distinct_signals(self):
         c = AgentControl("Investigate", thresholds=Thresholds(distinct_paths=2))
@@ -158,7 +304,7 @@ class AdaptiveControlTests(unittest.TestCase):
         self.assertTrue(c.initialization_required())
         self.assertIn("initial_task_route", c.flags)
         c.begin_round()
-        self.assertEqual(c.decision("high", 8192)["thinking_budget_tokens"], 3072)
+        self.assertEqual(c.decision("high", 8192)["thinking_budget_tokens"], 4096)
         self.assertFalse(AgentControl("How would you implement this backend patch?").initialization_required())
         self.assertFalse(AgentControl("What is adaptive inference?").initialization_required())
         self.assertFalse(AgentControl(prompt, worker=True).initialization_required())
@@ -215,13 +361,13 @@ class AdaptiveControlTests(unittest.TestCase):
 
     def test_weighted_routing_mixed_workload(self):
         sequences = [
-            (["modification"] * 6, 6, 18),
-            (["repo_inspect"] * 9, None, 9),
-            (["inspection", "repo_inspect"] * 15, None, 12),
-            (["modification", "repo_inspect", "modification", "inspection", "modification"], None, 16),
-            (["modification", "repo_inspect", "modification", "inspection", "modification", "inspection", "repo_inspect"], 7, 18),
-            (["modification"] * 6 + ["repo_inspect"] * 2, 6, 25),
-            (["verification"] * 9, 9, 18),
+            (["modification"] * 7, 7, 21),
+            (["repo_inspect"] * 9, None, 12),
+            (["inspection", "repo_inspect"] * 15, None, 15),
+            (["modification", "repo_inspect", "modification", "inspection", "modification"], None, 14),
+            (["modification", "repo_inspect", "modification", "inspection", "modification", "inspection", "repo_inspect"], None, 16),
+            (["modification"] * 6 + ["repo_inspect"] * 2, 7, 23),
+            (["verification"] * 10, 10, 20),
             (["verification", "repo_inspect"] * 4, None, 12),
         ]
         for intents, expected_trigger, expected_score in sequences:
@@ -265,12 +411,12 @@ class AdaptiveControlTests(unittest.TestCase):
         c.observe("sandbox_exec", "1", {"command": "touch file"}, {"exit_code": 1})
         c.observe("repo_inspect", "2", {}, {"status": "not_executed"})
         c.observe("repo_inspect", "3", {}, {"exit_code": 0})
-        self.assertEqual(c.routing_snapshot()["score"], 9)
-        self.assertEqual(c.routing_snapshot()["mixed_bonus"], 5)
+        self.assertEqual(c.routing_snapshot()["score"], 7)
+        self.assertEqual(c.routing_snapshot()["mixed_bonus"], 3)
         c.observe("sandbox_exec", "4", {}, {"error": "invalid_arguments"})
         c.observe("sandbox_exec", "5", {}, {"cancelled": True})
         c.observe("sandbox_exec", "6", {}, {"approved": False})
-        self.assertEqual(c.routing_snapshot()["score"], 9)
+        self.assertEqual(c.routing_snapshot()["score"], 7)
         for i in range(3):
             c.observe("web_call", f"web{i}", {}, {"content": str(i)})
         self.assertEqual(c.routing_snapshot()["score"], 0)
@@ -284,7 +430,7 @@ class AdaptiveControlTests(unittest.TestCase):
         c = AgentControl("Try spawning agents to test app capabilities")
         self.assertTrue(c.simple_agent_probe())
         self.assertFalse(c.initialization_required())
-        self.assertEqual(c.decision("high", 8192), {"reasoning_effort": "medium", "thinking_budget_tokens": 1536})
+        self.assertEqual(c.decision("high", 8192), {"reasoning_effort": "high", "thinking_budget_tokens": 2048})
         delegate = obj_schema("delegate_workers", "Delegate", {})
         names = {t["function"]["name"] for t in c.task_tools([*TASK_TOOLS, delegate])}
         self.assertNotIn("begin_task", names)
@@ -298,7 +444,7 @@ class AdaptiveControlTests(unittest.TestCase):
         self.assertEqual(c.routing_snapshot()["score"], 0)
         self.assertEqual(c.mode, "lightweight")
         # A simple probe can still escalate if it turns into sustained real work.
-        for i in range(6):
+        for i in range(7):
             c.observe("sandbox_exec", f"exec{i}", {"command": f"touch file{i}"}, {"exit_code": 0, "stdout": str(i)})
         self.assertTrue(c.initialization_required())
         self.assertEqual([t["function"]["name"] for t in c.task_tools(c.initialization_tools())], ["begin_task"])
@@ -320,18 +466,17 @@ class AdaptiveControlTests(unittest.TestCase):
         self.assertFalse(c.initialization_required())
         self.assertFalse(AgentControl("Spawn agents to implement a complex module").simple_agent_probe())
 
-    def test_tighter_inference_and_compounded_recovery(self):
+    def test_pinned_effort_and_adaptive_recovery_budget(self):
         c = AgentControl("Tell me more about this")
         c.begin_round()
-        self.assertEqual(c.decision("xhigh", -1), {"reasoning_effort": "high", "thinking_budget_tokens": 6144})
-        self.assertEqual(c.decision("medium", 1024), {"reasoning_effort": "medium", "thinking_budget_tokens": 1024})
+        self.assertEqual(c.decision("xhigh", -1), {"reasoning_effort": "xhigh", "thinking_budget_tokens": 2048})
+        self.assertEqual(c.decision("medium", 1024), {"reasoning_effort": "xhigh", "thinking_budget_tokens": 2048})
         c.begin_round()
         c.active_flags.add("repeated_observation")
-        self.assertEqual(c.decision("xhigh", 8192), {"reasoning_effort": "high", "thinking_budget_tokens": 6144})
+        self.assertEqual(c.decision("xhigh", 8192), {"reasoning_effort": "xhigh", "thinking_budget_tokens": 3072})
         c.active_flags.add("stagnation")
         c.consecutive_failures = 3
-        self.assertEqual(c.decision("xhigh", 8192), {"reasoning_effort": "xhigh", "thinking_budget_tokens": 6144})
-        self.assertEqual(c.decision("medium", 1024), {"reasoning_effort": "medium", "thinking_budget_tokens": 1024})
+        self.assertEqual(c.decision("medium", 1024), {"reasoning_effort": "xhigh", "thinking_budget_tokens": 3072})
 
     def test_worker_cannot_change_task_scope(self):
         c = AgentControl("Worker assignment", worker=True)

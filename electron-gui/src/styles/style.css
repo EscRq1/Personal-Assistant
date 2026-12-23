@@ -407,6 +407,12 @@ html, body {
     appearance: none;
 }
 
+#hm-tools:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+    background-color: var(--bg-elev-2);
+}
+
 .header-menu-input[type="number"]::-webkit-inner-spin-button,
 .header-menu-input[type="number"]::-webkit-outer-spin-button {
     -webkit-appearance: none;

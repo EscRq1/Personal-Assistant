@@ -122,6 +122,102 @@ class StageDispatchTests(unittest.TestCase):
         asyncio.run(run())
 
 
+    def test_manual_budget_only_when_routing_disabled(self):
+        async def run(enabled, expected_calls):
+            controller = Controller.__new__(Controller)
+            controller.desktop = MagicMock(enabled=False)
+            controller.assistant_model = "assistant"
+            tc = controller.tool_controller = ToolController.__new__(ToolController)
+            tc.get_available_tools = MagicMock(return_value=[*TASK_TOOLS,
+                obj_schema("sandbox_exec", "run", {"command": {"type": "string"}}, ("command",))])
+            tc.compress_web_batch = lambda results: results
+            ctx = ExecutionContext()
+            ctx.adaptive_routing = enabled
+            ctx.tool_calling_budget = 1
+            payloads, executed = [], []
+
+            async def stream(payload, owner, ctx, accumulated_tools):
+                payloads.append(payload)
+                if payload["tool_choice"] != "none" and len(executed) < 2:
+                    accumulated_tools[0] = {"id": f"call_{len(payloads)}", "type": "function",
+                        "function": {"name": "sandbox_exec", "arguments": json.dumps({"command": f"cat file{len(payloads)}"})}}
+                else:
+                    yield "Final"
+
+            def execute(calls):
+                executed.extend(calls)
+                return [{"tool_call_id": call["id"], "content": json.dumps({"exit_code": 0, "stdout": call["id"]})}
+                        for call in calls]
+
+            controller._stream_llm_with_tools = stream
+            with tempfile.TemporaryDirectory() as tmp, patch.object(assistant_module, "main_journal", return_value=Path(tmp)/"task.json"), \
+                 patch.object(assistant_module, "execute_tool_calls", side_effect=execute), \
+                 patch.object(assistant_module, "prepare_desktop_results", side_effect=lambda results: results), \
+                 patch.object(assistant_module, "append_tool_results", side_effect=lambda messages, results, _: messages.extend({"role": "tool", **r} for r in results)), \
+                 redirect_stdout(io.StringIO()):
+                result = [part async for part in controller.callAssistant("Inspect files", ctx)]
+            self.assertEqual(result, ["Final"])
+            self.assertEqual(len(executed), expected_calls)
+            if enabled:
+                self.assertIn("remaining routing budget: 19 points", str(payloads[-1]["messages"]))
+            else:
+                self.assertEqual(payloads[-1]["tools"], [])
+                self.assertNotIn("begin_task", str(payloads[0]["tools"]))
+                self.assertNotIn("Backend pre-task routing", str(payloads[-1]["messages"]))
+
+        asyncio.run(run(True, 2))
+        asyncio.run(run(False, 1))
+
+    def test_advisory_then_penalized_mandatory_gate(self):
+        async def run():
+            controller = Controller.__new__(Controller)
+            controller.desktop = MagicMock(enabled=False)
+            controller.assistant_model = "assistant"
+            tc = controller.tool_controller = ToolController.__new__(ToolController)
+            tc.get_available_tools = MagicMock(return_value=[*TASK_TOOLS,
+                obj_schema("sandbox_exec", "run", {"command": {"type": "string"}}, ("command",))])
+            tc.compress_web_batch = lambda results: results
+            ctx = ExecutionContext()
+            ctx.tool_calling_budget = 1  # Ignored in adaptive mode.
+            commands = [f"cat f{i}" for i in range(7)] + [f"touch f{i}" for i in range(4)]
+            rounds = 0
+            advisory_observed = False
+
+            async def stream(payload, owner, ctx, accumulated_tools):
+                nonlocal rounds, advisory_observed
+                rounds += 1
+                if rounds == 8:
+                    self.assertIn("Backend routing advisory", str(payload["messages"]))
+                    advisory_observed = True
+                if commands:
+                    accumulated_tools[0] = {"id": f"call_{rounds}", "type": "function",
+                        "function": {"name": "sandbox_exec", "arguments": json.dumps({"command": commands.pop(0)})}}
+                elif rounds == 12:
+                    self.assertEqual([t["function"]["name"] for t in payload["tools"]], ["begin_task"])
+                    self.assertIn("Late initialization penalty", str(payload["messages"]))
+                    self.assertEqual(payload["tools"][0]["function"]["parameters"]["properties"]["steps"]["maxItems"], 3)
+                    yield "Ignored gate"  # Backend fallback must also honor the penalty.
+                elif rounds == 13:
+                    self.assertEqual(ctx.agent_control.routing_penalty, "skip_explore")
+                    self.assertEqual([s["phase"] for s in ctx.agent_control.stages], ["implement", "verify", "finalize"])
+                    accumulated_tools[0] = {"id": "pause", "type": "function",
+                        "function": {"name": "stop_task", "arguments": '{"reason":"Pause test"}'}}
+                else:
+                    self.assertEqual(payload["tool_choice"], "none")
+                    yield "Paused"
+
+            controller._stream_llm_with_tools = stream
+            with tempfile.TemporaryDirectory() as tmp, patch.object(assistant_module, "main_journal", return_value=Path(tmp)/"task.json"), \
+                 patch.object(assistant_module, "execute_tool_calls", side_effect=lambda calls: [{"tool_call_id": c["id"], "content": json.dumps({"exit_code": 0, "stdout": c["id"]})} for c in calls]), \
+                 patch.object(assistant_module, "prepare_desktop_results", side_effect=lambda results: results), \
+                 patch.object(assistant_module, "append_tool_results", side_effect=lambda messages, results, _: messages.extend({"role": "tool", **r} for r in results)), \
+                 redirect_stdout(io.StringIO()):
+                result = [part async for part in controller.callAssistant("Inspect files", ctx)]
+            self.assertTrue(advisory_observed)
+            self.assertEqual(result, ["Paused"])
+            self.assertEqual(ctx.agent_control.task_status, "paused")
+        asyncio.run(run())
+
     def test_backend_fallback_logs_initialization_only_in_bubble(self):
         async def run():
             controller = Controller.__new__(Controller)

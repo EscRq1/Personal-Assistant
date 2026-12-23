@@ -645,7 +645,7 @@ class Controller:
                     else system_prompt,
             })
 
-        messages.append({"role": "system", "content": model_prompts.MAIN_POLICY})
+        messages.append({"role": "system", "content": model_prompts.main_policy(ctx.adaptive_routing)})
 
         if self.desktop.enabled:
             messages.append({"role": "system", "content": DESKTOP_INSTRUCTIONS})
@@ -692,11 +692,11 @@ class Controller:
         # ========================================================
         # AGENT LOOP
         # ========================================================
-        MAX_ITERATIONS = ctx.tool_calling_budget
+        MAX_ITERATIONS = None if ctx.adaptive_routing else ctx.tool_calling_budget
 
         ctx.continuation_messages = messages
         control = ctx.agent_control = AgentControl(prompt, journal=main_journal(), context_id=ctx.chat_id or ctx.sandbox_context_id,
-                                                  event_sink=ctx.task_event)
+                                                  event_sink=ctx.task_event, routing_enabled=ctx.adaptive_routing)
         swarm_snapshot = None
         iteration = 0
         while True:
@@ -711,7 +711,7 @@ class Controller:
             print(
                 f"{Fore.CYAN}"
                 f"[AGENT] generation phase "
-                f"{iteration + 1}/{MAX_ITERATIONS}"
+                f"{iteration + 1}/{MAX_ITERATIONS if MAX_ITERATIONS is not None else 'adaptive'}"
             )
 
             # State for THIS physical model generation.
@@ -745,17 +745,28 @@ class Controller:
                            for m in messages if m.get("role") == "assistant"
                            for c in (m.get("tool_calls") or [])}
             observed_now = False
+            routing_feedback = []
             for m in messages:
                 if m.get("role") == "tool" and m.get("tool_call_id") not in control.seen:
                     observed_now = True
                     fn = calls_by_id.get(m.get("tool_call_id"), {})
-                    control.observe(fn.get("name", m.get("name", "")), m.get("tool_call_id"),
-                                    fn.get("arguments", "{}"), m.get("content"))
-            if observed_now:
+                    receipt = control.observe(fn.get("name", m.get("name", "")), m.get("tool_call_id"),
+                                              fn.get("arguments", "{}"), m.get("content"))
+                    if receipt is not None:
+                        routing_feedback.append(receipt)
+            if routing_feedback:
+                # One receipt per result, in observation order. Append outside
+                # the loop to keep every tool-call/result pair and cached prefix intact.
+                messages.append({"role": "user", "content":
+                    "Backend pre-task routing (rolling points, not tool calls; "
+                    "latest receipt is current):\n" + "\n".join(routing_feedback) +
+                    "\nGlobal tool-round cap: disabled in adaptive mode; routing and stage limits apply."})
+            if observed_now and control.routing_enabled:
                 routing = control.routing_snapshot()
                 print(f"{Fore.CYAN}[AGENT ROUTING] mode={control.mode} "
                       f"score={routing['score']}/{routing['threshold']} "
-                      f"mixed_bonus={routing['mixed_bonus']} recent_counts={routing['recent_tool_counts']} "
+                      f"bonus={routing['bonus']} mixed_bonus={routing['mixed_bonus']} "
+                      f"inspection_streak_bonus={routing['inspection_streak_bonus']} penalty={routing['penalty']} recent_counts={routing['recent_tool_counts']} "
                       f"intents={routing['recent_intent_counts']} "
                       f"lifetime_base={routing['lifetime_base']} counts={routing['tool_counts']} "
                       f"task_declared={control.task_declared}")
@@ -789,13 +800,20 @@ class Controller:
                     swarm_snapshot = key
             else:
                 swarm_snapshot = None
-            if ctx.swarm is None and control.should_stop() and iteration < MAX_ITERATIONS:
+            round_limit_reached = MAX_ITERATIONS is not None and iteration >= MAX_ITERATIONS
+            convergence_stop = ctx.swarm is None and control.should_stop()
+            if convergence_stop:
                 messages.append({"role": "user", "content": "Backend convergence stop: repeated failures or observations with no new evidence. Report partial progress and blockers; do not claim completion."})
-                iteration = MAX_ITERATIONS
             notice = control.notice()
-            if notice and iteration < MAX_ITERATIONS:
+            if notice and not (round_limit_reached or convergence_stop):
                 messages.append({"role": "user", "content": notice})
-            final_only = control.task_status in {"completed", "partial", "paused", "cancelled"} or iteration >= MAX_ITERATIONS
+            final_only = (control.task_status in {"completed", "partial", "paused", "cancelled"}
+                          or round_limit_reached or convergence_stop)
+            if not final_only:
+                advisory = control.routing_advisory()
+                if advisory:
+                    messages.append({"role": "user", "content": advisory})
+                    print(f"{Fore.CYAN}[AGENT ROUTING] advisory issued; begin_task suggested")
             initialize_task = control.initialization_required() and not final_only
             if control.initialization_required() and not initialize_task:
                 # Do not consume extra iterations after the user's limit or convergence stop.
@@ -804,7 +822,7 @@ class Controller:
                 _task_result_log(ctx, {"function": {"name": "begin_task"}}, initialized, source="backend")
                 messages.append({"role": "user", "content": "Backend task state (no further tool budget): " +
                                  json.dumps(initialized, ensure_ascii=False)})
-            if iteration >= MAX_ITERATIONS and control.active_stage():
+            if (round_limit_reached or convergence_stop) and control.active_stage():
                 control.flag("unverified_completion")
                 control.milestone("Global tool-round budget or convergence limit reached", automatic=True, persist=False)
                 control.close_task("paused", "Global tool-round budget or convergence limit reached")
@@ -816,12 +834,16 @@ class Controller:
                 messages.append({"role": "user", "content":
                     "Backend routing decision: this is a structured task. The only permitted action in this round "
                     "is begin_task with objective, remaining steps and success criteria. Reuse existing results; "
-                    "do not repeat completed work or spawn workers solely because the task is structured."})
+                    "do not repeat completed work or spawn workers solely because the task is structured. "
+                    + control.penalty_notice()})
                 available_tools = control.initialization_tools()
                 print(f"{Fore.CYAN}[AGENT] required begin_task initialization; other tools disabled")
             else:
                 available_tools = self.tool_controller.get_available_tools(web_enabled=web_enabled) if not final_only else []
             available_tools = control.task_tools(available_tools)
+            if MAX_ITERATIONS is not None and (observed_now or iteration == 0):
+                messages.append({"role": "user", "content":
+                    f"Backend manual tool-round budget: {max(0, MAX_ITERATIONS - iteration)}/{MAX_ITERATIONS} remaining."})
             control.begin_round()
             inference_messages = control.prepare(messages, available_tools)
             payload = {
@@ -1053,7 +1075,6 @@ class Controller:
                         if ctx.swarm is None:
                             ctx.swarm = LiveSwarm(self, ctx)
                             await asyncio.to_thread(ctx.swarm.start)
-                            MAX_ITERATIONS = max(MAX_ITERATIONS, ctx.swarm.config.orchestrator.max_iterations)
                         result = await asyncio.to_thread(ctx.swarm.command, name, arguments)
                         if ctx.swarm.ended.is_set():
                             ctx.last_swarm_result = ctx.swarm.result
@@ -1074,7 +1095,7 @@ class Controller:
 
 
             if not tool_calls:
-                if control.active_stage() and iteration < MAX_ITERATIONS:
+                if control.active_stage() and not final_only:
                     control.reject_stage_attempt("Model returned no task action")
                     iteration += 1
                     messages.append({"role": "user", "content": "Task still active. Continue current stage or call marked_current_stage_done/stop_task. Do not output final answer yet."})
@@ -1082,7 +1103,7 @@ class Controller:
                 if ctx.swarm is not None:
                     if content_parts:
                         messages.append({"role": "assistant", "content": "".join(content_parts)})
-                    if iteration >= MAX_ITERATIONS:
+                    if final_only:
                         result = await close_swarm(ctx)
                     else:
                         state = await asyncio.to_thread(ctx.swarm.command, "snapshot", {})
@@ -2291,6 +2312,7 @@ class ExecutionContext:
         self.agent_control = None
         self.assistant_thinking_mode = ""
         self.tool_calling_budget = None
+        self.adaptive_routing = True
 
         
 

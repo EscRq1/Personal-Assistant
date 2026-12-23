@@ -1536,12 +1536,14 @@ async def _ask_reserved(request: Request, ctx):
         raise UploadError("Choose a model from the active inference engine.")
     if not isinstance(ctx.assistant_thinking_mode, str) or ctx.assistant_thinking_mode not in {"auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"}:
         raise UploadError("Incorrect thinking mode")
-    if ctx.tool_calling_budget < 0:
+    run_options = settings.snapshot()
+    ctx.adaptive_routing = run_options["adaptive_routing"]
+    if not ctx.adaptive_routing and ctx.tool_calling_budget < 0:
         raise UploadError("Tool iterations must be nonnegative.")
     def enabled(value):
         return value is True or (isinstance(value, str) and value.lower() == "true")
     ctx.web_access = enabled(raw_search)
-    ctx.extended_rag = settings.snapshot()["extended_rag"]
+    ctx.extended_rag = run_options["extended_rag"]
     ctx.memory_access = ctx.extended_rag and enabled(options.get("memory_access", False))
     ctx.desktop_access = enabled(options.get("desktop_access", False))
 

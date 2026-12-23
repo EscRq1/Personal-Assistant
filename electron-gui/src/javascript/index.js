@@ -898,7 +898,7 @@ async function sendMessage() {
         form.append("model", modelSelector.value);
         form.append("memory_access", memoryToggle.checked);
         form.append("desktop_access", desktopToggle.checked);
-        form.append("b-tools", toolBudgetSelector.value);
+        if (!settingsFields.adaptive_routing.checked) form.append("b-tools", toolBudgetSelector.value);
 
         for (const file of generationFiles) {
             form.append("file", file, file.name);
@@ -1829,6 +1829,7 @@ const settingsFields = {
     model: modelSelector,
     thinking_mode: modeSelectorAssistant,
     tool_budget: toolBudgetSelector,
+    adaptive_routing: document.getElementById("hm-adaptive-routing"),
     web_access: toggleInput,
     memory_access: memoryToggle,
     desktop_access: desktopToggle,
@@ -1883,6 +1884,12 @@ function loadEfforts(preferred) {
     return effortLoading;
 }
 
+function syncToolBudgetAvailability() {
+    toolBudgetSelector.disabled = !settingsHydrated || settingsFields.adaptive_routing.checked;
+    toolBudgetSelector.title = settingsFields.adaptive_routing.checked ?
+        "Managed by adaptive routing" : "Maximum tool rounds per turn";
+}
+
 function applySettings(values) {
     for (const [key, field] of Object.entries(settingsFields)) {
         if (key === "model" || key === "thinking_mode" || !(key in values)) continue;
@@ -1890,6 +1897,7 @@ function applySettings(values) {
         else field.value = String(values[key]);
     }
     isSearching = toggleInput.checked;
+    syncToolBudgetAvailability();
 }
 
 async function loadModels(preferred) {
@@ -1919,6 +1927,7 @@ function loadRunSettings() {
             await loadModels(lastSettings.model);
             settingsHydrated = true;
             for (const field of Object.values(settingsFields)) field.disabled = false;
+            syncToolBudgetAvailability();
         } else {
             await settingsChain;
             await loadModels(modelSelector.value);
@@ -1968,7 +1977,10 @@ for (const [key, field] of Object.entries(settingsFields)) {
             });
         });
     } else {
-        field.addEventListener("change", () => updateRunSetting(key, field));
+        field.addEventListener("change", () => {
+            if (key === "adaptive_routing") syncToolBudgetAvailability();
+            updateRunSetting(key, field);
+        });
     }
 }
 headerMenuBtn.addEventListener("click", loadRunSettings);

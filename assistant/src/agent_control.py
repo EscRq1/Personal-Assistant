@@ -94,7 +94,9 @@ TASK_TOOLS = [
 
 @dataclass(frozen=True)
 class Thresholds:
-    routing_score: int = 30
+    routing_score: int = 20
+    routing_advisory_score: int = 10
+    routing_inspection_streak: int = 5
     routing_mixed_bonus: int = 3
     routing_window: int = 12
     rounds: int = 5
@@ -121,9 +123,13 @@ def bounded_list(value):
 
 
 class AgentControl:
-    def __init__(self, objective, *, worker=False, journal=None, thresholds=None, context_id=None, event_sink=None):
+    def __init__(self, objective, *, worker=False, journal=None, thresholds=None, context_id=None, event_sink=None, routing_enabled=True):
         self.id = Path(journal).stem if journal and not worker else uuid.uuid4().hex
         self.worker = worker
+        self.routing_enabled = routing_enabled
+        self.routing_advised = False
+        self.routing_penalty = None
+        self.successful_inspections = 0
         self.event_sink = event_sink
         self.context_id = context_id
         self.observed_paths = set()
@@ -233,6 +239,9 @@ class AgentControl:
         self.routing_counts.clear()
         self.routing_intent_counts.clear()
         self.routing_recent.clear()
+        self.routing_advised = False
+        self.routing_penalty = None
+        self.successful_inspections = 0
         self.active_flags.clear()
         self.consecutive_failures = 0
         self.last_progress_round = self.rounds
@@ -317,16 +326,25 @@ class AgentControl:
         partial = isinstance(nested, list) and any(isinstance(i, dict) and i.get("error") for i in nested)
         failed = bool(d.get("error")) or (type(code) is int and code != 0) or status in {"failed", "error", "timeout"} or bool(d.get("timed_out")) or partial
         failure = failed and not cancelled and not denied
+        # Capture the pre-task state once, before the same scoring operation used
+        # by the routing gate. A batch may cross the threshold partway through.
+        feedback = (self.routing_enabled and not self.worker and not self.task_declared and
+                    self.task_status == "inactive" and
+                    (self.mode == "lightweight" or "auto_escalated" in self.active_flags))
+        routing_before = self.routing_snapshot() if feedback else None
+        intent = None
         # Count actual attempted tool operations, not merely requests rejected by the
         # dispatch gate, approval denials or cancellation. Failed real executions still
         # carry complexity evidence. Meta tools never increase routing score.
         rejected = d.get("error") in ("invalid_arguments", "invalid_control_arguments",
                                      "task_control_failed", "unknown_tool") if isinstance(d.get("error"), str) else False
-        if name not in META and not cancelled and not denied and not rejected:
+        if self.routing_enabled and name not in META and not cancelled and not denied and not rejected:
             intent = routing_intent(name, args)
             self.routing_recent.append((name, intent))
             self.routing_counts[name] += 1
             self.routing_intent_counts[intent] += 1
+            if feedback and intent == "inspection" and not failure:
+                self.successful_inspections += 1
         if name not in META:
             for key in ("path", "paths", "file", "files"):
                 paths = args.get(key, [])
@@ -391,6 +409,32 @@ class AgentControl:
                                   "round": self.rounds, "revision": self.revision, "stage_id": args.get("stage_id")}
         self.evaluate()
         self.checkpoint()
+        if feedback:
+            return self.routing_feedback(name, intent, routing_before)
+
+    def routing_feedback(self, name, intent, before):
+        """An observation-time receipt, not a separate routing decision."""
+        after = self.routing_snapshot()
+        weight = ROUTING_WEIGHTS.get(intent, 0)
+        label = {"verification": "test/compile", "modification": "modify file",
+                 "unknown": "unclassified"}.get(intent, intent or "not scored")
+        fields = [f"{name}: {label} +{weight}"]
+        expired = before["base"] + weight - after["base"]
+        if expired:
+            fields.append(f"window expiry -{expired}")
+        bonus = after["bonus"] - before["bonus"]
+        if bonus:
+            source = after if bonus > 0 else before
+            kind = "inspection streak" if source["inspection_streak_bonus"] and not source["mixed_bonus"] else "mixed"
+            fields.append(f"{kind} bonus {bonus:+d}")
+        remaining = max(0, after["threshold"] - after["score"])
+        fields.append(f"score: {after['score']}/{after['threshold']}")
+        fields.append(f"remaining routing budget: {remaining} points")
+        if self.initialization_required():
+            fields.append("begin_task required")
+            if self.routing_penalty:
+                fields.append("late initialization penalty active")
+        return "; ".join(fields)
 
     def evaluate(self):
         t = self.thresholds
@@ -410,11 +454,19 @@ class AgentControl:
             self.flag("mixed_execution_inspection")
         else:
             self.active_flags.discard("mixed_execution_inspection")
-        if self.mode == "lightweight" and not self.worker and routing["score"] >= t.routing_score:
+        if routing["inspection_streak_bonus"]:
+            self.flag("inspection_streak_bonus")
+        else:
+            self.active_flags.discard("inspection_streak_bonus")
+        if self.routing_enabled and self.mode == "lightweight" and not self.worker and routing["score"] >= t.routing_score:
+            if self.routing_advised:
+                self.routing_penalty = ("skip_explore" if self.successful_inspections >= t.routing_inspection_streak
+                                        else "cap_explore")
+                self.flag("late_task_initialization")
             self.mode, self.phase = "structured", "plan"
             self.flag("routing_score_threshold")
             self.flag("auto_escalated")
-            self.events.append({"round": self.rounds, "signal": "weighted_routing", **routing})
+            self.events.append({"round": self.rounds, "signal": "weighted_routing", **self.routing_snapshot()})
 
     def routing_snapshot(self):
         recent_counts = Counter(name for name, _ in self.routing_recent)
@@ -422,13 +474,50 @@ class AgentControl:
         base = sum(ROUTING_WEIGHTS.get(intent, 0) * count for intent, count in recent_intents.items())
         lifetime_base = sum(ROUTING_WEIGHTS.get(intent, 0) * count for intent, count in self.routing_intent_counts.items())
         mixed = bool(recent_intents["inspection"] and recent_intents["modification"])
-        bonus = self.thresholds.routing_mixed_bonus if mixed else 0
-        return {"score": base + bonus, "base": base, "mixed_bonus": bonus,
+        mixed_bonus = self.thresholds.routing_mixed_bonus if mixed else 0
+        streak = longest = 0
+        for _, intent in self.routing_recent:
+            streak = streak + 1 if intent == "inspection" else 0
+            longest = max(longest, streak)
+        streak_bonus = self.thresholds.routing_mixed_bonus if longest >= self.thresholds.routing_inspection_streak else 0
+        # Alternative signals for the same complexity bonus, not additive.
+        bonus = max(mixed_bonus, streak_bonus)
+        return {"enabled": self.routing_enabled, "score": base + bonus, "base": base,
+                "bonus": bonus, "mixed_bonus": mixed_bonus, "inspection_streak_bonus": streak_bonus,
+                "longest_inspection_streak": longest, "advised": self.routing_advised,
+                "advisory_threshold": self.thresholds.routing_advisory_score,
+                "penalty": self.routing_penalty, "successful_inspections": self.successful_inspections,
                 "lifetime_base": lifetime_base, "threshold": self.thresholds.routing_score,
                 "tool_counts": dict(self.routing_counts), "recent_tool_counts": dict(recent_counts),
                 "intent_counts": dict(self.routing_intent_counts), "recent_intent_counts": dict(recent_intents),
                 "recent_window": self.thresholds.routing_window,
                 "recent_tools": [name for name, _ in self.routing_recent]}
+
+    def routing_advisory(self):
+        """Issue once, only when the model actually has a chance to choose."""
+        if (not self.routing_enabled or self.worker or self.mode != "lightweight"
+                or self.task_declared or self.routing_advised
+                or self.routing_snapshot()["score"] < self.thresholds.routing_advisory_score):
+            return None
+        self.routing_advised = True
+        self.flag("routing_advised")
+        self.checkpoint()
+        return ("Backend routing advisory: complexity reached the advisory threshold. "
+                "If substantial work remains, call begin_task now with remaining stages; "
+                "if ready, answer normally. Continuing until mandatory escalation will "
+                "restrict exploration: after five successful inspections, no standalone "
+                "exploration stage and at most three remaining stages; otherwise exploration "
+                "is capped at five calls. Keep implementation, verification and delivery where needed.")
+
+    def penalty_notice(self):
+        if self.routing_penalty == "skip_explore":
+            return ("Late initialization penalty: substantial inspection already performed. "
+                    "Use 2–3 remaining stages, no standalone explore stage. "
+                    "Reuse existing evidence; bounded ancillary inspection remains available.")
+        if self.routing_penalty == "cap_explore":
+            return ("Late initialization penalty: any exploration stage is capped at five tool calls. "
+                    "Reuse existing evidence; do not skip necessary verification.")
+        return ""
 
     def simple_agent_probe(self):
         """Narrow, cheap recognition of explicit capability smoke tests, not a classifier."""
@@ -443,7 +532,7 @@ class AgentControl:
 
     def route_initial(self):
         """Only unmistakable large patch deliverables route before runtime evidence."""
-        if self.worker or self.task_declared or self.mode == "structured":
+        if not self.routing_enabled or self.worker or self.task_declared or self.mode == "structured":
             return
         prompt = self.objective.lower()
         # Questions and ordinary small patches should remain normal tool flows.
@@ -457,7 +546,7 @@ class AgentControl:
             self.flag("initial_task_route")
 
     def initialization_required(self):
-        return not self.worker and self.mode == "structured" and not self.task_declared
+        return self.routing_enabled and not self.worker and self.mode == "structured" and not self.task_declared
 
     def initialization_tools(self):
         """A single portable schema, not an engine-specific forced-tool API."""
@@ -468,6 +557,13 @@ class AgentControl:
             "Record only remaining steps and explicit success criteria; do not restart work."
         )
         schema["function"]["parameters"]["required"] = ["objective", "steps", "success_criteria"]
+        if self.routing_penalty:
+            schema["function"]["description"] += " " + self.penalty_notice()
+        if self.routing_penalty == "skip_explore":
+            steps = schema["function"]["parameters"]["properties"]["steps"]
+            steps["maxItems"] = 3
+            phases = steps["items"]["properties"]["phase"]["enum"]
+            phases.remove("explore")
         return [schema]
 
     def initialize_from_model(self, calls):
@@ -489,13 +585,16 @@ class AgentControl:
         """Bounded fallback: never let an ignored gate cause a second planning round."""
         if not self.initialization_required():
             raise ValueError("No pending task initialization")
-        result = self.control("begin_task", {
-            "objective": self.objective.strip() or "Complete the current user request",
-            "steps": [
+        steps = [
                 {"id": "inspect", "title": "Review only remaining requirements and evidence", "phase": "explore", "priority": 1},
                 {"id": "implement", "title": "Carry out remaining authorized work", "phase": "implement", "priority": 0},
                 {"id": "verify", "title": "Verify results and resolve defects", "phase": "verify", "priority": 2},
-                {"id": "deliver", "title": "Deliver requested output", "phase": "finalize", "priority": 3}],
+                {"id": "deliver", "title": "Deliver requested output", "phase": "finalize", "priority": 3}]
+        if self.routing_penalty == "skip_explore":
+            steps = steps[1:]
+        result = self.control("begin_task", {
+            "objective": self.objective.strip() or "Complete the current user request",
+            "steps": steps,
             "success_criteria": ["Satisfy the latest user request; report any unverified or unfinished requirements"],
         })
         self.task_origin = "backend"
@@ -517,6 +616,8 @@ class AgentControl:
         return calls
 
     def should_stop(self):
+        if not self.routing_enabled and not self.worker:
+            return False
         if (self.calls and self.rounds - self.last_progress_round >= self.thresholds.stop_no_progress
                 and self.active_flags & {"repeated_observation", "consecutive_failures"}):
             self.flag("convergence_stop")
@@ -683,13 +784,15 @@ class AgentControl:
                 "acceptance": self.acceptance, "completion": self.completion,
                 "findings": self.findings, "resumed_from": self.resumed_from,
                 "milestones": [{k: v for k, v in m.items() if k not in {"stage", "evidence_ids"}} for m in self.milestones[-3:]],
-                "plan_update_allowed": self.plan_update_allowed, "flags": sorted(self.active_flags)}
+                "plan_update_allowed": self.plan_update_allowed, "routing_penalty": self.routing_penalty, "flags": sorted(self.active_flags)}
 
     def task_tools(self, tools):
+        if not self.routing_enabled and not self.worker:
+            return [t for t in tools if t["function"]["name"] not in CONTROL_NAMES]
         stage = self.active_stage()
         if not stage:
             allowed = {"begin_task", "resume_task"}
-            if self.simple_agent_probe() and not self.initialization_required():
+            if self.simple_agent_probe() and not self.initialization_required() and not self.routing_advised:
                 allowed.discard("begin_task")
             return [t for t in tools if t["function"]["name"] not in CONTROL_NAMES - allowed]
         tools = [t for t in tools if t["function"]["name"] not in
@@ -830,14 +933,14 @@ class AgentControl:
         self.emit_task_event("task_status", status, reason)
 
     def control(self, name, args, *, cancellation_approved=False):
-        if self.worker or not isinstance(args, dict) or name not in CONTROL_NAMES:
+        if not self.routing_enabled or self.worker or not isinstance(args, dict) or name not in CONTROL_NAMES:
             raise ValueError("Invalid main task control")
         schemas = {t["function"]["name"]: t["function"]["parameters"] for t in TASK_TOOLS}
         schema = schemas[name]
         if set(args) - set(schema["properties"]) or set(schema["required"]) - set(args):
             raise ValueError("Missing or unknown task control arguments")
         if name == "begin_task":
-            if self.simple_agent_probe() and not self.initialization_required():
+            if self.simple_agent_probe() and not self.initialization_required() and not self.routing_advised:
                 raise ValueError("Routine agent capability probe: use normal tools without task initialization")
             if self.task_declared:
                 raise ValueError("Task already started; no budget reset")
@@ -846,6 +949,13 @@ class AgentControl:
             if not objective or not any(criteria):
                 raise ValueError("Objective and success criteria required")
             stages = make_stages(args["steps"])
+            if self.routing_penalty == "skip_explore":
+                if len(stages) > 3 or any(s["phase"] == "explore" for s in stages):
+                    raise ValueError(self.penalty_notice())
+            elif self.routing_penalty == "cap_explore":
+                for stage in stages:
+                    if stage["phase"] == "explore":
+                        stage["budget"] = min(stage["budget"], 5)
             checks = validate_checks(args.get("acceptance", []))
             self.objective, self.criteria, self.stages, self.acceptance = objective, criteria, stages, list(checks)
             self.stage_index = 0
