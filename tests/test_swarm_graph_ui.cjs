@@ -121,11 +121,72 @@ const pendingTelemetry = { tools: telemetry.tools, messages: [telemetry.messages
 graph.update(stage("sandbox_exec", 3, {}, pendingTelemetry));
 flush();
 assert.strictEqual(root.queryAll(".pending").filter(node => node.classList.contains("swarm-edge")).length, 1, "unanswered question gets pending edge");
-assert(root.textContent.includes("Q1 pending"), "pending edge has meaningful label");
+assert.strictEqual(root.queryAll(".swarm-edge-label").length, 0, "edge text labels are removed");
 const pendingEdge = root.queryAll(".pending").find(node => node.classList.contains("swarm-edge"));
+assert(pendingEdge.getAttribute("aria-label").includes("Question #1"), "pending edge remains accessible without a label");
 pendingEdge.click();
 assert(root.query(".swarm-edge-inspector").textContent.includes("agent1 → agent2"), "edge inspector shows endpoints");
 assert(root.query(".swarm-edge-inspector").textContent.includes("Can you inspect the parser?"), "edge inspector shows real preview");
+
+// A reply replaces the question edge, and its inspector retains both messages.
+graph.update(stage("generating", 4));
+flush();
+assert.strictEqual(root.queryAll(".pending").filter(node => node.classList.contains("swarm-edge")).length, 0,
+    "answered question edge is removed");
+const replyEdge = root.queryAll(".reply").find(node => node.classList.contains("swarm-edge"));
+assert(replyEdge, "answered conversation has one reply edge");
+replyEdge.click();
+const replyInspector = root.query(".swarm-edge-inspector").textContent;
+assert(replyInspector.includes("Can you inspect the parser?"), "reply inspector includes initial question");
+assert(replyInspector.includes("Checking now"), "reply inspector includes worker reply");
+assert(replyInspector.includes("Question #1") && replyInspector.includes("Reply #2"),
+    "reply inspector identifies both messages");
+
+// Simultaneous questions between the same workers get separate curved lanes.
+const simultaneousTelemetry = {
+    tools: telemetry.tools,
+    messages: [
+        { id: 10, from: "agent1", to: "agent2", text: "First question", delivery: "presented" },
+        { id: 11, from: "agent1", to: "agent2", text: "Simultaneous question", delivery: "queued" }
+    ]
+};
+graph.update(stage("generating", 5, {}, simultaneousTelemetry));
+flush();
+const simultaneousEdges = root.queryAll(".pending").filter(node => node.classList.contains("swarm-edge"));
+assert.strictEqual(simultaneousEdges.length, 2, "simultaneous questions have separate edges");
+assert.notStrictEqual(simultaneousEdges[0].getAttribute("d"), simultaneousEdges[1].getAttribute("d"),
+    "simultaneous questions use different paths");
+simultaneousEdges[1].click();
+assert(root.query(".swarm-edge-inspector").textContent.includes("Simultaneous question"),
+    "each nearby question edge opens its own question");
+
+// Orchestrator actions have action-specific colors and worker reports are yellow.
+const actionTelemetry = {
+    tools: [
+        { key: "orchestrator:inspect", id: "inspect", actor: "orchestrator", name: "inspect_worker",
+          arguments: '{"task_id":"agent1"}', status: "completed" },
+        { key: "orchestrator:collect", id: "collect", actor: "orchestrator", name: "collect_worker",
+          arguments: '{"task_id":"agent2","action":"integrate"}', status: "completed" },
+        { key: "orchestrator:resume", id: "resume", actor: "orchestrator", name: "delegate_worker",
+          arguments: '{"worker_id":"worker1","assignment":{"task":"Continue","iterations":2,"resume_from":{"batch_id":"0123456789abcdef0123456789abcdef","agent_id":"agent1"}}}',
+          result: '{"accepted":[{"task_id":"agent3","worker_id":"worker1"}]}', status: "running" },
+        { key: "orchestrator:cancel", id: "cancel", actor: "orchestrator", name: "interrupt_worker",
+          arguments: '{"task_id":"agent2","reason":"Stop"}', status: "completed" },
+        { key: "agent1:progress", id: "progress", actor: "agent1", name: "report_progress",
+          arguments: '{"summary":"Blocked on parser"}', status: "completed" }
+    ],
+    messages: []
+};
+graph.update(stage("generating", 6, {}, actionTelemetry));
+flush();
+assert(root.queryAll(".control").some(node => node.classList.contains("swarm-edge") && node.classList.contains("blue")),
+    "inspection and collection edges are blue");
+assert(root.queryAll(".control").some(node => node.classList.contains("swarm-edge") && node.classList.contains("green")),
+    "resume edges are green");
+assert(root.queryAll(".control").some(node => node.classList.contains("swarm-edge") && node.classList.contains("red")),
+    "cancellation edges are red");
+assert.strictEqual(root.queryAll(".status").filter(node => node.classList.contains("swarm-edge") && node.classList.contains("yellow")).length, 1,
+    "worker status report gets a yellow edge");
 
 // Three workers expose the bottom-pair case where an inward arc crosses the orchestrator.
 const threeWorkerTelemetry = {

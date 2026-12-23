@@ -247,12 +247,6 @@
             for (const message of telemetry.messages) byKey.set(messageKey(message), message);
             return [...byKey.values()];
         }
-        function unansweredQuestions() {
-            const messages = currentMessages();
-            const answered = new Set(messages.filter(item => item.replyTo).map(item => item.replyTo));
-            return messages.filter(item => !item.replyTo && !answered.has(item.id));
-        }
-
         function layout(width, height) {
             const workers = [...agents.values()].filter(agent => agent.kind === "worker")
                 .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
@@ -317,7 +311,7 @@
             }
             return false;
         }
-        function peerEdgeBend(from, to, orchestrator, requestedBend) {
+        function peerEdgeBend(from, to, orchestrator, lane = 0) {
             const dx = to.x - from.x;
             const dy = to.y - from.y;
             const length = Math.max(1, Math.hypot(dx, dy));
@@ -326,8 +320,11 @@
             const mx = (from.x + to.x) / 2;
             const my = (from.y + to.y) / 2;
             const away = nx * (mx - orchestrator.x) + ny * (my - orchestrator.y);
+            // Reverse directions use opposite signs to stay on the same
+            // geometric side; increasing lane magnitudes prevent overlap.
             const direction = away < 0 ? -1 : 1;
-            let magnitude = Math.max(42, Math.abs(requestedBend));
+            let magnitude = 48;
+            let safeMagnitude = null;
             for (let attempt = 0; attempt < 12; attempt += 1) {
                 const bend = direction * magnitude;
                 const control = edgeControl(from, to, bend);
@@ -336,26 +333,105 @@
                     end: borderPoint(to, control, to)
                 };
                 const pathControl = edgeControl(points.start, points.end, bend);
-                if (!curveCrossesNode(points.start, pathControl, points.end, orchestrator)) return bend;
-                magnitude *= 1.5;
+                if (!curveCrossesNode(points.start, pathControl, points.end, orchestrator)) {
+                    safeMagnitude = magnitude;
+                    break;
+                }
+                magnitude += 30;
             }
-            return direction * magnitude;
+            // Find one curve that clears the orchestrator, then offset each
+            // conversation from it. Otherwise two lanes can converge on the
+            // same first safe magnitude and become indistinguishable.
+            const base = safeMagnitude === null ? magnitude : safeMagnitude;
+            return direction * (base + Math.max(0, lane) * 30);
         }
-        function controlActivity(workerName) {
-            let latest = null;
+
+        const CONTROL_ACTIONS = {
+            inspect_worker: "inspect", review_worker: "inspect",
+            collect_worker: "collect", collect_workers: "collect",
+            interrupt_worker: "cancel", cancel_task: "cancel",
+            resume_task: "resume", resume_worker: "resume"
+        };
+        const CONTROL_COLORS = {
+            inspect: "blue", collect: "blue", resume: "green", cancel: "red"
+        };
+
+        function controlTargets(activity) {
+            const args = activity.args || {};
+            const ids = [args.task_id, ...(Array.isArray(args.task_ids) ? args.task_ids : [])]
+                .filter(Boolean).map(String);
+            const assignment = args.assignment || {};
+            const assignments = Array.isArray(args.assignments) ? args.assignments : [assignment];
+            for (const item of assignments) {
+                if (!item || typeof item !== "object") continue;
+                if (item.task_id) ids.push(String(item.task_id));
+                if (item.id) ids.push(String(item.id));
+                if (item.worker_id) ids.push(String(item.worker_id));
+                if (item.resume_from && item.resume_from.agent_id) {
+                    ids.push(String(item.resume_from.agent_id));
+                }
+            }
+            if (args.worker_id) ids.push(String(args.worker_id));
+            if (args.resume_from && args.resume_from.agent_id) {
+                ids.push(String(args.resume_from.agent_id));
+            }
+            // Dispatch arguments contain slot IDs, not the agent IDs created
+            // by the scheduler. The completed tool result contains the mapping.
+            if (activity.result) {
+                let result = activity.result;
+                if (typeof result === "string") {
+                    try { result = JSON.parse(result); } catch (_) { result = null; }
+                }
+                const accepted = result && Array.isArray(result.accepted) ? result.accepted : [];
+                for (const item of accepted) {
+                    if (!item || typeof item !== "object") continue;
+                    if (item.task_id) ids.push(String(item.task_id));
+                    if (item.id) ids.push(String(item.id));
+                }
+            }
+            return [...new Set(ids)];
+        }
+
+        function isCancelActivity(activity) {
+            if (activity.name === "interrupt_worker" || activity.name === "cancel_task") return true;
+            if (activity.name !== "review_worker") return false;
+            try {
+                const args = typeof activity.args === "string" ? JSON.parse(activity.args) : activity.args;
+                return Boolean(args && args.decision === "interrupt");
+            } catch (_) { return false; }
+        }
+
+        function isResumeActivity(activity) {
+            if (activity.name === "resume_task" || activity.name === "resume_worker") return true;
+            if (activity.name !== "delegate_worker" && activity.name !== "delegate_workers") return false;
+            const args = activity.args || {};
+            const assignments = Array.isArray(args.assignments) ? args.assignments :
+                [args.assignment || {}];
+            return Boolean(args.resume_from || args.source_task ||
+                assignments.some(item => item && (item.resume_from || item.source_task)));
+        }
+
+        function controlActivities(workerName) {
+            const activities = [];
             for (const tool of telemetry.tools) {
                 if (tool.actor !== "orchestrator") continue;
                 let args = {};
                 try { args = JSON.parse(tool.arguments || "{}"); } catch (_) { /* Keep malformed telemetry harmless. */ }
-                const ids = [args.task_id, ...(Array.isArray(args.task_ids) ? args.task_ids : [])].filter(Boolean).map(String);
-                const assignment = args.assignment || {};
-                if (assignment.task_id) ids.push(String(assignment.task_id));
-                const assignments = Array.isArray(args.assignments) ? args.assignments : [];
-                for (const assignment of assignments) {
-                    if (assignment && assignment.task_id) ids.push(String(assignment.task_id));
-                }
-                if (!ids.includes(workerName)) continue;
-                latest = { ...tool, args, ids };
+                if (!args || typeof args !== "object" || Array.isArray(args)) args = {};
+                const activity = { ...tool, args };
+                activity.targets = controlTargets(activity);
+                if (activity.targets.includes(workerName)) activities.push(activity);
+            }
+            return activities;
+        }
+
+        function workerStatusActivity(workerName) {
+            let latest = null;
+            for (const tool of telemetry.tools) {
+                if (tool.actor !== workerName) continue;
+                const name = tool.name;
+                if (name !== "report_progress") continue;
+                latest = { ...tool, args: {} };
             }
             return latest;
         }
@@ -368,15 +444,23 @@
             inspector.appendChild(html("strong", "swarm-inspector-title",
                 `${connection.from} → ${connection.to}`));
             inspector.appendChild(html("p", "swarm-inspector-copy", connection.description));
-            if (connection.detail) inspector.appendChild(html("p", "swarm-inspector-detail", connection.detail));
+            if (connection.question && connection.reply) {
+                inspector.appendChild(html("p", "swarm-inspector-question",
+                    `Question #${connection.question.id}: ${connection.question.text || "No message preview"}`));
+                inspector.appendChild(html("p", "swarm-inspector-detail",
+                    `Reply #${connection.reply.id}: ${connection.reply.text || "No message preview"}`));
+            } else if (connection.detail) {
+                inspector.appendChild(html("p", "swarm-inspector-detail", connection.detail));
+            }
         }
 
-        function makeEdge(connection, from, to, bend = 0) {
+        function makeEdge(connection, from, to, lane = 0, actionLane = 0) {
             const selected = selectedConnectionKey !== null && connection.key === selectedConnectionKey;
             if (selected) selectedEdge = connection;
-            if (connection.kind !== "control") {
-                bend = peerEdgeBend(from, to, agents.get("orchestrator"), bend);
-            }
+            let bend = 0;
+            if (connection.kind === "status") bend = 42 + actionLane * 24;
+            else if (connection.kind === "control") bend = 24 + actionLane * 24;
+            else bend = peerEdgeBend(from, to, agents.get("orchestrator"), lane);
             const control = edgeControl(from, to, bend);
             // Clip against the curve tangent, not merely the center-to-center ray.
             const points = {
@@ -386,41 +470,33 @@
             const d = edgePath(points.start, points.end, bend);
             const path = svg("path", {
                 d,
-                class: `swarm-edge ${connection.kind}${connection.active ? " active" : ""}${selected ? " selected" : ""}`,
+                class: `swarm-edge ${connection.kind}${connection.color ? ` ${connection.color}` : ""}${connection.active ? " active" : ""}${selected ? " selected" : ""}`,
                 role: "button", tabindex: "0",
                 "aria-label": `${connection.from} to ${connection.to}: ${connection.description}`
-            });
-            // A 3px transparent stroke adds at least 0.5px around the visible edge.
-            const hitPath = svg("path", {
-                d, class: "swarm-edge-hit", "aria-hidden": "true", tabindex: "-1"
             });
             const title = svg("title");
             title.textContent = `${connection.from} → ${connection.to}: ${connection.description}`;
             path.appendChild(title);
+            // Keep a wide, transparent hit target above the visible stroke. This
+            // makes thin curves easy to click without adding visible labels.
+            const hitPath = svg("path", {
+                d, class: "swarm-edge-hit", "aria-hidden": "true", tabindex: "-1"
+            });
             const activate = () => selectConnection(connection);
             for (const target of [path, hitPath]) {
                 target.addEventListener("click", activate);
                 target.addEventListener("keydown", event => {
-                if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    activate();
-                }
+                    if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        activate();
+                    }
                 });
             }
             const group = svg("g", { class: "swarm-edge-group" });
-            group.append(hitPath, path);
-            if (connection.label) {
-                const label = svg("text", {
-                    x: (points.start.x + points.end.x) / 2,
-                    y: (points.start.y + points.end.y) / 2 - 7,
-                    class: "swarm-edge-label", "text-anchor": "middle"
-                });
-                label.textContent = connection.label;
-                group.appendChild(label);
-            }
+            group.append(path, hitPath);
             if (connection.kind !== "control") {
                 const marker = svg("path", {
-                    d: "M -7 -4 L 0 0 L -7 4", class: "swarm-edge-arrow",
+                    d: "M -7 -4 L 0 0 L -7 4", class: "swarm-edge-arrow", "pointer-events": "none",
                     transform: `translate(${points.end.x} ${points.end.y}) rotate(${Math.atan2(
                         points.end.y - control.y, points.end.x - control.x) * 180 / Math.PI})`
                 });
@@ -433,53 +509,80 @@
             const orchestrator = agents.get("orchestrator");
             for (const agent of agents.values()) {
                 if (agent.kind !== "worker") continue;
-                const activity = controlActivity(agent.name);
-                const action = activity ? activity.name.replaceAll("_", " ") : "Control path";
-                const connection = {
-                    key: `control:orchestrator:${agent.name}`,
-                    kind: "control", from: "orchestrator", to: agent.name,
-                    label: activity ? action : "",
-                    active: Boolean(activity && activity.status === "running"),
-                    description: activity ? `${action} · ${phaseLabel(agent.phase)}` : `Control path · ${phaseLabel(agent.phase)}`,
-                    detail: activity ? `${activity.status} · ${agent.used}/${agent.allocated} rounds` :
-                        `${statusLabel(agent.status)} · ${agent.used}/${agent.allocated} rounds`
-                };
-                makeEdge(connection, orchestrator, agent);
+                const activities = controlActivities(agent.name);
+                const status = workerStatusActivity(agent.name);
+                // A status report is a separate, yellow path back to the
+                // orchestrator. Control actions remain directed outward.
+                if (status) {
+                    const connection = {
+                        key: `status:${status.key}:${agent.name}`,
+                        kind: "status", color: "yellow", from: agent.name, to: "orchestrator",
+                        active: status.status === "running",
+                        description: `Worker status report · ${status.name.replaceAll("_", " ")}`,
+                        detail: `${status.status} · ${agent.used}/${agent.allocated} rounds`
+                    };
+                    makeEdge(connection, agent, orchestrator, 0, 0);
+                }
+                // Keep every action selectable instead of letting a later
+                // collection or inspection hide an earlier control action.
+                const shownActivities = activities.length ? activities : [null];
+                let actionLane = 0;
+                for (const activity of shownActivities) {
+                    const action = activity ? activity.name.replaceAll("_", " ") : "Control path";
+                    const category = activity && isCancelActivity(activity) ? "cancel" :
+                        activity && isResumeActivity(activity) ? "resume" :
+                        activity ? CONTROL_ACTIONS[activity.name] || "control" : "control";
+                    const color = CONTROL_COLORS[category] || "blue";
+                    const connection = {
+                        key: activity ? `control:${activity.key}:${agent.name}` : `control:idle:${agent.name}`,
+                        kind: "control", color, from: "orchestrator", to: agent.name,
+                        active: Boolean(activity && activity.status === "running"),
+                        description: activity ? `${action} · ${phaseLabel(agent.phase)}` :
+                            `Control path · ${phaseLabel(agent.phase)}`,
+                        detail: activity ? `${activity.status} · ${agent.used}/${agent.allocated} rounds` :
+                            `${statusLabel(agent.status)} · ${agent.used}/${agent.allocated} rounds`
+                    };
+                    makeEdge(connection, orchestrator, agent, 0, actionLane);
+                    actionLane += 1;
+                }
             }
+
             const messages = currentMessages();
-            const questions = unansweredQuestions();
-            const pending = new Set(questions.filter(item => item.delivery !== "undelivered").map(messageKey));
-            const undelivered = new Set(questions.filter(item => item.delivery === "undelivered").map(messageKey));
-            const groups = new Map();
+            const byId = new Map(messages.map(message => [message.id, message]));
+            const repliesByQuestion = new Map();
             for (const message of messages) {
-                const key = `${message.from}:${message.to}`;
-                if (!groups.has(key)) groups.set(key, []);
-                groups.get(key).push(message);
+                if (message.replyTo && byId.has(message.replyTo)) {
+                    repliesByQuestion.set(message.replyTo, message);
+                }
             }
-            let pairIndex = 0;
-            for (const pair of groups.values()) {
-                const from = agents.get(pair[0].from);
-                const to = agents.get(pair[0].to);
+            // Each unanswered question gets its own edge. Once answered, its
+            // question edge disappears and the reply takes its conversation slot.
+            const conversations = messages.filter(message => !message.replyTo).map(question => ({
+                question,
+                reply: repliesByQuestion.get(question.id) || null
+            }));
+            const pairLanes = new Map();
+            for (const conversation of conversations) {
+                const { question, reply } = conversation;
+                const from = agents.get(question.from);
+                const to = agents.get(question.to);
                 if (!from || !to) continue;
-                const pendingMessage = pair.find(message => pending.has(messageKey(message)));
-                const failedMessage = pair.find(message => undelivered.has(messageKey(message)));
-                const latest = pair[pair.length - 1];
-                const isReply = Boolean(latest.replyTo);
-                const kind = pendingMessage ? "pending" : failedMessage ? "undelivered" :
-                    isReply ? "reply" : "delivered";
-                const question = pendingMessage || failedMessage || latest;
+                const pairKey = [question.from, question.to].sort().join(":");
+                const lane = pairLanes.get(pairKey) || 0;
+                pairLanes.set(pairKey, lane + 1);
+                const shown = reply || question;
+                const isReply = Boolean(reply);
+                const kind = isReply ? "reply" : question.delivery === "undelivered" ? "undelivered" : "pending";
                 const connection = {
-                    key: `message:${messageKey(question)}`,
-                    kind, from: question.from, to: question.to,
-                    label: pendingMessage ? `Q${question.id} pending` : failedMessage ?
-                        `Q${question.id} undelivered` : `${isReply ? "R" : "M"}${question.id} ${question.delivery}`,
-                    description: pendingMessage ? `Pending question #${question.id} · ${question.delivery}` :
-                        failedMessage ? `Undelivered question #${question.id}` :
-                        `Message #${question.id} · ${question.delivery}`,
+                    key: `conversation:${messageKey(question)}`,
+                    kind, from: shown.from, to: shown.to,
+                    description: isReply ? `Reply #${reply.id} to question #${question.id} · ${reply.delivery}` :
+                        question.delivery === "undelivered" ? `Undelivered question #${question.id}` :
+                        `Question #${question.id} · ${question.delivery}`,
+                    question, reply,
                     detail: question.text || "No message preview"
                 };
-                makeEdge(connection, from, to, pairIndex % 2 ? 42 : -42);
-                pairIndex += 1;
+                makeEdge(connection, agents.get(shown.from), agents.get(shown.to), lane);
             }
         }
 
