@@ -17,7 +17,7 @@ from pathlib import Path
 from tools.estimate_tokens import estimate_tokens
 from agent_protocol import CHECK_SCHEMA, validate_checks
 from reasoning_capabilities import MENU_EFFORTS
-from task_plan import PLAN_SCHEMA, make_stages, inspection_call, staged_tools
+from task_plan import PLAN_SCHEMA, make_stages, inspection_call, staged_tools, stable_task_tools
 from routing_intent import WEIGHTS as ROUTING_WEIGHTS, routing_intent
 
 log = logging.getLogger(__name__)
@@ -786,6 +786,17 @@ class AgentControl:
                 "milestones": [{k: v for k, v in m.items() if k not in {"stage", "evidence_ids"}} for m in self.milestones[-3:]],
                 "plan_update_allowed": self.plan_update_allowed, "routing_penalty": self.routing_penalty, "flags": sorted(self.active_flags)}
 
+    def prompt_tools(self, tools):
+        """Stable main-turn catalog, independent of task state and stage ID.
+
+        Permission/routing-mode filtering happens separately; task_tools is
+        the per-round dispatcher admission policy, not the prompt catalog.
+        """
+        if not self.routing_enabled and not self.worker:
+            return [t for t in tools if t["function"]["name"] not in CONTROL_NAMES]
+        return stable_task_tools(
+            [t for t in tools if t["function"]["name"] != "complete_task"], CONTROL_NAMES)
+
     def task_tools(self, tools):
         if not self.routing_enabled and not self.worker:
             return [t for t in tools if t["function"]["name"] not in CONTROL_NAMES]
@@ -856,7 +867,8 @@ class AgentControl:
             self.emit_task_event("stage_budget", "warning",
                                  f"Stage {stage['id']}: {remaining} calls remaining ({stage['calls']}/{stage['budget']} used)")
         return ("Backend execution stage: " + canonical(self.public_stage(stage)) +
-                f". {remaining} ordinary calls remain. Mark done before exhaustion; "
+                f". {remaining} ordinary calls remain. Every ordinary call requires this stage's ID and a summary. "
+                "Mark done before exhaustion; "
                 "at the exact cap or after 5 rejected/non-progressing rounds, the backend force-advances as forced_partial. "
                 "Later stages may perform at most 3 ancillary inspection calls each; no backwards transitions.")
 

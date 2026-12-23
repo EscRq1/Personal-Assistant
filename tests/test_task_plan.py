@@ -69,6 +69,28 @@ class StageTests(unittest.TestCase):
         charge(c, [call("write", "edit", command="python edit.py")])
         self.assertEqual(c.active_stage()["calls"], 4)
 
+    def test_prompt_catalog_is_stable_across_task_lifecycle(self):
+        c = AgentControl("Implement changes")
+        ordinary = obj_schema("sandbox_exec", "run", {"command": {"type": "string"}}, ("command",))
+        tools = [ordinary, *TASK_TOOLS]
+        first = json.dumps(c.prompt_tools(tools))
+        c.control("begin_task", {"objective": "Implement changes", "success_criteria": ["patch"],
+                                 "steps": [spec("edit", "implement", 0), spec("deliver", "finalize", 0)]})
+        self.assertEqual(json.dumps(c.prompt_tools(tools)), first)
+        c.revised("Add a test")
+        self.assertEqual(json.dumps(c.prompt_tools(tools)), first)
+        done(c)
+        self.assertEqual(json.dumps(c.prompt_tools(tools)), first)
+        done(c)
+        self.assertEqual(c.task_status, "completed")
+        self.assertEqual(json.dumps(c.prompt_tools(tools)), first)
+        schema = c.prompt_tools(tools)[0]["function"]["parameters"]
+        self.assertNotIn("enum", schema["properties"]["stage_id"])
+        self.assertEqual(schema["required"], ["command"])
+        self.assertNotIn("stage_id", ordinary["function"]["parameters"]["properties"])
+        manual = AgentControl("Manual", routing_enabled=False)
+        self.assertEqual(manual.prompt_tools(tools), [ordinary])
+
     def test_update_only_on_user_revision_and_no_reset(self):
         c = start()
         charge(c, [call("one", "inspect")])

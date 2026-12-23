@@ -97,7 +97,7 @@ request, and software context). Other tasks can start normally and escalate on a
 runtime evidence. An append after a closed task does not recreate its previous plan.
 
 A structured but undeclared task has a mandatory initialization gate: the next round
-exposes only `begin_task` and accepts a standalone declaration with nonempty stages
+accepts only `begin_task` as a standalone declaration with nonempty stages
 and criteria. Other or malformed calls are never dispatched. If the model ignores the
 gate, the backend creates a fallback task locally and resumes normal dispatch, without
 another planning retry. The normal fallback has inspection, implementation,
@@ -291,7 +291,7 @@ cannot be penalized, since the model never had a chance to respond.
   existing allowance for up to three ancillary inspections each.
 - Otherwise, necessary exploration remains available but is capped at five
   ordinary tool calls. Implementation and verification quotas are unchanged.
-- The tool schema, backend validation and fallback all enforce the restriction.
+- The initialization notice describes the restriction; backend validation and fallback enforce it.
   The model sees the reason and the actual limit; no skipped work is falsely
   marked complete. The penalty is recorded in task state and terminal routing
   diagnostics.
@@ -342,7 +342,9 @@ The health score is an operational heuristic, not a calibrated probability that 
 - Reuse stable histories and append board updates only when meaningful state changes.
 - Worker budget and deadline reminders are appended at milestones instead of replaced every round.
 - Preserve all submitted messages and tool-call/result pairs. Tool outputs retain their original per-call limits; the controller never retroactively projects or archives them.
-- KV and prefix caching belong exclusively to the selected engine. Native cache hints and engine-reported usage remain intact. Changes to tool schemas, reasoning templates, and desktop image retirement can still invalidate an engine prefix.
+- KV and prefix caching belong exclusively to the selected engine. Native cache hints and engine-reported usage remain intact.
+- The main inference catalog and `tool_choice: "auto"` stay stable during task initialization, stage changes, pause/completion and final reporting. Stage metadata is described statically; the latest backend stage notice supplies the actual ID. The dispatcher checks the current admission set, exact stage ID and quotas independently of the advertised schemas. Final reporting admits no tools; unexpected calls are rejected without side effects, with at most two retries.
+- Deliberate permission changes (web, memory, desktop), reasoning templates, image retirement and model switches can still invalidate an engine prefix. `[message-audit]` reports which request settings changed, without showing private prompt text.
 - The main assistant relies on engine context limits. Workers stop explicitly when the estimated input and response reserve exceed their configured context hint; the full transcript remains available for a focused follow-up. Token estimates are not exact model tokenization.
 
 ## Persistent task state

@@ -34,6 +34,81 @@ with patch.dict(sys.modules, {k: MagicMock() for k in (
 
 
 class StageDispatchTests(unittest.TestCase):
+    def assert_stable_prompt(self, payloads):
+        first = json.dumps(payloads[0]["tools"], ensure_ascii=False)
+        for p in payloads:
+            self.assertEqual(json.dumps(p["tools"], ensure_ascii=False), first)
+            self.assertEqual(p["tool_choice"], "auto")
+        for old, new in zip(payloads, payloads[1:]):
+            self.assertEqual(new["messages"][:len(old["messages"])], old["messages"])
+
+    def test_prompt_audit_distinguishes_budget_from_template_changes(self):
+        controller = Controller.__new__(Controller)
+        ctx = ExecutionContext()
+        payload = {"messages": [{"role": "user", "content": "private"}],
+                   "tools": TASK_TOOLS, "tool_choice": "auto",
+                   "thinking_budget_tokens": 4096, "reasoning_effort": "high"}
+        output = io.StringIO()
+        with patch.dict(os.environ, ASSISTANT_PROMPT_AUDIT="1"), redirect_stdout(output):
+            controller._audit_update_prompt(ctx, payload)
+            controller._audit_update_prompt(ctx, dict(payload, thinking_budget_tokens=2048))
+            controller._audit_update_prompt(ctx, dict(payload, tools=[], thinking_budget_tokens=2048))
+        lines = output.getvalue().splitlines()
+        self.assertIn("changed_fields=thinking_budget_tokens", lines[1])
+        self.assertIn("changed_fields=tools", lines[2])
+        self.assertNotIn("private", output.getvalue())
+
+    def test_completed_task_rejects_final_tool_call_and_preserves_catalog(self):
+        async def run():
+            controller = Controller.__new__(Controller)
+            controller.desktop = MagicMock(enabled=False)
+            controller.assistant_model = "assistant"
+            tc = controller.tool_controller = ToolController.__new__(ToolController)
+            tc.get_available_tools = MagicMock(return_value=[*TASK_TOOLS,
+                obj_schema("sandbox_exec", "run", {"command": {"type": "string"}}, ("command",))])
+            ctx = ExecutionContext()
+            ctx.chat_id = "cache-test"
+            steps = [{"id": "edit", "title": "Edit", "phase": "implement", "priority": 3},
+                     {"id": "deliver", "title": "Deliver", "phase": "finalize", "priority": 3}]
+            actions = [
+                ("begin_task", {"objective": "Patch", "steps": steps, "success_criteria": ["patch"]}),
+                ("update_task", {"objective": "Reset task without permission"}),
+                ("marked_current_stage_done", {"stage_id": "edit", "summary": "Edited"}),
+                ("marked_current_stage_done", {"stage_id": "deliver", "summary": "Delivered"}),
+                ("sandbox_exec", {"command": "must not run"}),
+                ("cancel_task", {"reason": "must not request approval"}),
+                None,
+            ]
+            payloads = []
+            finals = []
+            async def stream(payload, owner, ctx, accumulated_tools):
+                payloads.append(json.loads(json.dumps(payload)))
+                finals.append(ctx._final_reporting)
+                action = actions.pop(0)
+                if action:
+                    name, args = action
+                    accumulated_tools[0] = {"id": f"call_{len(payloads)}", "type": "function",
+                        "function": {"name": name, "arguments": json.dumps(args)}}
+                else:
+                    yield "Final"
+
+            controller._stream_llm_with_tools = stream
+            with tempfile.TemporaryDirectory() as tmp, patch.object(
+                    assistant_module, "main_journal", return_value=Path(tmp)/"task.json"), \
+                    patch.object(tc, "execute_tool_calls") as execute, \
+                    patch.object(assistant_module.approvals, "request") as approve, redirect_stdout(io.StringIO()):
+                result = [part async for part in controller.callAssistant("Please handle this", ctx)]
+            self.assertEqual(result, ["Final"])
+            self.assertEqual(ctx.agent_control.task_status, "completed")
+            self.assertEqual(finals, [False] * 4 + [True] * 3)
+            self.assert_stable_prompt(payloads)
+            self.assertIn("stage_gate", str(payloads[2]["messages"]))
+            self.assertIn("final_response_only", str(payloads[-1]["messages"]))
+            execute.assert_not_called()
+            approve.assert_not_called()
+            self.assertFalse(actions)
+        asyncio.run(run())
+
     def test_main_loop_rejects_missing_stage_and_forces_advance(self):
         async def run():
             controller = Controller.__new__(Controller)
@@ -60,7 +135,7 @@ class StageDispatchTests(unittest.TestCase):
             ]
             payloads = []
             async def stream(payload, owner, ctx, accumulated_tools):
-                payloads.append(payload)
+                payloads.append(json.loads(json.dumps(payload)))
                 action = actions.pop(0)
                 if action:
                     name, args = action
@@ -115,8 +190,9 @@ class StageDispatchTests(unittest.TestCase):
                 self.assertEqual(ctx.agent_control.stages[0]["status"], "forced_partial")
                 self.assertEqual(ctx.agent_control.stages[1]["status"], "done")
                 self.assertEqual(ctx.agent_control.task_status, "partial")
-                self.assertEqual(payloads[-1]["tool_choice"], "none")
-                self.assertEqual(payloads[-1]["tools"], [])
+                self.assertTrue(ctx._final_reporting)
+                self.assert_stable_prompt(payloads)
+                self.assertIn("Final response only", str(payloads[-1]["messages"]))
                 self.assertEqual(ctx.agent_control.stages[0]["rejections"], 1)
                 self.assertFalse(actions)
         asyncio.run(run())
@@ -137,8 +213,8 @@ class StageDispatchTests(unittest.TestCase):
             payloads, executed = [], []
 
             async def stream(payload, owner, ctx, accumulated_tools):
-                payloads.append(payload)
-                if payload["tool_choice"] != "none" and len(executed) < 2:
+                payloads.append(json.loads(json.dumps(payload)))
+                if not ctx._final_reporting and len(executed) < 2:
                     accumulated_tools[0] = {"id": f"call_{len(payloads)}", "type": "function",
                         "function": {"name": "sandbox_exec", "arguments": json.dumps({"command": f"cat file{len(payloads)}"})}}
                 else:
@@ -161,7 +237,8 @@ class StageDispatchTests(unittest.TestCase):
             if enabled:
                 self.assertIn("remaining routing budget: 19 points", str(payloads[-1]["messages"]))
             else:
-                self.assertEqual(payloads[-1]["tools"], [])
+                self.assertTrue(ctx._final_reporting)
+                self.assert_stable_prompt(payloads)
                 self.assertNotIn("begin_task", str(payloads[0]["tools"]))
                 self.assertNotIn("Backend pre-task routing", str(payloads[-1]["messages"]))
 
@@ -193,9 +270,10 @@ class StageDispatchTests(unittest.TestCase):
                     accumulated_tools[0] = {"id": f"call_{rounds}", "type": "function",
                         "function": {"name": "sandbox_exec", "arguments": json.dumps({"command": commands.pop(0)})}}
                 elif rounds == 12:
-                    self.assertEqual([t["function"]["name"] for t in payload["tools"]], ["begin_task"])
-                    self.assertIn("Late initialization penalty", str(payload["messages"]))
-                    self.assertEqual(payload["tools"][0]["function"]["parameters"]["properties"]["steps"]["maxItems"], 3)
+                    self.assertIn("begin_task", [t["function"]["name"] for t in payload["tools"]])
+                    self.assertIn("only permitted action", str(payload["messages"]))
+                    self.assertIn("Use 2–3 remaining stages", str(payload["messages"]))
+                    self.assertEqual(payload["tools"][0]["function"]["parameters"]["properties"]["steps"]["maxItems"], 6)
                     yield "Ignored gate"  # Backend fallback must also honor the penalty.
                 elif rounds == 13:
                     self.assertEqual(ctx.agent_control.routing_penalty, "skip_explore")
@@ -203,7 +281,8 @@ class StageDispatchTests(unittest.TestCase):
                     accumulated_tools[0] = {"id": "pause", "type": "function",
                         "function": {"name": "stop_task", "arguments": '{"reason":"Pause test"}'}}
                 else:
-                    self.assertEqual(payload["tool_choice"], "none")
+                    self.assertEqual(payload["tool_choice"], "auto")
+                    self.assertTrue(ctx._final_reporting)
                     yield "Paused"
 
             controller._stream_llm_with_tools = stream
@@ -234,13 +313,15 @@ class StageDispatchTests(unittest.TestCase):
                 nonlocal rounds
                 rounds += 1
                 if rounds == 1:
-                    self.assertEqual([t["function"]["name"] for t in payload["tools"]], ["begin_task"])
+                    self.assertIn("begin_task", [t["function"]["name"] for t in payload["tools"]])
+                    self.assertIn("only permitted action", str(payload["messages"]))
                     yield "Ignored required tool"
                 elif rounds == 2:
                     accumulated_tools[0] = {"id": "pause", "type": "function",
                         "function": {"name": "stop_task", "arguments": '{"reason":"User requested pause"}'}}
                 else:
-                    self.assertEqual(payload["tool_choice"], "none")
+                    self.assertEqual(payload["tool_choice"], "auto")
+                    self.assertTrue(ctx._final_reporting)
                     yield "Paused"
             controller._stream_llm_with_tools = stream
             terminal = io.StringIO()
@@ -342,8 +423,9 @@ class EngineTests(unittest.TestCase):
                 self.assertIsNone(router.process_group_id)
 
     def test_main_adaptive_effort_negotiates_after_load(self):
-        async def run_case(name, menu, expected):
-            with patch.dict(os.environ, EXPECT_EFFORT=expected, EXPECT_THINKING_BUDGET="6144"):
+        async def run_case(name, menu, expected, final):
+            budget = 1536 if final else 2048
+            with patch.dict(os.environ, EXPECT_EFFORT=expected, EXPECT_THINKING_BUDGET=str(budget)):
                 router = self.router(name)
                 router.start()
                 controller = Controller.__new__(Controller)
@@ -357,6 +439,10 @@ class EngineTests(unittest.TestCase):
                 ctx.assistant_thinking_mode = menu
                 ctx.agent_control = AgentControl("Consider this")
                 ctx.agent_control.begin_round()
+                if final:
+                    ctx.agent_control.end_round()
+                    ctx.agent_control.begin_round()
+                ctx._final_reporting = final
                 output = []
                 try:
                     async for token in controller._stream_llm_with_tools(
@@ -366,15 +452,16 @@ class EngineTests(unittest.TestCase):
                     self.assertEqual(output, ["OK"])
                     self.assertEqual(ctx.agent_control.effective_effort_ceiling, expected)
                     self.assertEqual(ctx.agent_control.last_policy["reasoning_effort"], expected)
-                    self.assertEqual(ctx.agent_control.last_policy["thinking_budget_tokens"], 6144)
+                    self.assertEqual(ctx.agent_control.last_policy["thinking_budget_tokens"], budget)
                 finally:
                     router.terminate()
 
         for name, menu, expected in [("llama", "high", "medium"),
                                       ("strata", "xhigh", "high"),
                                       ("basalt", "xhigh", "high")]:
-            with self.subTest(engine=name):
-                asyncio.run(run_case(name, menu, expected))
+            for final in (False, True):
+                with self.subTest(engine=name, final=final):
+                    asyncio.run(run_case(name, menu, expected, final))
 
     def test_abort_and_restore(self):
         for name in ("llama", "strata", "basalt"):

@@ -67,3 +67,22 @@ def staged_tools(tools, active_id, control_names):
         props.setdefault("summary", {"type": "string", "description": "Why this call advances the active stage"})
         params["required"] = list(dict.fromkeys([*params.get("required", []), "stage_id", "summary"]))
     return output
+
+
+def stable_task_tools(tools, control_names):
+    """Describe ordinary task metadata without embedding the current stage.
+
+    The dispatcher, not the engine's JSON schema, enforces the conditional
+    requirements. Never mutate the shared registry.
+    """
+    output = copy.deepcopy(tools)
+    for tool in output:
+        fn = tool["function"]
+        if fn["name"] in control_names:
+            continue
+        props = fn["parameters"].setdefault("properties", {})
+        props["stage_id"] = {"type": "string", "description":
+                             "Required in an active task: exact ID from the latest backend stage notice. Omit otherwise."}
+        props.setdefault("summary", {"type": "string", "description":
+                                     "Required in an active task: how this call advances the stage."})
+    return output

@@ -280,7 +280,7 @@ class Controller:
                     self._queue_put(loop, queue, ("done", None))
                     return
                 policy = ctx.agent_control.decision(ctx.assistant_thinking_mode,
-                    final=payload.get("tool_choice") == "none",
+                    final=getattr(ctx, "_final_reporting", False) or payload.get("tool_choice") == "none",
                     capabilities=caps)
                 payload = apply_effort_policy(dict(payload), policy)
                 print(f"{Fore.CYAN}[REASONING POLICY] model={payload['model']} "
@@ -407,8 +407,9 @@ class Controller:
             return hashlib.sha256(data).digest()
         messages = payload.get("messages") or []
         current = [(m.get("role"), digest(m)) for m in messages]
-        meta = digest({k: payload.get(k) for k in
-                       ("tools", "tool_choice", "reasoning_effort", "thinking_budget_tokens", "model")})
+        meta = {k: digest(payload.get(k)) for k in
+                ("tools", "tool_choice", "reasoning_effort", "thinking_budget_tokens",
+                 "chat_template_kwargs", "model")}
         old, oldmeta = getattr(ctx, "_update_prompt_audit", ([], None))
         common = 0
         for a, b in zip(old, current):
@@ -416,9 +417,10 @@ class Controller:
                 break
             common += 1
         first = current[common][0] if common < len(current) else "-"
+        changed = [k for k in meta if oldmeta is not None and oldmeta.get(k) != meta[k]]
         print(f"[message-audit] prev={len(old)} input={len(current)} "
               f"common={common} first_changed_role={first} "
-              f"settings_changed={int(oldmeta is not None and oldmeta != meta)}", flush=True)
+              f"settings_changed={int(bool(changed))} changed_fields={','.join(changed) or '-'}", flush=True)
         ctx._update_prompt_audit = (current, meta)
 
     async def _interrupt_for_update(self, ctx):
@@ -699,9 +701,13 @@ class Controller:
                                                   event_sink=ctx.task_event, routing_enabled=ctx.adaptive_routing)
         swarm_snapshot = None
         iteration = 0
+        final_rejections = 0
+        final_reporting_latched = False
         while True:
             updates = ctx.take_updates()
             if updates:
+                final_rejections = 0
+                final_reporting_latched = False
                 for update in updates:
                     messages.append({"role": "user", "content": update["text"]})
                     control.revised(update["text"])
@@ -807,7 +813,7 @@ class Controller:
             notice = control.notice()
             if notice and not (round_limit_reached or convergence_stop):
                 messages.append({"role": "user", "content": notice})
-            final_only = (control.task_status in {"completed", "partial", "paused", "cancelled"}
+            final_only = (final_reporting_latched or control.task_status in {"completed", "partial", "paused", "cancelled"}
                           or round_limit_reached or convergence_stop)
             if not final_only:
                 advisory = control.routing_advisory()
@@ -828,6 +834,10 @@ class Controller:
                 control.close_task("paused", "Global tool-round budget or convergence limit reached")
                 final_only = True
                 messages.append({"role": "user", "content": "Task paused with unfinished stages; report actual progress and explain it can be resumed. " + json.dumps(control.task_state(), ensure_ascii=False)})
+            # Separate the model-visible catalog from backend admission. Changing
+            # tools or tool_choice can rewrite the *start* of the engine template.
+            base_tools = self.tool_controller.get_available_tools(web_enabled=web_enabled)
+            prompt_tools = control.prompt_tools(base_tools)
             if initialize_task:
                 control.phase = "plan"
                 control.flag("task_initialization_required")
@@ -836,16 +846,23 @@ class Controller:
                     "is begin_task with objective, remaining steps and success criteria. Reuse existing results; "
                     "do not repeat completed work or spawn workers solely because the task is structured. "
                     + control.penalty_notice()})
-                available_tools = control.initialization_tools()
+                admitted_names = {"begin_task"}
                 print(f"{Fore.CYAN}[AGENT] required begin_task initialization; other tools disabled")
+            elif final_only:
+                final_reporting_latched = True
+                admitted_names = set()
+                messages.append({"role": "user", "content":
+                    "Final response only. No tool calls are permitted even though tool schemas remain listed. "
+                    "Report the available results honestly; do not start more work."})
             else:
-                available_tools = self.tool_controller.get_available_tools(web_enabled=web_enabled) if not final_only else []
-            available_tools = control.task_tools(available_tools)
+                final_rejections = 0
+                admitted_names = {t["function"]["name"] for t in control.task_tools(base_tools)}
             if MAX_ITERATIONS is not None and (observed_now or iteration == 0):
                 messages.append({"role": "user", "content":
                     f"Backend manual tool-round budget: {max(0, MAX_ITERATIONS - iteration)}/{MAX_ITERATIONS} remaining."})
             control.begin_round()
-            inference_messages = control.prepare(messages, available_tools)
+            inference_messages = control.prepare(messages, prompt_tools)
+            ctx._final_reporting = final_only
             payload = {
                 "model": ctx.model or self.assistant_model,
                 "messages": inference_messages,
@@ -853,8 +870,8 @@ class Controller:
                 "max_tokens": -1,
                 "stream": True,
                 "cache_prompt": True,
-                "tools": available_tools,
-                "tool_choice": "none" if final_only else "auto",
+                "tools": prompt_tools,
+                "tool_choice": "auto",
                 "parse_tool_calls": True,
                 "parallel_tool_calls": False,
             }
@@ -940,9 +957,38 @@ class Controller:
                 iteration += 1
                 continue
             if tool_calls and final_only:
+                # Keep the catalog intact even on retry: no call can run after
+                # finalization, including approvals, task controls and swarm calls.
+                final_rejections += 1
+                messages.append(self.tool_controller.build_assistant_tool_message(
+                    content="".join(content_parts), tool_calls=tool_calls))
                 for call in tool_calls:
-                    _task_result_log(ctx, call, {"status": "not_executed", "message": "Final response only"})
-                raise RuntimeError("Assistant returned tool calls after exhausting its tool budget.")
+                    result = {"status": "not_executed", "error": "final_response_only",
+                              "message": "Final response only; no tools executed."}
+                    _task_result_log(ctx, call, result)
+                    messages.append({"role": "tool", "tool_call_id": call["id"],
+                                     "content": json.dumps(result)})
+                if final_rejections >= 3:
+                    raise RuntimeError("Assistant repeatedly returned tool calls in final reporting.")
+                iteration += 1
+                continue
+            # A visible schema is not permission to execute a tool. Gate the
+            # entire batch before any special or ordinary dispatcher runs.
+            if any((call.get("function") or {}).get("name") not in admitted_names for call in tool_calls):
+                iteration += 1
+                active_stage = control.active_stage()
+                if not ctx.pending_updates:
+                    control.reject_stage_attempt("Tool unavailable in current task state or permissions")
+                messages.append(self.tool_controller.build_assistant_tool_message(
+                    content="".join(content_parts), tool_calls=tool_calls))
+                for call in tool_calls:
+                    result = {"status": "not_executed",
+                              "error": "stage_gate" if active_stage else "tool_unavailable",
+                              "message": "Tool unavailable in current task state or permissions; no calls executed."}
+                    _task_result_log(ctx, call, result)
+                    messages.append({"role": "tool", "tool_call_id": call["id"],
+                                     "content": json.dumps(result)})
+                continue
             if len(tool_calls) > 1 and any(
                 (call.get("function") or {}).get("name") in DESKTOP_NAMES for call in tool_calls
             ):
@@ -1030,7 +1076,7 @@ class Controller:
                             raise ValueError("User updated request; reassess first")
                         if len(tool_calls) > 1 and any((c.get("function") or {}).get("name") in CONTROL_NAMES for c in tool_calls):
                             raise ValueError("Swarm control must be sent alone")
-                        control.charge_stage_calls(tool_calls, {t["function"]["name"] for t in available_tools})
+                        control.charge_stage_calls(tool_calls, admitted_names)
                 except (ValueError, TypeError, KeyError) as exc:
                     iteration += 1
                     if not ctx.pending_updates:
@@ -2310,6 +2356,7 @@ class ExecutionContext:
         self.router_restart_required = threading.Event()
 
         self.agent_control = None
+        self._final_reporting = False
         self.assistant_thinking_mode = ""
         self.tool_calling_budget = None
         self.adaptive_routing = True
