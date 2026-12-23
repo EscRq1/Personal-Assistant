@@ -129,86 +129,37 @@ to the backend, not presented as tool calls emitted by the model.
 
 ## Inference policy
 
-The control menu is still the authority. The menu effort and thinking-token budget are per-inference upper bounds, not a whole-turn token budget. A worker also respects its configured `reasoning_effort`, `enable_thinking`, and optional `thinking_budget` in agents.json. The tighter worker/menu ceiling wins. Existing worker slot and iteration configuration is unchanged.
+Run settings selects a model-specific effort, fixed for the entire turn (including
+tool rounds, prompt updates, and finalization). Worker effort remains bounded by
+its configured role policy and is pinned for each worker session. Reasoning-token
+budgets are backend-owned; old saved budgets and old API fields are ignored.
 
-| Phase | Proposed effort | Proposed thinking tokens |
-|---|---|---:|
-| Routine action | low | 192 |
-| Explore | low | 640 |
-| Plan | high | 3072 |
-| Implement | medium | 1792 |
-| Diagnose | high | 3072 |
-| Recover | high | 6144 |
-| Verify | low | 384 |
-| Finalize | low | 384 |
+| Phase | Base thinking tokens |
+|---|---:|
+| Routine | 384 |
+| Explore / verify | 1024 |
+| Implement | 2304 |
+| Plan / diagnose | 4096 |
+| Recover | 6144 |
+| Finalize | 1536 |
 
-These proposals are clamped to the user and worker limits. For general first-round
-direct requests the controller proposes high/6144 (even when the menu is unlimited),
-medium/1536 for simple definitions and explicit agent smoke probes, and low/192
-for greetings. Explicit demanding direct reasoning such as proofs and derivations
-can use the selected effort with up to 8192 thinking tokens. Recovery defaults to
-high/6144; xhigh is reserved for compounded stagnation and at least three consecutive
-failures. A zero budget requests no reasoning; -1 means no user budget ceiling,
-not an unlimited controller proposal. No extra classification inference is used.
-Engine/model capability negotiation remains authoritative and the controller does
-not forcibly interrupt internal reasoning at a token boundary.
+The controller uses request complexity, actual failures, convergence flags and
+measured reasoning usage (when available). Long or hard requests can receive up to
+8192 tokens; repeated stagnation reduces the recovery budget. A worker also
+reserves output space within its context and generation cap. Only explicit Off or
+a disabled worker policy uses zero. Engine implementations may interpret or
+ignore token allowances differently.
 
+## Model-specific capability negotiation
 
-## Model-specific reasoning capability negotiation
-
-Before the first inference on each loaded model, the router queries read-only metadata
-for the **resident** model. No additional model is loaded and no generation probe runs.
-Llama.cpp and Strata first try `GET /props?model=<actual-id>`; Basalt first tries
-`GET /v1/models`. The alternate endpoint is tried if the first lacks a complete list.
-Llama.cpp's `chat_template_caps.reasoning_effort_levels` (minus rejected values) and
-Basalt's `reasoning.supported_efforts` are recognized, alongside explicit equivalent
-metadata fields. For Strata, the actual ID returned by its native server is used, not
-the app alias unless the two coincide.
-
-Use the global menu order `low < medium < high < xhigh < max` (also recognize the
-engine-specific `minimal` tier below low, and `none` for off). The effective maximum
-is the greatest advertised positive effort not exceeding the chosen menu value:
-
-| Model tiers | Menu | Effective maximum |
-|---|---|---|
-| low, medium, xhigh | high | medium |
-| low, high, max | xhigh | high |
-| low, high, max | medium | low |
-| low, high, max | max | max |
-
-The phase's desired effort is then floored to a feasible supported value. If the
-phase wants less than the smallest feasible positive tier, use that smallest tier
-without exceeding the menu. Workers additionally retain their existing role-based
-effort and budget limits. Thinking-token caps are independent of the effort mapping.
-If no positive tier fits, request thinking disabled with zero budget; send the
-literal `none` only when advertised. A model that forcibly reasons or ignores the
-request fields cannot be guaranteed to stop thinking by the harness.
-
-Metadata is cached per server process and model alias, shared by main/worker clients,
-and invalidated before model reload or process replacement. Unknown metadata can
-be retried after 30 seconds. Normal adaptive rounds perform no further metadata
-requests while that cache is valid.
-
-Not every engine version publishes a complete tier list. When it does not, the
-discovery order is an explicit app-owned fallback file, an inferred literal
-reject-guard in the server-provided chat template (never execute the template
-locally), then a narrowly scoped Nano or Qwen4 family fallback. Explicit engine
-metadata always wins. These fallbacks are logged as inferred/configured rather
-than advertised. A remaining unknown or explicitly unsupported model requests
-thinking off instead of silently sending an unsupported positive tier. Configure
-an older server with a sidecar next to its config, e.g.
-`strata_models.json.reasoning.json`:
-
-```json
-{
-  "Mistral 5 Nano": ["low", "high", "max"],
-  "Qwen4 35B-A3B": ["low", "medium", "high", "xhigh"]
-}
-```
-
-Keys must match the app's aliases. Use `models.ini.reasoning.json` for llama.cpp or
-`basalt_config.json.reasoning.json` for Basalt when those are the native config
-filenames. No existing profile files or control menu values are modified.
+Selecting a model calls GET /models/efforts?model=ALIAS. Resident models use the
+same discovery as inference. Unloaded models use matching catalog metadata,
+configured profile or sidecar, then narrow family fallbacks. The menu identifies
+the source. Unknown tiers show Engine default; this omits the effort field while
+keeping adaptive reasoning enabled. No model is loaded just to populate the menu.
+When inference loads the model its resident metadata takes precedence; a stale
+selection is floored once if possible. The resolved tier is pinned, never changed
+by phase, failures, or prompt updates. Reopening Run settings refreshes metadata.
 
 The terminal logs `[REASONING CAPS]` once on discovery and
 `[REASONING POLICY]` for each main inference. Task and worker checkpoints store

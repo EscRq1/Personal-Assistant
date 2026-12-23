@@ -280,13 +280,13 @@ class Controller:
                     self._queue_put(loop, queue, ("done", None))
                     return
                 policy = ctx.agent_control.decision(ctx.assistant_thinking_mode,
-                    ctx.assistant_thinking_budget, final=payload.get("tool_choice") == "none",
+                    final=payload.get("tool_choice") == "none",
                     capabilities=caps)
                 payload = apply_effort_policy(dict(payload), policy)
                 print(f"{Fore.CYAN}[REASONING POLICY] model={payload['model']} "
                       f"menu={ctx.assistant_thinking_mode} "
                       f"effective_ceiling={ctx.agent_control.effective_effort_ceiling} "
-                      f"selected={policy.get('reasoning_effort', 'off')} "
+                      f"selected={policy.get('reasoning_effort', 'default' if policy['thinking_budget_tokens'] else 'off')} "
                       f"budget={policy['thinking_budget_tokens']}")
             if owner == "assistant":
                 self._audit_update_prompt(ctx, payload)
@@ -2289,7 +2289,6 @@ class ExecutionContext:
 
         self.agent_control = None
         self.assistant_thinking_mode = ""
-        self.assistant_thinking_budget = None
         self.tool_calling_budget = None
 
         

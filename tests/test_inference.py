@@ -259,7 +259,6 @@ class EngineTests(unittest.TestCase):
                 ctx = ExecutionContext()
                 ctx.model = "assistant"
                 ctx.assistant_thinking_mode = menu
-                ctx.assistant_thinking_budget = 8192
                 ctx.agent_control = AgentControl("Consider this")
                 ctx.agent_control.begin_round()
                 output = []

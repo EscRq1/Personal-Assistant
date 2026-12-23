@@ -107,7 +107,6 @@ class AgentConfig:
     max_tokens: int = -1
     enable_thinking: bool = True
     reasoning_effort: str = "low"
-    thinking_budget: int = -1
     request_timeout: int = 300
     batch_timeout: int = 1800
     max_transcript_bytes: int = 16_000_000
@@ -115,7 +114,10 @@ class AgentConfig:
     @classmethod
     def load(cls):
         path = Path(os.environ.get("ASSISTANT_AGENT_CONFIG", str(Path(__file__).with_name("agents.json"))))
-        values = object_values(json.loads(path.read_text()), cls, "agents")
+        raw = json.loads(path.read_text())
+        if isinstance(raw, dict):
+            raw.pop("thinking_budget", None)  # Legacy setting; backend now owns budgets.
+        values = object_values(raw, cls, "agents")
         entries = values.get("workers")
         if not isinstance(entries, list) or not entries:
             raise ValueError("Configure a nonempty workers array")
@@ -126,9 +128,7 @@ class AgentConfig:
         # Operator numeric values are preserved, including max_tokens=-1.
         # Structural slot constraints ensure conversations cannot collide.
         integers(config, ("max_agents", "max_iterations", "default_iterations", "heartbeat_interval",
-                         "max_tokens", "request_timeout", "batch_timeout", "max_transcript_bytes", "thinking_budget"), "agents")
-        if config.thinking_budget < -1:
-            raise ValueError("thinking_budget must be -1 or nonnegative")
+                         "max_tokens", "request_timeout", "batch_timeout", "max_transcript_bytes"), "agents")
         inference_policy(config, "agents")
         slots = [spec.slot for spec in config.workers] + [config.orchestrator.slot]
         if len(set(slots)) != len(slots):

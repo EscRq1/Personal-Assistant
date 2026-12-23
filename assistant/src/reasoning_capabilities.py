@@ -64,7 +64,7 @@ def _levels(value):
     if any(not isinstance(v, str) for v in value):
         return None
     # Do not treat a list of entirely unknown names as a negative declaration.
-    normalized = {v.strip().lower() for v in value}
+    normalized = {"none" if v.strip().lower() in ("off", "disabled") else v.strip().lower() for v in value}
     valid = tuple(v for v in EFFORT_RANK if v in normalized)
     return valid if valid or not value else None
 
@@ -159,9 +159,9 @@ def family_fallback(engine, identities):
     for identity in identities:
         text = str(identity or "").lower()
         if re.search(r"nemochonk|mistral[ _.-]*5[ _.-]*nano", text):
-            return EffortCapabilities(("low", "high", "max"), "inferred Nano family fallback")
+            return EffortCapabilities(("none", "low", "high", "max") if engine == "strata" else ("low", "high", "max"), "inferred Nano family fallback")
         if re.search(r"qwen[ _.-]*4(?:\b|[-_.])", text):
-            return EffortCapabilities(("low", "medium", "high", "xhigh"), "inferred Qwen family fallback")
+            return EffortCapabilities(("none", "low", "high", "xhigh") if engine == "strata" else ("low", "medium", "high", "xhigh"), "inferred Qwen family fallback")
     return EffortCapabilities(None, "unavailable (engine did not advertise effort tiers)")
 
 
@@ -204,6 +204,45 @@ class EffortDiscovery:
                       f"source={info.source} supported={info.levels}", flush=True)
             return self.cache[alias]
 
+    def preview(self, alias, *, resident=False, query=True):
+        """Read-only menu discovery. Caller holds the GPU lease if querying."""
+        router = self.router
+        if resident and query:
+            return self.get(alias)
+        if self.process_token is router.process and alias in self.cache:
+            cached = self.cache.get(alias)
+            if cached is not None and cached.levels is not None:
+                return cached
+        if query and router.running() and (router.name != "strata" or router.active == alias):
+            import requests
+            try:
+                with router.http.get(router.url + "/v1/models", params={}, timeout=2) as response:
+                    response.raise_for_status()
+                    row = _matching_model(response.json(), router.model_id if router.name == "strata" else alias)
+                info = _advertised(row, "/v1/models")
+                if info is not None:
+                    return info
+                if isinstance(row, dict):
+                    hint = _template_guard(row)
+                    if hint is not None:
+                        return hint
+            except (requests.RequestException, ValueError, TypeError, OSError):
+                pass
+        # The catalog cannot expose an inactive Strata profile's live metadata.
+        # Its configured model identity is useful for the existing narrow family fallback.
+        identities = [alias]
+        profile = getattr(router, "profiles", {}).get(alias)
+        if profile is not None:
+            try:
+                doc = json.loads(Path(profile).read_text(encoding="utf-8-sig"))
+                identities.extend(doc.get(k) for k in ("model", "model_name", "title", "family"))
+                hint = _advertised(doc, "configured profile")
+                if hint is not None:
+                    return hint
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+        return self.overrides.get(alias) or family_fallback(router.name, identities)
+
     def _discover(self, alias):
         import requests
 
@@ -242,7 +281,7 @@ def apply_effort_policy(body, policy):
     kwargs = dict(body.get("chat_template_kwargs") or {})
     kwargs.pop("reasoning_effort", None)
     level = policy.get("reasoning_effort")
-    kwargs["enable_thinking"] = level not in (None, "none") and policy["thinking_budget_tokens"] != 0
+    kwargs["enable_thinking"] = level != "none" and policy["thinking_budget_tokens"] > 0
     if level is not None:
         kwargs["reasoning_effort"] = level
     body["chat_template_kwargs"] = kwargs

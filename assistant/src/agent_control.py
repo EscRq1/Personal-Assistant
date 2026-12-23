@@ -23,10 +23,10 @@ log = logging.getLogger(__name__)
 _journal_lock = threading.RLock()
 _context_aliases = {}
 EFFORTS = MENU_EFFORTS
-LEVELS = {"routine": ("low", 192), "explore": ("low", 640),
-          "implement": ("medium", 1792), "diagnose": ("high", 3072),
-          "recover": ("high", 6144), "plan": ("high", 3072),
-          "verify": ("low", 384), "finalize": ("low", 384)}
+LEVELS = {"routine": 384, "explore": 1024, "implement": 2304,
+          "diagnose": 4096, "recover": 6144, "plan": 4096,
+          "verify": 1024, "finalize": 1536}
+MAX_REASONING_BUDGET = 8192
 CONTROL_NAMES = {"begin_task", "update_task", "complete_task", "task_checkpoint",
                  "marked_current_stage_done", "stop_task", "resume_task", "cancel_task"}
 # Routing evidence is intentionally separate from health/progress counters.
@@ -95,7 +95,7 @@ TASK_TOOLS = [
 
 @dataclass(frozen=True)
 class Thresholds:
-    routing_score: int = 18
+    routing_score: int = 45
     routing_mixed_bonus: int = 5
     routing_window: int = 12
     rounds: int = 5
@@ -129,6 +129,11 @@ class AgentControl:
         self.context_id = context_id
         self.observed_paths = set()
         self.last_policy = None
+        self.fixed_effort = None
+        self.effort_pinned = False
+        self.fixed_thinking = True
+        self.last_budget_phase = None
+        self.last_reasoning_tokens = None
         self.effort_capabilities = None
         self.effective_effort_ceiling = None
         self.context_estimate = 0
@@ -219,6 +224,8 @@ class AgentControl:
         self.active_flags.add(name)
 
     def revised(self, text):
+        self.last_reasoning_tokens = None
+        self.last_budget_phase = None
         self.revision += 1
         terminal = self.task_status in {"completed", "partial", "cancelled", "checking"}
         # An append after closure is a fresh objective, not a reason to recreate the old plan.
@@ -272,6 +279,11 @@ class AgentControl:
             self.cached_tokens = details.get("cached_tokens", value.get("cached_tokens", self.cached_tokens))
 
     def end_round(self, message=None):
+        details = (self.current_usage or {}).get("completion_tokens_details") or {}
+        measured = details.get("reasoning_tokens") if isinstance(details, dict) else None
+        if measured is None:
+            measured = (self.current_usage or {}).get("reasoning_tokens")
+        self.last_reasoning_tokens = measured if type(measured) is int and measured >= 0 else None
         count = (self.current_usage or {}).get("completion_tokens")
         if type(count) is int and count >= 0:
             self.generated += count
@@ -507,63 +519,94 @@ class AgentControl:
             return True
         return False
 
-    def decision(self, effort, cap, enabled=True, final=False, capabilities=None):
-        policy = self._decision(effort, cap, enabled, final)
-        if capabilities is not None:
-            self.effort_capabilities = capabilities.snapshot()
-            self.effective_effort_ceiling = capabilities.ceiling(effort)
-            if capabilities.levels is None:
-                self.flag("reasoning_capabilities_unknown")
+    def decision(self, effort, cap=None, enabled=True, final=False, capabilities=None,
+                 *, remaining_tokens=None):
+        """Pin template-affecting effort once per logical turn; adapt only budget.
+        The old positional cap is accepted for compatibility, but ignored.
+        """
+        if not self.effort_pinned:
+            self.fixed_thinking = enabled and effort != "none"
+            if capabilities is not None:
+                self.effort_capabilities = capabilities.snapshot()
+                if capabilities.levels is None:
+                    self.flag("reasoning_capabilities_unknown")
+            if not self.fixed_thinking:
+                self.fixed_effort = ("none" if capabilities is None or
+                                     "none" in (capabilities.levels or ()) else None)
+            elif effort == "auto":
+                self.fixed_effort = None
+            elif capabilities is None:
+                self.fixed_effort = effort if effort in (*EFFORTS, "minimal") else None
             else:
-                self.active_flags.discard("reasoning_capabilities_unknown")
-            if policy["reasoning_effort"] == "none":
-                policy = capabilities.off_fields()
-            else:
-                selected = capabilities.choose(policy["reasoning_effort"], effort)
-                if selected is None:
+                self.fixed_effort = capabilities.ceiling(effort)
+                if self.fixed_effort is None and capabilities.levels:
                     self.flag("no_supported_effort_under_ceiling")
-                    policy = capabilities.off_fields()
-                else:
-                    self.active_flags.discard("no_supported_effort_under_ceiling")
-                    policy["reasoning_effort"] = selected
+            self.effective_effort_ceiling = self.fixed_effort
+            self.effort_pinned = True
+
+        if not self.fixed_thinking:
+            policy = {"thinking_budget_tokens": 0}
+        else:
+            policy = {"thinking_budget_tokens": self._budget(final, remaining_tokens)}
+        if self.fixed_effort is not None:
+            policy["reasoning_effort"] = self.fixed_effort
         self.last_policy = policy
         return policy
 
-    def _decision(self, effort, cap, enabled=True, final=False):
-        if not enabled:
-            return {"reasoning_effort": "none", "thinking_budget_tokens": 0}
-        upper = effort if effort in EFFORTS else "low"
-        upper_cap = cap if type(cap) is int and cap >= -1 else -1
-        if self.rounds <= 1 and not self.calls and not final and not self.worker and self.mode == "direct":
-            prompt = self.objective.strip()
-            if re.fullmatch(r"(hi|hello|hey|thanks|thank you|ok|okay)[!. ]*", prompt, re.I):
-                level, budget = LEVELS["routine"]
-            elif self.simple_agent_probe():
-                level, budget = "medium", 1536
-            elif (len(prompt) <= 100 and
-                  re.fullmatch(r"(what (?:is|are)|define|what does) [^?!.;\n]+[?]?", prompt, re.I)
-                  and not re.search(r"\b(prove|derive|compare|analyze|analyse|debug|implement|current|latest|today|my|our)\b", prompt, re.I)):
-                level, budget = "medium", 1536
-            elif re.search(r"\b(?:prove|derive|deep (?:analysis|reasoning)|in-depth analysis|debug)\b", prompt, re.I):
-                # Explicitly demanding direct reasoning still gets a larger allowance.
-                level, budget = upper, 8192
-            else:
-                # Unknown requests receive room to reason, not the full menu ceiling by default.
-                level, budget = "high", 6144
+    def _budget(self, final, remaining_tokens):
+        objective = self.objective.strip()
+        hard = re.search(r"\b(prove|derive|debug|diagnose|refactor|architect|optimiz\w*|"
+                         r"implement|investigate|analy[sz]e|compare|trace|audit|design)\b", objective, re.I)
+        failure = self.active_flags & {"consecutive_failures", "acceptance_failed",
+                                      "stagnation", "repeated_observation", "inference_failed"}
+        if self.rounds <= 1 and not self.calls and not self.worker and self.mode == "direct":
+            phase = "initial"
+        elif final or self.completion:
+            phase = "finalize"
+        elif failure:
+            phase = "recover"
         else:
-            recovery_signals = self.active_flags & {"stagnation", "consecutive_failures", "repeated_observation", "acceptance_failed"}
-            phase = ("finalize" if final or self.completion else
-                     "recover" if recovery_signals else (self.active_stage() or {}).get("phase", self.phase))
-            level, budget = LEVELS.get(phase, LEVELS["plan"])
-            # Reserve xhigh for compounded persistent failures, not every recovery round.
-            if phase == "recover" and "stagnation" in recovery_signals and self.consecutive_failures >= 3:
-                level = "xhigh"
-        level = EFFORTS[min(EFFORTS.index(upper), EFFORTS.index(level))]
-        if upper_cap >= 0:
-            budget = min(upper_cap, budget)
-        if budget == 0:
-            return {"reasoning_effort": "none", "thinking_budget_tokens": 0}
-        return {"reasoning_effort": level, "thinking_budget_tokens": budget}
+            phase = self.phase if self.phase in LEVELS else "plan"
+
+        if phase == "initial":
+            if re.fullmatch(r"(hi|hello|hey|thanks|thank you|ok|okay)[!. ]*", objective, re.I):
+                budget = 256
+            elif hard and re.search(r"\b(prove|derive)\b", objective, re.I):
+                budget = 8192
+            elif hard or len(objective) > 600:
+                budget = 4096
+            elif len(objective) <= 100 and re.match(r"^(what (?:is|are)|define|what does)\b", objective, re.I):
+                budget = 1024
+            else:
+                budget = 2048
+        else:
+            budget = LEVELS[phase]
+            if phase == "recover":
+                # Retry with more room for real failures, not endless repetition.
+                budget = 8192 if "acceptance_failed" in failure or self.consecutive_failures == 2 else 6144
+                if self.active_flags & {"stagnation", "repeated_observation"}:
+                    budget = 3072
+            elif phase in {"implement", "diagnose", "plan"} and hard and len(objective) > 600:
+                budget += 1024
+            elif phase == "finalize" and self.mode == "structured":
+                budget = 2048
+
+        # Only measured reasoning-token usage can tune the next comparable step.
+        # No growth from elapsed time, long tool output, or unmeasured tokens.
+        previous = (self.last_policy or {}).get("thinking_budget_tokens", 0)
+        measured = self.last_reasoning_tokens
+        if phase == self.last_budget_phase and previous > 0 and measured is not None and not failure:
+            if measured >= 0.9 * previous and phase in {"plan", "implement", "diagnose"}:
+                budget = min(int(budget * 1.5), max(budget, previous + 512))
+            elif measured < 0.25 * previous and phase in {"routine", "explore", "verify"}:
+                budget = max(256, budget * 3 // 4)
+        self.last_budget_phase = phase
+        budget = max(256, min(MAX_REASONING_BUDGET, budget))
+        if type(remaining_tokens) is int and remaining_tokens > 0:
+            # Reserve generation room for the answer/tool call; never flip
+            # enable_thinking just because an enabled turn is short on space.
+            budget = min(budget, max(1, remaining_tokens // 2))
+        return budget
 
     def notice(self):
         actionable = sorted(self.active_flags & {"auto_escalated", "consecutive_failures", "stagnation",

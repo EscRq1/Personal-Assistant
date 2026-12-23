@@ -42,7 +42,6 @@ class SharedModelClient:
         self.failed = False
         self.adaptive_control = None
         self.adaptive_effort = None
-        self.adaptive_budget = None
         self.adaptive_final = False
         with _registry_lock:
             _clients.add(self)
@@ -105,8 +104,9 @@ class SharedModelClient:
                 if cancel.is_set():
                     raise InterruptedError("Shared request cancelled during capability discovery")
                 decision = self.adaptive_control.decision(self.adaptive_effort or policy.reasoning_effort,
-                    self.adaptive_budget, enabled=policy.enable_thinking, final=self.adaptive_final,
-                    capabilities=caps)
+                    enabled=policy.enable_thinking, final=self.adaptive_final, capabilities=caps,
+                    remaining_tokens=min(self.spec.context_size - estimated, max_tokens)
+                    if max_tokens > 0 else self.spec.context_size - estimated)
                 apply_effort_policy(payload, decision)
             payload = self.router.sessions.request(payload, self.spec.slot)
             parts = urlsplit(self.url)

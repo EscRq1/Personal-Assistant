@@ -9,7 +9,6 @@ from threading import RLock
 DEFAULTS = {
     "model": "",
     "thinking_mode": "low",
-    "thinking_budget": 1024,
     "tool_budget": 8,
     "web_access": False,
     "memory_access": False,
@@ -27,9 +26,7 @@ def valid(key, value):
     if key == "model":
         return isinstance(value, str) and len(value) <= 512
     if key == "thinking_mode":
-        return isinstance(value, str) and value in {"low", "medium", "high", "xhigh", "max"}
-    if key == "thinking_budget":
-        return type(value) is int and value in {1024, 4096, 8192, 16384, -1}
+        return isinstance(value, str) and value in {"auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"}
     return type(value) is int and 0 <= value <= 9007199254740991
 
 
@@ -54,6 +51,8 @@ class RunSettings:
             return dict(self.values)
 
     def update(self, changes):
+        if isinstance(changes, dict):
+            changes = {key: value for key, value in changes.items() if key != "thinking_budget"}
         if not isinstance(changes, dict) or any(not valid(key, value) for key, value in changes.items()):
             raise ValueError("Invalid run settings")
         with self.lock:

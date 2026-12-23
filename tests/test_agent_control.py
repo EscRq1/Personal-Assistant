@@ -27,9 +27,9 @@ class AdaptiveControlTests(unittest.TestCase):
             policy = c.decision(effort, cap)
             selected = policy["reasoning_effort"]
             budget = policy["thinking_budget_tokens"]
-            self.assertTrue(selected == "none" or EFFORTS.index(selected) <= EFFORTS.index(effort))
-            self.assertTrue(cap == -1 or 0 <= budget <= cap)
-            self.assertEqual(c.decision(effort, cap, enabled=False)["thinking_budget_tokens"], 0)
+            self.assertEqual(selected, effort)
+            self.assertTrue(256 <= budget <= 8192)
+            self.assertEqual(AgentControl("Work").decision(effort, enabled=False)["thinking_budget_tokens"], 0)
         c = AgentControl("hello")
         c.begin_round()
         self.assertEqual(c.decision("high", 8192)["thinking_budget_tokens"], 192)

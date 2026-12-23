@@ -241,10 +241,7 @@ class WorkerRuntime:
         adaptive.phase = "plan"
         client.adaptive_control = adaptive
         ceiling = getattr(ctx, "assistant_thinking_mode", None)
-        client.adaptive_effort = min((self.config.reasoning_effort, ceiling), key=EFFORTS.index) if ceiling in EFFORTS else self.config.reasoning_effort
-        caps = [v for v in (self.config.thinking_budget, getattr(ctx, "assistant_thinking_budget", None))
-                if type(v) is int and v >= 0]
-        client.adaptive_budget = min(caps) if caps else -1
+        client.adaptive_effort = min((self.config.reasoning_effort, ceiling), key=EFFORTS.index) if ceiling in EFFORTS else (ceiling if ceiling in ("none", "minimal") else self.config.reasoning_effort)
         actions = 0
         started = time.monotonic()
         repair_attempts = 0

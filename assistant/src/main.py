@@ -1380,6 +1380,35 @@ async def models():
                        for alias in controller.models], "default": controller.assistant_model}
 
 
+@app.get("/models/efforts")
+async def model_efforts(model: str):
+    controller = assistant.llm
+    if model not in controller.models:
+        return JSONResponse({"error": "Unknown model alias"}, status_code=404)
+
+    def discover():
+        resources = controller.resources
+        discovery = controller.router.effort_discovery
+        # Never queue behind inference, switch models, or start an unloaded one.
+        if not resources.lock.acquire(blocking=False):
+            return discovery.preview(model, query=False)
+        try:
+            resident = False
+            if controller.router.running():
+                try:
+                    row = resources._get_model_info(model) or {}
+                    status = row.get("status")
+                    resident = (status.get("value") if isinstance(status, dict) else status) == "loaded"
+                except Exception:
+                    pass
+            return discovery.preview(model, resident=resident)
+        finally:
+            resources.lock.release()
+
+    info = await asyncio.to_thread(discover)
+    return {"model": model, **info.snapshot()}
+
+
 @app.post("/ask")
 async def ask(request: Request):
     ctx = ExecutionContext()
@@ -1462,10 +1491,6 @@ async def _ask_reserved(request: Request, ctx):
             "low",
         )
 
-        ctx.assistant_thinking_budget = parse_reasoning_budget(
-            form.get("b-assist", "")
-        )
-
         ctx.tool_calling_budget = parse_reasoning_budget(
             form.get("b-tools", "8")
         )
@@ -1498,10 +1523,6 @@ async def _ask_reserved(request: Request, ctx):
             "low",
         )
 
-        ctx.assistant_thinking_budget = parse_reasoning_budget(
-            data.get("b-assist")
-        )
-
         ctx.tool_calling_budget = parse_reasoning_budget(
             data.get("b-tools", 8)
         )
@@ -1513,10 +1534,10 @@ async def _ask_reserved(request: Request, ctx):
     ctx.model = options.get("model") or assistant.llm.assistant_model
     if not isinstance(ctx.model, str) or ctx.model not in assistant.llm.models:
         raise UploadError("Choose a model from the active inference engine.")
-    if not isinstance(ctx.assistant_thinking_mode, str) or ctx.assistant_thinking_mode not in {"low", "medium", "high", "xhigh", "max"}:
+    if not isinstance(ctx.assistant_thinking_mode, str) or ctx.assistant_thinking_mode not in {"auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"}:
         raise UploadError("Incorrect thinking mode")
-    if ctx.assistant_thinking_budget < -1 or ctx.tool_calling_budget < 0:
-        raise UploadError("Thinking budget must be -1 or nonnegative; tool iterations must be nonnegative.")
+    if ctx.tool_calling_budget < 0:
+        raise UploadError("Tool iterations must be nonnegative.")
     def enabled(value):
         return value is True or (isinstance(value, str) and value.lower() == "true")
     ctx.web_access = enabled(raw_search)

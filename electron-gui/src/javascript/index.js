@@ -23,7 +23,6 @@ const modeSelectorAssistant = document.getElementById("hm-assist-1");
 const modelSelector = document.getElementById("hm-model");
 const memoryToggle = document.getElementById("hm-memory");
 const desktopToggle = document.getElementById("hm-desktop");
-const budgetSelectorAssistant = document.getElementById("hm-assist-2");
 const toolBudgetSelector = document.getElementById("hm-tools");
 
 const updateBtn = document.getElementById("update-btn");
@@ -888,11 +887,13 @@ async function sendMessage() {
 
     try {
         await settingsChain;
+        await effortLoading;
+        if (resolvedEffortModel !== modelSelector.value || !modeSelectorAssistant.value)
+            throw new Error("Model effort list is not ready. Retry after choosing your model.");
         const form = new FormData();
         form.append("query", query);
         form.append("websearch", isSearching);
         form.append("m-assist", modeSelectorAssistant.value);
-        form.append("b-assist", budgetSelectorAssistant.value);
         if (!modelSelector.value) throw new Error("The model list is unavailable. Reopen Run settings to retry.");
         form.append("model", modelSelector.value);
         form.append("memory_access", memoryToggle.checked);
@@ -1827,7 +1828,6 @@ const deferObserverToggle = document.getElementById("hm-defer-observer");
 const settingsFields = {
     model: modelSelector,
     thinking_mode: modeSelectorAssistant,
-    thinking_budget: budgetSelectorAssistant,
     tool_budget: toolBudgetSelector,
     web_access: toggleInput,
     memory_access: memoryToggle,
@@ -1840,10 +1840,52 @@ let settingsChain = Promise.resolve();
 let settingsHydrated = false;
 let settingsLoading = null;
 let lastSettings = {};
+let effortRequest = 0;
+let effortLoading = Promise.resolve();
+let resolvedEffortModel = "";
+const effortStatus = document.getElementById("effort-status");
+const effortLabels = {none: "Off", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", max: "Max", auto: "Engine default"};
+
+function loadEfforts(preferred) {
+    const alias = modelSelector.value;
+    const requestId = ++effortRequest;
+    modeSelectorAssistant.disabled = true;
+    resolvedEffortModel = "";
+    effortStatus.textContent = "Checking model capabilities…";
+    effortLoading = (async () => {
+        let info;
+        try {
+            const response = await fetch(API + "/models/efforts?model=" + encodeURIComponent(alias));
+            if (!response.ok) throw new Error("Effort discovery failed");
+            info = await response.json();
+            if (info.model !== alias) throw new Error("Mismatched model");
+        } catch (error) {
+            info = {supported_efforts: null, source: "unavailable"};
+        }
+        if (requestId !== effortRequest || alias !== modelSelector.value) return;
+        const tiers = Array.isArray(info.supported_efforts) ?
+            info.supported_efforts.filter(t => Object.hasOwn(effortLabels, t) && t !== "auto") : [];
+        const options = tiers.length ? tiers : ["auto"];
+        modeSelectorAssistant.replaceChildren();
+        for (const tier of options) {
+            const option = document.createElement("option");
+            option.value = tier;
+            option.textContent = effortLabels[tier];
+            modeSelectorAssistant.appendChild(option);
+        }
+        modeSelectorAssistant.value = options.includes(preferred) ? preferred :
+            (options.includes("low") ? "low" : options.find(t => t !== "none") || options[0]);
+        resolvedEffortModel = alias;
+        modeSelectorAssistant.disabled = false;
+        effortStatus.textContent = tiers.length ? "Capability source: " + info.source :
+            "Engine has not advertised selectable tiers; using its default.";
+    })();
+    return effortLoading;
+}
 
 function applySettings(values) {
     for (const [key, field] of Object.entries(settingsFields)) {
-        if (key === "model" || !(key in values)) continue;
+        if (key === "model" || key === "thinking_mode" || !(key in values)) continue;
         if (field.type === "checkbox") field.checked = values[key];
         else field.value = String(values[key]);
     }
@@ -1864,6 +1906,7 @@ async function loadModels(preferred) {
     }
     modelSelector.value = catalog.models.some(m => m.id === previous) ? previous : catalog.default;
     modelSelector.disabled = false;
+    await loadEfforts(resolvedEffortModel === modelSelector.value ? modeSelectorAssistant.value : lastSettings.thinking_mode);
 }
 
 function loadRunSettings() {
@@ -1890,7 +1933,7 @@ function loadRunSettings() {
 
 function updateRunSetting(key, field) {
     const value = field.type === "checkbox" ? field.checked :
-        (key === "thinking_budget" || key === "tool_budget") ? Number(field.value) : field.value;
+        (key === "tool_budget") ? Number(field.value) : field.value;
     if (key === "tool_budget" && (!field.value.trim() || !Number.isSafeInteger(value) || value < 0)) {
         field.value = String(lastSettings.tool_budget ?? 8);
         return;
@@ -1907,7 +1950,26 @@ function updateRunSetting(key, field) {
 }
 
 for (const [key, field] of Object.entries(settingsFields)) {
-    field.addEventListener("change", () => updateRunSetting(key, field));
+    if (key === "model") {
+        field.addEventListener("change", () => {
+            const alias = field.value;
+            const pending = loadEfforts(modeSelectorAssistant.value || lastSettings.thinking_mode);
+            const operation = settingsChain.catch(() => {}).then(async () => {
+                await pending;
+                if (alias !== modelSelector.value || resolvedEffortModel !== alias) return;
+                lastSettings = await window.electronAPI.writeRunSettings({
+                    model: alias, thinking_mode: modeSelectorAssistant.value
+                });
+            });
+            settingsChain = operation;
+            operation.catch(error => {
+                settingsStatus.textContent = "Settings could not be saved. Change the field to retry.";
+                console.error(error);
+            });
+        });
+    } else {
+        field.addEventListener("change", () => updateRunSetting(key, field));
+    }
 }
 headerMenuBtn.addEventListener("click", loadRunSettings);
 loadRunSettings();

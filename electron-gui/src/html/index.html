@@ -72,7 +72,7 @@
                     <div class="hm-card">
                         <div class="hm-card-title">Assistant</div>
                         <p class="hm-card-desc">Main conversational model. Choose a thinking
-                            mode and how much of the response budget reasoning may use.</p>
+                            effort for the whole turn. Reasoning budget is managed automatically.</p>
 
                         <label class="hm-label" for="hm-model">Model</label>
                         <div class="hm-field">
@@ -83,31 +83,15 @@
                             </span>
                         </div>
                         <p id="model-status" class="hm-card-desc" role="status"></p>
-                        <label class="hm-label" for="hm-assist-1">Thinking mode</label>
+                        <label class="hm-label" for="hm-assist-1">Reasoning effort</label>
                         <div class="hm-field">
                             <span class="select-container" style="--snippet:'Choose thinking mode'">
-                                <select class="header-menu-select" id="hm-assist-1" aria-label="Assistant mode">
-                                    <option value="low" selected>Low</option>
-                                    <option value="medium">Medium</option>
-                                    <option value="high">High</option>
-                                    <option value="xhigh">Extra High</option>
-                                    <option value="max">Max</option>
+                                <select class="header-menu-select" id="hm-assist-1" aria-label="Assistant mode" disabled>
+                                    <option value="auto">Loading efforts…</option>
                                 </select>
                             </span>
                         </div>
-
-                        <label class="hm-label" for="hm-assist-2">Thinking budget</label>
-                        <div class="hm-field">
-                            <span class="select-container" style="--snippet:'Set thinking budget'">
-                                <select class="header-menu-select" id="hm-assist-2" aria-label="Assistant thinking budget">
-                                    <option value="1024" selected>1024</option>
-                                    <option value="4096">4096</option>
-                                    <option value="8192">8192</option>
-                                    <option value="16384">16384</option>
-                                    <option value="-1">Unlimited</option>
-                                </select>
-                            </span>
-                        </div>
+                        <p id="effort-status" class="hm-card-desc" role="status"></p>
                     </div>
 
                     <div class="hm-card">
