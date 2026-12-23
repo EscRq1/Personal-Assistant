@@ -97,7 +97,7 @@ class Thresholds:
     routing_score: int = 20
     routing_advisory_score: int = 10
     routing_inspection_streak: int = 5
-    routing_mixed_bonus: int = 3
+    routing_mixed_bonus: int = 5
     routing_window: int = 12
     rounds: int = 5
     calls: int = 8

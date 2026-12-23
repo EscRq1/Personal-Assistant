@@ -236,8 +236,8 @@ resource diagnostics; they no longer trigger structured mode by themselves.
 | sandbox_exec / swarm_exec: unclassified | 1 (no mixed bonus) |
 | desktop_act / request_package / delegate_worker / delegate_workers | 0 |
 | web_call / memory_call / other tools | 0 |
-| Both modification and inspection in the last 12 eligible calls | +3 |
-| A run of at least five consecutive inspections inside that window | +3 |
+| Both modification and inspection in the last 12 eligible calls | +5 |
+| A run of at least five consecutive inspections inside that window | +5 |
 
 The two bonuses represent alternative complexity signals and do not stack. A
 non-inspection eligible call breaks the streak; a qualifying streak remains
