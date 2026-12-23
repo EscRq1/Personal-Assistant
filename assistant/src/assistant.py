@@ -756,6 +756,7 @@ class Controller:
                 print(f"{Fore.CYAN}[AGENT ROUTING] mode={control.mode} "
                       f"score={routing['score']}/{routing['threshold']} "
                       f"mixed_bonus={routing['mixed_bonus']} recent_counts={routing['recent_tool_counts']} "
+                      f"intents={routing['recent_intent_counts']} "
                       f"lifetime_base={routing['lifetime_base']} counts={routing['tool_counts']} "
                       f"task_declared={control.task_declared}")
             transition = control.enforce_stage_limit()

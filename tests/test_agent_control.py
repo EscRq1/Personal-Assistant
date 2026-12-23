@@ -39,7 +39,7 @@ class AdaptiveControlTests(unittest.TestCase):
         self.assertEqual(c.mode, "direct")
 
     def test_runtime_escalation_and_convergence(self):
-        c = AgentControl("Fix tests", thresholds=Thresholds(rounds=99, calls=3, routing_score=12, no_progress=3, stop_no_progress=5))
+        c = AgentControl("Fix tests", thresholds=Thresholds(rounds=99, calls=3, routing_score=10, no_progress=3, stop_no_progress=5))
         for i in range(5):
             c.begin_round()
             c.observe("sandbox_exec", str(i), {"command": "pytest"}, {"exit_code": 1, "stderr": "bad"})
@@ -124,7 +124,7 @@ class AdaptiveControlTests(unittest.TestCase):
         c.begin_round()
         c.usage({"completion_tokens": 23, "prompt_tokens": 110, "prompt_tokens_details": {"cached_tokens": 100}})
         c.end_round()
-        c.observe("sandbox_exec", "1", {}, {"exit_code": 0})
+        c.observe("sandbox_exec", "1", {"command": "touch file"}, {"exit_code": 0})
         self.assertEqual(c.generated, 23)
         self.assertEqual(c.cached_tokens, 100)
         self.assertIn("generated_token_threshold", c.flags)
@@ -170,7 +170,7 @@ class AdaptiveControlTests(unittest.TestCase):
             c.begin_round()
             calls = [{"id": "call_0", "function": {"name": "sandbox_exec"}}]
             c.unique_call_ids(calls, c.seen)
-            c.observe("sandbox_exec", calls[0]["id"], {"command": f"echo {i}"}, {"exit_code": 0, "stdout": str(i)})
+            c.observe("sandbox_exec", calls[0]["id"], {"command": f"touch file{i}"}, {"exit_code": 0, "stdout": str(i)})
         self.assertEqual(c.calls, 8)
         self.assertTrue(c.initialization_required())
         self.assertIn("tool_call_threshold", c.flags)
@@ -194,7 +194,7 @@ class AdaptiveControlTests(unittest.TestCase):
                          [{"id": "x", "function": {"name": "begin_task", "arguments": "not json"}}]):
             c = AgentControl("Fix", thresholds=Thresholds(calls=1, routing_score=3))
             c.begin_round()
-            c.observe("sandbox_exec", "existing", {"command": "ls"}, {"exit_code": 0})
+            c.observe("sandbox_exec", "existing", {"command": "touch file"}, {"exit_code": 0})
             self.assertTrue(c.initialization_required())
             with self.assertRaises(ValueError):
                 c.initialize_from_model(response)
@@ -215,25 +215,34 @@ class AdaptiveControlTests(unittest.TestCase):
 
     def test_weighted_routing_mixed_workload(self):
         sequences = [
-            (["sandbox_exec"] * 6, 6, 18),
-            (["repo_inspect"] * 9, 9, 18),
-            (["sandbox_exec", "repo_inspect", "sandbox_exec", "repo_inspect", "sandbox_exec"], 5, 18),
-            (["repo_inspect", "sandbox_exec", "repo_inspect", "sandbox_exec", "sandbox_exec"], 5, 18),
-            (["sandbox_exec"] * 6 + ["repo_inspect"] * 2, 6, 27),
+            (["modification"] * 6, 6, 18),
+            (["repo_inspect"] * 9, None, 9),
+            (["inspection", "repo_inspect"] * 15, None, 12),
+            (["modification", "repo_inspect", "modification", "inspection", "modification"], None, 16),
+            (["modification", "repo_inspect", "modification", "inspection", "modification", "inspection", "repo_inspect"], 7, 18),
+            (["modification"] * 6 + ["repo_inspect"] * 2, 6, 25),
+            (["verification"] * 9, 9, 18),
+            (["verification", "repo_inspect"] * 4, None, 12),
         ]
-        for names, expected_trigger, expected_score in sequences:
-            with self.subTest(names=names):
+        for intents, expected_trigger, expected_score in sequences:
+            with self.subTest(intents=intents):
                 c = AgentControl("Look into this")
                 trigger = None
-                for i, name in enumerate(names):
+                for i, intent in enumerate(intents):
                     c.begin_round()
-                    c.observe(name, str(i), {"path": f"file{i}"}, {"exit_code": 0, "stdout": f"result{i}"})
+                    name = "repo_inspect" if intent == "repo_inspect" else "sandbox_exec"
+                    command = {"modification": f"touch file{i}", "inspection": f"cat file{i}",
+                               "verification": f"gcc file{i}.c", "repo_inspect": ""}[intent]
+                    c.observe(name, str(i), {"command": command}, {"exit_code": 0, "stdout": f"result{i}"})
                     if c.initialization_required() and trigger is None:
                         trigger = i + 1
                 self.assertEqual(trigger, expected_trigger)
                 self.assertEqual(c.routing_snapshot()["score"], expected_score)
-                self.assertIn("routing_score_threshold", c.flags)
-                self.assertEqual([x["function"]["name"] for x in c.initialization_tools()], ["begin_task"])
+                if trigger:
+                    self.assertIn("routing_score_threshold", c.flags)
+                    self.assertEqual([x["function"]["name"] for x in c.initialization_tools()], ["begin_task"])
+                else:
+                    self.assertFalse(c.initialization_required())
 
     def test_research_volume_is_not_routing_evidence(self):
         c = AgentControl("Find information", thresholds=Thresholds(elapsed=0, generated=1))
@@ -253,19 +262,19 @@ class AdaptiveControlTests(unittest.TestCase):
 
     def test_weighted_routing_window_rejections_and_revision(self):
         c = AgentControl("Investigate", thresholds=Thresholds(routing_score=100, routing_window=3))
-        c.observe("sandbox_exec", "1", {}, {"exit_code": 1})
+        c.observe("sandbox_exec", "1", {"command": "touch file"}, {"exit_code": 1})
         c.observe("repo_inspect", "2", {}, {"status": "not_executed"})
         c.observe("repo_inspect", "3", {}, {"exit_code": 0})
-        self.assertEqual(c.routing_snapshot()["score"], 10)
+        self.assertEqual(c.routing_snapshot()["score"], 9)
         self.assertEqual(c.routing_snapshot()["mixed_bonus"], 5)
         c.observe("sandbox_exec", "4", {}, {"error": "invalid_arguments"})
         c.observe("sandbox_exec", "5", {}, {"cancelled": True})
         c.observe("sandbox_exec", "6", {}, {"approved": False})
-        self.assertEqual(c.routing_snapshot()["score"], 10)
+        self.assertEqual(c.routing_snapshot()["score"], 9)
         for i in range(3):
             c.observe("web_call", f"web{i}", {}, {"content": str(i)})
         self.assertEqual(c.routing_snapshot()["score"], 0)
-        self.assertEqual(c.routing_snapshot()["lifetime_base"], 5)
+        self.assertEqual(c.routing_snapshot()["lifetime_base"], 4)
         self.assertEqual(c.routing_snapshot()["mixed_bonus"], 0)
         c.revised("New request")
         self.assertEqual(c.routing_snapshot()["score"], 0)
@@ -290,7 +299,7 @@ class AdaptiveControlTests(unittest.TestCase):
         self.assertEqual(c.mode, "lightweight")
         # A simple probe can still escalate if it turns into sustained real work.
         for i in range(6):
-            c.observe("sandbox_exec", f"exec{i}", {"command": f"echo {i}"}, {"exit_code": 0, "stdout": str(i)})
+            c.observe("sandbox_exec", f"exec{i}", {"command": f"touch file{i}"}, {"exit_code": 0, "stdout": str(i)})
         self.assertTrue(c.initialization_required())
         self.assertEqual([t["function"]["name"] for t in c.task_tools(c.initialization_tools())], ["begin_task"])
         c.initialize_backend("Sustained execution")
@@ -305,7 +314,7 @@ class AdaptiveControlTests(unittest.TestCase):
         c = AgentControl("Investigate as needed")
         for i in range(30):
             name = "sandbox_exec" if i % 5 == 0 else "web_call"
-            c.observe(name, str(i), {"query": str(i)}, {"stdout": str(i)})
+            c.observe(name, str(i), {"query": str(i), "command": f"touch file{i}"}, {"stdout": str(i)})
         self.assertEqual(c.routing_snapshot()["lifetime_base"], 18)
         self.assertLess(c.routing_snapshot()["score"], 18)
         self.assertFalse(c.initialization_required())

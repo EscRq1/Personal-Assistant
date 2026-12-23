@@ -181,25 +181,34 @@ routing weight. General web/memory research alone remains lightweight even after
 high token use, or elapsed time. Those generic thresholds remain available for convergence and
 resource diagnostics; they no longer trigger structured mode by themselves.
 
-| Tool | Routing points |
+| Tool or detected operation | Routing points |
 |---|---:|
-| sandbox_exec / swarm_exec | 3 |
-| repo_inspect | 2 |
+| repo_inspect | 1 |
+| sandbox_exec / swarm_exec: read-only inspection | 1 |
+| sandbox_exec / swarm_exec: modification | 3 |
+| sandbox_exec / swarm_exec: compilation or testing | 2 |
+| sandbox_exec / swarm_exec: unclassified | 1 (no mixed bonus) |
 | desktop_act / request_package / delegate_worker / delegate_workers | 0 |
-| web_call / memory_call / read-only lookups / unknown tools | 0 |
-| Both execution and repo_inspect in the last 12 non-meta attempted tools | +5 (once) |
+| web_call / memory_call / other tools | 0 |
+| Both modification and inspection in the last 12 eligible calls | +5 (once) |
 
-Default threshold: **18**. Six sandbox executions, nine repository inspections,
-or three executions plus two inspections reach it. Two executions and one
-inspection score 13 and stay lightweight. Six executions plus two inspections
-score 27. Both the base and mixed bonus use the recent 12-call window, so scattered
-isolated calls do not indefinitely accumulate into a forced task. Lifetime counts
-and weighted base are retained for diagnostics; structured mode does not revert
-when the recent score falls.
+Default threshold: **18**. Read-only inspection cannot cross it: the entire 12-call
+window contributes at most 12 points. Six modifications, nine compile/test calls,
+or four modifications plus one inspection cross or reach the threshold. Compilation
+and uncertain commands do not qualify as modification evidence for the mixed bonus.
+A compound call has one base score, with modification taking precedence over
+verification and inspection. Both base and mixed bonus use the recent 12-call window;
+lifetime counts remain diagnostic only. Structured mode does not revert when the
+recent score falls.
+
+Intent recognition uses non-executing shell tokenization and Python AST hints for
+common commands, redirects, inline scripts and literal heredocs. It cannot determine
+arbitrary script side effects; opaque commands receive a weak score without the
+mixed bonus. This is a routing heuristic, not a security or filesystem-change check.
 
 
 The next inference uses the existing mandatory initialization gate, never an advisory-only
-prompt. The terminal prints `[AGENT ROUTING]` with score, threshold, tool counts, mixed bonus,
+prompt. The terminal prints `[AGENT ROUTING]` with score, threshold, tool counts, intent counts, mixed bonus,
 mode and task declaration status. The same breakdown is stored in the task checkpoint under
 `routing`. Weights and thresholds are heuristic starting values, configurable in code.
 
@@ -210,7 +219,7 @@ mode and task declaration status. The same breakdown is stored in the task check
 | Signal | Default trigger |
 |---|---|
 | routing_score_threshold | 18 weighted recent routing points (main assistant only) |
-| mixed_execution_inspection | execution and repo inspection in recent routing window |
+| mixed_execution_inspection | modification and inspection in recent routing window |
 | round_threshold | 5 model rounds |
 | tool_call_threshold | 8 observed tool results |
 | generated_token_threshold | 6000 generated tokens (estimated if SSE usage absent) |

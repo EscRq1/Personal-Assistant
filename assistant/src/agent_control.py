@@ -18,6 +18,7 @@ from tools.estimate_tokens import estimate_tokens
 from agent_protocol import CHECK_SCHEMA, validate_checks
 from reasoning_capabilities import MENU_EFFORTS
 from task_plan import PLAN_SCHEMA, make_stages, inspection_call, staged_tools
+from routing_intent import WEIGHTS as ROUTING_WEIGHTS, routing_intent
 
 log = logging.getLogger(__name__)
 _journal_lock = threading.RLock()
@@ -31,8 +32,6 @@ CONTROL_NAMES = {"begin_task", "update_task", "complete_task", "task_checkpoint"
                  "marked_current_stage_done", "stop_task", "resume_task", "cancel_task"}
 # Routing evidence is intentionally separate from health/progress counters.
 # Delegation, routine actions, research and permission prompts are zero-weight.
-ROUTING_WEIGHTS = {"sandbox_exec": 3, "swarm_exec": 3, "repo_inspect": 2}
-ROUTING_EXECUTION = {"sandbox_exec", "swarm_exec"}
 
 META = CONTROL_NAMES | {"report_progress", "finish_task", "workers_status",
                        "peer_assignment", "ask_worker", "reply_worker", "worker_messages"}
@@ -95,8 +94,8 @@ TASK_TOOLS = [
 
 @dataclass(frozen=True)
 class Thresholds:
-    routing_score: int = 45
-    routing_mixed_bonus: int = 5
+    routing_score: int = 30
+    routing_mixed_bonus: int = 3
     routing_window: int = 12
     rounds: int = 5
     calls: int = 8
@@ -157,6 +156,7 @@ class AgentControl:
         self.events = deque(maxlen=128)
         self.call_counts = Counter()
         self.routing_counts = Counter()
+        self.routing_intent_counts = Counter()
         self.routing_recent = deque(maxlen=self.thresholds.routing_window)
         self.result_counts = Counter()
         self.outcomes = {}
@@ -231,6 +231,7 @@ class AgentControl:
         # An append after closure is a fresh objective, not a reason to recreate the old plan.
         self.objective = (text if terminal else self.objective + "\nUser update: " + text)[-16000:]
         self.routing_counts.clear()
+        self.routing_intent_counts.clear()
         self.routing_recent.clear()
         self.active_flags.clear()
         self.consecutive_failures = 0
@@ -322,8 +323,10 @@ class AgentControl:
         rejected = d.get("error") in ("invalid_arguments", "invalid_control_arguments",
                                      "task_control_failed", "unknown_tool") if isinstance(d.get("error"), str) else False
         if name not in META and not cancelled and not denied and not rejected:
-            self.routing_recent.append(name)
+            intent = routing_intent(name, args)
+            self.routing_recent.append((name, intent))
             self.routing_counts[name] += 1
+            self.routing_intent_counts[intent] += 1
         if name not in META:
             for key in ("path", "paths", "file", "files"):
                 paths = args.get(key, [])
@@ -414,17 +417,18 @@ class AgentControl:
             self.events.append({"round": self.rounds, "signal": "weighted_routing", **routing})
 
     def routing_snapshot(self):
-        recent_counts = Counter(self.routing_recent)
-        base = sum(ROUTING_WEIGHTS.get(name, 0) * count for name, count in recent_counts.items())
-        lifetime_base = sum(ROUTING_WEIGHTS.get(name, 0) * count for name, count in self.routing_counts.items())
-        recent = set(recent_counts)
-        mixed = bool(recent & ROUTING_EXECUTION and "repo_inspect" in recent)
+        recent_counts = Counter(name for name, _ in self.routing_recent)
+        recent_intents = Counter(intent for _, intent in self.routing_recent)
+        base = sum(ROUTING_WEIGHTS.get(intent, 0) * count for intent, count in recent_intents.items())
+        lifetime_base = sum(ROUTING_WEIGHTS.get(intent, 0) * count for intent, count in self.routing_intent_counts.items())
+        mixed = bool(recent_intents["inspection"] and recent_intents["modification"])
         bonus = self.thresholds.routing_mixed_bonus if mixed else 0
         return {"score": base + bonus, "base": base, "mixed_bonus": bonus,
                 "lifetime_base": lifetime_base, "threshold": self.thresholds.routing_score,
                 "tool_counts": dict(self.routing_counts), "recent_tool_counts": dict(recent_counts),
+                "intent_counts": dict(self.routing_intent_counts), "recent_intent_counts": dict(recent_intents),
                 "recent_window": self.thresholds.routing_window,
-                "recent_tools": list(self.routing_recent)}
+                "recent_tools": [name for name, _ in self.routing_recent]}
 
     def simple_agent_probe(self):
         """Narrow, cheap recognition of explicit capability smoke tests, not a classifier."""
