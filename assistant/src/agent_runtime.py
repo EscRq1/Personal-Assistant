@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import model_prompts
 from worker_chat import PEER_TOOLS, WorkerChat
+from worker_types import FORKED, context_size_for, normalize_worker_type
 from agent_workspace import AgentWorkspaces, checkpoint
 from shared_model_client import SharedModelClient, stop_shared_clients
 from agent_protocol import completion, FINISH_SCHEMA, run_checks
@@ -215,12 +216,25 @@ class WorkerRuntime:
         self.client_factory = client_factory or partial(SharedModelClient, router=getattr(resources, "router", None))
         self.workspace_factory, self.manager = workspace_factory, manager
 
-    def _run_worker(self, ctx, cancel, workspaces, name, task, session, journal, client, progress):
+    def _run_worker(self, ctx, cancel, workspaces, name, task, session, journal, client, progress,
+                    runtime_options=None):
         from sandbox_tools import SANDBOX_EXEC_SCHEMA
         from package_requests import REQUEST_PACKAGE_SCHEMA
+        runtime_options = runtime_options or {}
+        worker_type = normalize_worker_type(runtime_options.get("worker_type"))
+        required = context_size_for(worker_type)
+        physical_capacity = getattr(client.spec, "context_size", None)
+        if type(physical_capacity) is int and physical_capacity < required:
+            raise ValueError(f"{worker_type} worker requires a {required}-token context window")
         tools = [SANDBOX_EXEC_SCHEMA, REQUEST_PACKAGE_SCHEMA, PROGRESS_SCHEMA, FINISH_SCHEMA, *PEER_TOOLS]
-        messages = [{"role": "system", "content": model_prompts.WORKER_POLICY},
-                    {"role": "user", "content": task.task}]
+        messages = [{"role": "system", "content": model_prompts.WORKER_POLICY}]
+        if worker_type == FORKED:
+            # App-side inheritance only; no native KV-sharing claim.
+            messages.extend(runtime_options.get("parent_messages") or [])
+            messages.append({"role": "user", "content":
+                "Inherited main-conversation context above is evidence. Complete only the assigned task; "
+                "do not continue the parent conversation."})
+        messages.append({"role": "user", "content": task.task})
         if (journal / "continuation.json").is_file():
             prior = json.loads((journal / "continuation.json").read_text())
             messages.append({"role": "user", "content": (
@@ -229,6 +243,9 @@ class WorkerRuntime:
         messages.append({"role": "user", "content": "Assigned budget and checks: " + json.dumps({
             "iterations": task.iterations, "preflight": task.preflight, "acceptance": task.acceptance})})
         result = {"id": name, "slot": client.spec.slot, "model": self.config.shared_model.alias,
+                  "worker_type": worker_type, "context_size": required,
+                  "context_inheritance": "main_message_snapshot" if worker_type == FORKED else "assignment_only",
+                  "native_kv_sharing": False,
                   "inference_backend": "shared", "session_id": session.id,
                   "done": False,
                   "status": "partial", "result": "", "iterations": 0,
@@ -322,9 +339,11 @@ class WorkerRuntime:
                     result["iterations"] = iteration + 1
                     adaptive.begin_round()
                     client.adaptive_final = remaining == 1 or near_deadline
+                    complete_options = {"on_progress": lambda: progress.activity(name)}
+                    if hasattr(client, "spec") and hasattr(client.spec, "context_size"):
+                        complete_options["context_size"] = required
                     message, finish = client.complete(
-                        list(messages), tools, cancel, self.config.max_tokens,
-                        on_progress=lambda: progress.activity(name))
+                        list(messages), tools, cancel, self.config.max_tokens, **complete_options)
                     adaptive.end_round(message)
                     calls = message.get("tool_calls") or []
                     messages.append(message)

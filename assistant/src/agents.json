@@ -16,9 +16,9 @@
   "max_transcript_bytes": 16000000,
   "workers": [
     {"slot": 1, "context_size": 65536},
-    {"slot": 2, "context_size": 65536},
+    {"slot": 2, "context_size": 131072},
     {"slot": 3, "context_size": 65536},
-    {"slot": 4, "context_size": 65536}
+    {"slot": 4, "context_size": 131072}
   ],
   "orchestrator": {
     "slot": 0,

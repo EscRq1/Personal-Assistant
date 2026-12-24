@@ -1,0 +1,146 @@
+import json
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "assistant/src"))
+from agent_config import AgentConfig, WorkerSpec
+from agent_orchestrator import WorkerPool, worker_control_tools
+from agent_protocol import assignment
+from worker_types import (FORKED, STANDARD, context_size_for, normalize_worker_type,
+                          slot_context_size, validate_parent_messages)
+
+
+class WorkerTypeTests(unittest.TestCase):
+    def test_schema_and_defaults(self):
+        config = AgentConfig(workers=(WorkerSpec(1), WorkerSpec(2, 131072)))
+        schemas = {item["function"]["name"]: item for item in worker_control_tools(config)}
+        for name in ("delegate_worker", "delegate_workers"):
+            properties = schemas[name]["function"]["parameters"]["properties"]
+            self.assertEqual(properties["worker_type"]["enum"], ["standard", "forked"])
+            self.assertEqual(properties["worker_type"]["default"], "standard")
+        batch = schemas["delegate_workers"]["function"]["parameters"]["properties"]["assignments"]["items"]
+        self.assertIn("worker_type", batch["properties"])
+        self.assertEqual(normalize_worker_type(None), STANDARD)
+        self.assertEqual(context_size_for(STANDARD), 65536)
+        self.assertEqual(context_size_for(FORKED), 131072)
+        with self.assertRaises(ValueError):
+            normalize_worker_type("fork")
+
+    def test_parent_snapshot_is_copied_and_validated(self):
+        source = [{"role": "user", "content": "parent"}]
+        copied = validate_parent_messages(source)
+        copied[0]["content"] = "changed"
+        self.assertEqual(source[0]["content"], "parent")
+        with self.assertRaises(ValueError):
+            validate_parent_messages([])
+        with self.assertRaises(ValueError):
+            validate_parent_messages([{"role": "invalid", "content": "x"}])
+
+    def pool(self, capacities):
+        pool = WorkerPool.__new__(WorkerPool)
+        pool.config = SimpleNamespace(max_iterations=4, default_iterations=2, max_agents=4,
+            orchestrator=SimpleNamespace(max_tasks=20))
+        pool.tasks, pool.task_sequence = {}, 0
+        pool.cancel = Mock()
+        pool.cancel.is_set.return_value = False
+        pool._harvest = Mock()
+        pool._capture_candidate = Mock(return_value=(None, {}))
+        pool.chat = Mock()
+        pool.slots = {f"worker{i+1}": {"task_id": None, "unavailable": False,
+            "client": SimpleNamespace(spec=SimpleNamespace(slot=i+1, context_size=size))}
+            for i, size in enumerate(capacities)}
+        pool.sessions = SimpleNamespace()
+        @contextmanager
+        def reserve(slot, cancel):
+            yield Mock()
+        pool.sessions.reserve = reserve
+        pool._schedule = Mock(side_effect=lambda submit, snapshot, task_id, worker_id, slot, task, source, prior, runtime_options=None: {
+            "task_id": task_id, "worker_id": worker_id, "worker_type": runtime_options["worker_type"],
+            "context_size": runtime_options["context_size"]})
+        return pool
+
+    def test_standard_and_forked_slot_selection(self):
+        pool = self.pool([65536, 131072])
+        pool.assistant_messages = [{"role": "user", "content": "main"}]
+        result = pool._dispatch_group([{"assignment": {"task": "x", "iterations": 1},
+            "worker_type": "forked"}], "")
+        self.assertEqual(result["accepted"][0]["worker_id"], "worker2")
+        self.assertEqual(result["accepted"][0]["context_size"], 131072)
+        pool = self.pool([65536])
+        with self.assertRaisesRegex(ValueError, "131072"):
+            pool._dispatch_group([{"assignment": {"task": "x", "iterations": 1},
+                "worker_type": "forked"}], "")
+        pool = self.pool([65536])
+        pool.assistant_messages = [{"role": "user", "content": "main"}]
+        result = pool._dispatch_group([{"assignment": {"task": "x", "iterations": 1}}], "")
+        self.assertEqual(result["accepted"][0]["worker_type"], "standard")
+
+    def test_mixed_batch_preserves_request_order_and_large_slots(self):
+        pool = self.pool([65536, 131072, 65536])
+        pool.assistant_messages = [{"role": "user", "content": "main"}]
+        requests = [
+            {"assignment": {"task": "standard", "iterations": 1}},
+            {"assignment": {"task": "forked", "iterations": 1}, "worker_type": "forked"},
+            {"assignment": {"task": "standard2", "iterations": 1}},
+        ]
+        result = pool._dispatch_group(requests, "")
+        self.assertEqual([x["worker_id"] for x in result["accepted"]], ["worker1", "worker2", "worker3"])
+        self.assertEqual([x["worker_type"] for x in result["accepted"]], ["standard", "forked", "standard"])
+        self.assertEqual(pool._schedule.call_args_list[1].kwargs["runtime_options"]["parent_messages"],
+                         [{"role": "user", "content": "main"}])
+
+    def test_forked_requires_backend_snapshot(self):
+        pool = self.pool([131072])
+        pool.assistant_messages = []
+        with self.assertRaisesRegex(ValueError, "snapshot"):
+            pool._dispatch_group([{"assignment": {"task": "x", "iterations": 1},
+                "worker_type": "forked"}], "")
+        pool._capture_candidate.assert_not_called()
+
+
+    def test_forked_worker_receives_parent_snapshot_and_budget(self):
+        pool = WorkerPool(AgentConfig.load(), Mock())
+        pool.chat = Mock()
+        pool.chat.receive.return_value = {}
+        task = assignment({"task": "Inspect", "iterations": 1}, 4, 2)
+        client, progress, workspaces = Mock(), Mock(), Mock()
+        client.spec.slot = 2
+        client.spec.context_size = 131072
+        progress.snapshot.return_value = {}
+        calls = []
+        def complete(messages, tools, *args, **kwargs):
+            calls.append((messages, kwargs))
+            return {"role": "assistant", "tool_calls": [{"id": "done", "function": {
+                "name": "finish_task", "arguments": json.dumps({
+                    "status": "completed", "result": "ok", "artifacts": [],
+                    "blockers": [], "next_step": ""})}}]}, "tool_calls"
+        client.complete.side_effect = complete
+        parent = [{"role": "user", "content": "main history"}]
+        with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules, {
+                "sandbox_tools": SimpleNamespace(SANDBOX_EXEC_SCHEMA={"function": {"name": "sandbox_exec"}}),
+                "package_requests": SimpleNamespace(REQUEST_PACKAGE_SCHEMA={"function": {"name": "request_package"}})}):
+            result = pool._run_worker(Mock(), threading.Event(), workspaces, "agent1", task,
+                SimpleNamespace(id="session"), Path(directory), client, progress,
+                {"worker_type": "forked", "context_size": 131072, "parent_messages": parent})
+        self.assertEqual(result["status"], "completed", result)
+        messages, options = calls[0]
+        self.assertIn({"role": "user", "content": "main history"}, messages)
+        self.assertEqual(options["context_size"], 131072)
+        self.assertEqual(result["context_inheritance"], "main_message_snapshot")
+        self.assertFalse(result["native_kv_sharing"])
+
+    def test_shipped_config_has_standard_and_forked_capacities(self):
+        config = AgentConfig.load()
+        sizes = [worker.context_size for worker in config.workers]
+        self.assertIn(65536, sizes)
+        self.assertIn(131072, sizes)
+
+
+if __name__ == "__main__":
+    unittest.main()

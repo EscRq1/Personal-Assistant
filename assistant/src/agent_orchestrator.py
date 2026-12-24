@@ -21,6 +21,8 @@ from statistics import median
 from worker_chat import BRIEF, CHAT_TOOL
 from agent_protocol import TASK_SCHEMA
 from agent_protocol import assignment, workspace_path
+from worker_types import (FORKED, STANDARD, WORKER_TYPES, context_size_for,
+                          normalize_worker_type, slot_context_size, validate_parent_messages)
 from agent_runtime import WorkerRuntime, BatchCancellation, ProgressReporter, active_batch
 from swarm_telemetry import SwarmTelemetry
 from agent_workspace import checkpoint, copy_snapshot, manifest, merge_snapshot
@@ -39,20 +41,22 @@ def worker_control_tools(config):
     task["properties"]["iterations"]["maximum"] = config.max_iterations
     worker_id = {"type": "string", "description": "Idle slot such as worker1. Omit for automatic placement."}
     source_task = {"type": "string", "description": "Finished task in this swarm, e.g. agent1. Excludes resume_from."}
+    worker_type = {"type": "string", "enum": list(WORKER_TYPES), "default": STANDARD,
+                   "description": "standard: assignment-only, 64k logical budget; forked: main-model message snapshot, 128k logical budget."}
     batch_item = deepcopy(task)
-    batch_item["properties"].update(worker_id=worker_id, source_task=source_task)
+    batch_item["properties"].update(worker_id=worker_id, source_task=source_task, worker_type=worker_type)
     return [
         deepcopy(CHAT_TOOL),
         function("delegate_workers", "Start independent tasks together. After partial launch retry only the "
                                      "assignments listed in unstarted_indices (zero-based).", {
-                     "shared_context": BRIEF,
+                     "shared_context": BRIEF, "worker_type": worker_type,
                      "assignments": {"type": "array", "items": batch_item, "minItems": 1,
                                      "maxItems": max(1, min(config.max_agents, len(config.workers)))}},
                  ("assignments",)),
         function("delegate_worker", "Start one task from the current candidate or a saved snapshot. "
                                     "Returns immediately.", {
                      "worker_id": worker_id, "shared_context": BRIEF,
-                     "assignment": task, "source_task": source_task},
+                     "assignment": task, "source_task": source_task, "worker_type": worker_type},
                  ("assignment",)),
         function("review_worker", "Resolve a health alert after inspect_worker. Use its review_id. Explain "
                                   "why to continue until reassessment or interrupt to save progress.", {
@@ -560,6 +564,7 @@ class WorkerPool(WorkerRuntime):
             "waiting_for_approval": [name for name, item in self.tasks.items()
                 if item.get("result") is None and self.progress.snapshot(name).get("phase") == "waiting_for_approval"],
             "workers": {name: {"slot": slot["client"].spec.slot,
+                    "context_size": slot_context_size(slot),
                     "state": "unavailable" if slot.get("unavailable") else (
                         "busy" if slot["task_id"] else "idle"), "task_id": slot["task_id"]}
                 for name, slot in self.slots.items()},
@@ -571,7 +576,9 @@ class WorkerPool(WorkerRuntime):
                 "interruption_requested": bool(item.get("interrupt_reason")),
                 "disposition": (item.get("disposition") if detailed or not item.get("disposition") else {
                     "action": item["disposition"]["action"], "reason": item["disposition"]["reason"][:200]}),
-                "report": report(item)}
+                "report": report(item),
+                "worker_type": item.get("worker_type", STANDARD),
+                "context_size": item.get("context_size", context_size_for(STANDARD))}
                 for task_id, item in self.tasks.items()},
             "supervision_required": self._pending_supervision(),
             "tasks_remaining": self.config.orchestrator.max_tasks - len(self.tasks),
@@ -585,26 +592,35 @@ class WorkerPool(WorkerRuntime):
             checkpoint(self.journal / "scheduler.json", self._board(detailed=True))
 
     def _dispatch(self, arguments):
-        if set(arguments) - {"worker_id", "assignment", "source_task", "shared_context"}:
+        if not isinstance(arguments, dict):
+            raise ValueError("delegate_worker arguments must be an object")
+        if set(arguments) - {"worker_id", "assignment", "source_task", "shared_context", "worker_type"}:
             raise ValueError("Unknown delegate_worker arguments")
-        return self._dispatch_group([arguments], arguments.get("shared_context", ""))["accepted"][0]
+        request = dict(arguments)
+        request["worker_type"] = normalize_worker_type(request.get("worker_type"))
+        return self._dispatch_group([request], request.get("shared_context", ""))["accepted"][0]
 
     def _dispatch_many(self, arguments):
+        if not isinstance(arguments, dict):
+            raise ValueError("delegate_workers arguments must be an object")
         items = arguments.get("assignments")
-        if (set(arguments) - {"assignments", "shared_context"} or not isinstance(items, list)
+        if (set(arguments) - {"assignments", "shared_context", "worker_type"} or not isinstance(items, list)
                 or not 1 <= len(items) <= min(self.config.max_agents, len(self.config.workers))):
             raise ValueError("Provide a nonempty assignments list within the configured worker limit")
+        batch_type = normalize_worker_type(arguments.get("worker_type"))
         requests = []
         for item in items:
             if not isinstance(item, dict):
                 raise ValueError("Each assignment must be an object")
             spec = dict(item)
+            item_type = normalize_worker_type(spec.pop("worker_type", batch_type))
             requests.append({"worker_id": spec.pop("worker_id", None),
-                             "source_task": spec.pop("source_task", None), "assignment": spec})
+                             "source_task": spec.pop("source_task", None),
+                             "worker_type": item_type, "assignment": spec})
         return self._dispatch_group(requests, arguments.get("shared_context", ""))
 
     def _dispatch_group(self, requests, brief):
-        """Preflight all items on the command thread, then submit without waiting for generations."""
+        """Preflight all items, then submit without waiting for generations."""
         self._harvest()
         if not isinstance(brief, str) or len(brief) > 6000:
             raise ValueError("shared_context must be text of at most 6000 characters")
@@ -614,18 +630,45 @@ class WorkerPool(WorkerRuntime):
                 if slot["task_id"] is None and not slot.get("unavailable")]
         if len(requests) > len(free):
             raise ValueError(f"Only {len(free)} idle workers. Submit fewer assignments.")
-        # Claim explicit IDs first so an earlier automatic placement cannot steal one.
-        for request in requests:
+        # Explicit IDs are claimed first, as in the original dispatcher.
+        chosen = {}
+        for index, request in enumerate(requests):
             name = request.get("worker_id")
             if name is not None:
                 if name not in free:
                     raise ValueError("Unknown, unavailable, busy or duplicate worker ID")
                 free.remove(name)
+                chosen[index] = name
+        # Reserve large slots for forked requests before automatic standard
+        # requests.  Standard automatic placement otherwise keeps FIFO order.
+        order = sorted((i for i in range(len(requests)) if i not in chosen),
+                       key=lambda i: normalize_worker_type(requests[i].get("worker_type")) != FORKED)
+        for index in order:
+            request = requests[index]
+            worker_type = normalize_worker_type(request.get("worker_type"))
+            required = context_size_for(worker_type)
+            eligible = [name for name in free if slot_context_size(self.slots[name]) >= required]
+            if not eligible:
+                raise ValueError(f"No idle {worker_type} slot has a {required}-token context window")
+            if worker_type == FORKED:
+                name = min(eligible, key=lambda n: (slot_context_size(self.slots[n]), n))
+            else:
+                # Prefer an exact 64k slot; do not consume a 128k slot for a
+                # standard request when an exact-capacity slot is available.
+                name = min(eligible, key=lambda n: (
+                    slot_context_size(self.slots[n]) != required,
+                    slot_context_size(self.slots[n]), n))
+            free.remove(name)
+            chosen[index] = name
         plan = []
-        for request in requests:
-            name = request.get("worker_id")
-            if name is None:
-                name = free.pop(0)
+        for index, request in enumerate(requests):
+            name = chosen[index]
+            worker_type = normalize_worker_type(request.get("worker_type"))
+            required = context_size_for(worker_type)
+            slot = self.slots[name]
+            if slot_context_size(slot) < required:
+                raise ValueError(f"{worker_type} worker requires a {required}-token context window; "
+                                 f"slot {name} has {slot_context_size(slot)}")
             task = assignment(request.get("assignment"), self.config.max_iterations,
                               self.config.default_iterations)
             source = request.get("source_task")
@@ -636,14 +679,16 @@ class WorkerPool(WorkerRuntime):
                 prior = self._finished(source)
                 if not prior["result"].get("snapshot_complete"):
                     raise ValueError("Source task has no complete saved snapshot")
-            plan.append((name, self.slots[name], task, source, prior))
+            parent = validate_parent_messages(getattr(self, "assistant_messages", [])) if worker_type == FORKED else None
+            options = {"worker_type": worker_type, "context_size": required,
+                       "parent_messages": parent, "native_kv_sharing": False}
+            plan.append((name, slot, task, source, prior, options))
 
         accepted = []
         with ExitStack() as leases:
             submits = [leases.enter_context(self.sessions.reserve(slot["client"].spec.slot, self.cancel))
                        for _, slot, *_ in plan]
             snapshot = self._capture_candidate()
-            # Publish the roster before the first generation. Never recycle IDs after partial starts.
             ids = [f"agent{self.task_sequence+i+1}" for i in range(len(plan))]
             self.task_sequence += len(ids)
             self.chat.register({key: item[2].task for key, item in zip(ids, plan)}, brief)
@@ -651,13 +696,13 @@ class WorkerPool(WorkerRuntime):
                 try:
                     if self.cancel.is_set():
                         raise InterruptedError("Dispatch cancelled")
-                    accepted.append(self._schedule(submit, snapshot, ids[index], *item))
+                    accepted.append(self._schedule(submit, snapshot, ids[index], *item[:5],
+                                                   runtime_options=item[5]))
                 except Exception as exc:
                     for unused in ids[index:]:
                         self.chat.close(unused)
                     if not accepted:
                         raise
-                    # Earlier tasks are live. Never instruct the caller to resubmit them.
                     return {"accepted": accepted, "unstarted_indices": list(range(index, len(plan))),
                             "error": "partial_dispatch", "message": str(exc)[:500]}
         return {"accepted": accepted}
@@ -672,7 +717,10 @@ class WorkerPool(WorkerRuntime):
             copy_snapshot(self.integration.workspace, current_snapshot, self.workspaces.manager.config, self.cancel)
         return current_snapshot, manifest(current_snapshot)
 
-    def _schedule(self, submit, snapshot, task_id, worker_id, slot, task, source_task, prior):
+    def _schedule(self, submit, snapshot, task_id, worker_id, slot, task, source_task, prior,
+                  runtime_options=None):
+        runtime_options = runtime_options or {"worker_type": STANDARD,
+                                              "context_size": context_size_for(STANDARD)}
         current_snapshot, current = snapshot
         source = self.workspaces.root / source_task / "workspace" if prior else (
             None if task.resume_from else current_snapshot)
@@ -714,14 +762,18 @@ class WorkerPool(WorkerRuntime):
         slot["task_id"] = task_id
         entry = {"worker_id": worker_id, "session": session, "result": None,
                  "disposition": None, "future": None, "assignment": task, "merge_base": merge_base,
-                 "cancel": BatchCancellation(self.cancel), "health_version": None}
+                 "cancel": BatchCancellation(self.cancel), "health_version": None,
+                 "worker_type": runtime_options.get("worker_type", STANDARD),
+                 "context_size": runtime_options.get("context_size", context_size_for(STANDARD)),
+                 "parent_message_count": len(runtime_options.get("parent_messages") or [])}
         self.tasks[task_id] = entry
         self.progress.set(task_id, "queued", 0, task.iterations)
         with self._supervision_lock:
             self._watched_tasks[task_id] = entry
         try:
             entry["future"] = submit(self.pool, self._run_worker, self.ctx, entry["cancel"],
-                self.workspaces, task_id, task, session, journal, slot["client"], self.progress)
+                self.workspaces, task_id, task, session, journal, slot["client"], self.progress,
+                runtime_options)
         except BaseException:
             with self._supervision_lock:
                 self._watched_tasks.pop(task_id, None)
@@ -731,6 +783,7 @@ class WorkerPool(WorkerRuntime):
         entry["future"].add_done_callback(lambda future: self.chat.close(task_id))
         entry["future"].add_done_callback(lambda future: self._notify("worker_done", task_id))
         return {"accepted": True, "task_id": task_id, "worker_id": worker_id, "iterations": task.iterations,
+                "worker_type": entry["worker_type"], "context_size": entry["context_size"],
                 "source": source_task or ("resume_from" if task.resume_from else "integrated_candidate")}
 
     def _finished(self, task_id):
