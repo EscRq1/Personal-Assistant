@@ -138,8 +138,24 @@ class WorkerTypeTests(unittest.TestCase):
     def test_shipped_config_has_standard_and_forked_capacities(self):
         config = AgentConfig.load()
         sizes = [worker.context_size for worker in config.workers]
-        self.assertIn(65536, sizes)
-        self.assertIn(131072, sizes)
+        self.assertEqual(sizes.count(65536), 4)
+        self.assertEqual(sizes.count(131072), 4)
+        self.assertEqual(config.max_agents, 8)
+        self.assertEqual(len(config.workers), 8)
+        self.assertEqual(config.shared_model.slots, 9)
+
+    def test_eight_slots_support_parallel_standard_and_forked(self):
+        pool = self.pool([65536] * 4 + [131072] * 4)
+        pool.assistant_messages = [{"role": "user", "content": "main"}]
+        requests = ([{"assignment": {"task": f"std{i}", "iterations": 1}} for i in range(4)]
+                    + [{"assignment": {"task": f"fork{i}", "iterations": 1},
+                        "worker_type": "forked"} for i in range(4)])
+        result = pool._dispatch_group(requests, "")
+        self.assertEqual(len(result["accepted"]), 8)
+        self.assertEqual([x["worker_type"] for x in result["accepted"]],
+                         ["standard"] * 4 + ["forked"] * 4)
+        self.assertEqual([x["context_size"] for x in result["accepted"]],
+                         [65536] * 4 + [131072] * 4)
 
 
 if __name__ == "__main__":
