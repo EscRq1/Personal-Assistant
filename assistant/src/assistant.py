@@ -1143,6 +1143,10 @@ class Controller:
                         if ctx.swarm is None:
                             ctx.swarm = LiveSwarm(self, ctx)
                             await asyncio.to_thread(ctx.swarm.start)
+                        if name in {"delegate_worker", "delegate_workers"}:
+                            # Synchronize immediately before dispatch, including
+                            # the first delegation that created the swarm.
+                            await asyncio.to_thread(ctx.swarm.command, "journal", {"messages": list(messages)})
                         result = await asyncio.to_thread(ctx.swarm.command, name, arguments)
                         if ctx.swarm.ended.is_set():
                             ctx.last_swarm_result = ctx.swarm.result

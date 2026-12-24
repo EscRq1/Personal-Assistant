@@ -14,6 +14,7 @@ import time
 from agent_config import AgentConfig, WorkerSpec
 from agent_orchestrator import WorkerPool, worker_control_tools
 from agent_workspace import checkpoint
+from worker_types import validate_parent_messages
 
 CONTROL_NAMES = {"worker_messages", "delegate_worker", "delegate_workers", "workers_status", "inspect_worker", "review_worker",
                  "interrupt_worker", "collect_worker", "collect_workers", "swarm_exec", "finish_swarm", "refresh_candidate"}
@@ -109,7 +110,7 @@ class LiveSwarm(WorkerPool):
                     self._scan_health()
                     value = self.snapshot()
                 elif name == "journal":
-                    self.assistant_messages = args["messages"]
+                    self.assistant_messages = validate_parent_messages(args.get("messages"), allow_empty=True)
                     checkpoint(self.journal / "transcript.json", self.assistant_messages)
                     value = {"saved": True}
                 elif name == "finish_swarm":

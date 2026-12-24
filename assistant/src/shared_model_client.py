@@ -73,19 +73,24 @@ class SharedModelClient:
     def wait_idle(self, cancel, timeout):
         self.router.sessions.wait_idle(timeout, cancel, self.spec.slot)
 
-    def complete(self, messages, tools, cancel, max_tokens, on_progress=None):
+    def complete(self, messages, tools, cancel, max_tokens, on_progress=None, context_size=None):
         # This lock serializes one conversation only. Other clients/slots run
         # concurrently and never acquire ResourceManager.lock during inference.
         with self._request_lock:
             if cancel.is_set():
                 raise InterruptedError("Shared request cancelled")
             reserve = max_tokens if max_tokens > 0 else 4096
+            physical_capacity = self.spec.context_size
+            capacity = physical_capacity if context_size is None else context_size
+            if (type(physical_capacity) is not int or physical_capacity < 1
+                    or type(capacity) is not int or capacity < 1 or capacity > physical_capacity):
+                raise ValueError("Invalid worker context capacity")
             if self.adaptive_control:
-                self.adaptive_control.prepare(messages, tools, self.spec.context_size, reserve=reserve)
+                self.adaptive_control.prepare(messages, tools, capacity, reserve=reserve)
                 estimated = self.adaptive_control.context_estimate
             else:
                 estimated = estimate_prompt_tokens(messages, tools)
-            if estimated + reserve > self.spec.context_size:
+            if estimated + reserve > capacity:
                 if self.adaptive_control:
                     self.adaptive_control.flag("context_capacity_stop")
                 raise ValueError("Worker context capacity estimate exceeded; continue from saved transcript/workspace with a focused assignment.")
@@ -105,8 +110,8 @@ class SharedModelClient:
                     raise InterruptedError("Shared request cancelled during capability discovery")
                 decision = self.adaptive_control.decision(self.adaptive_effort or policy.reasoning_effort,
                     enabled=policy.enable_thinking, final=self.adaptive_final, capabilities=caps,
-                    remaining_tokens=min(self.spec.context_size - estimated, max_tokens)
-                    if max_tokens > 0 else self.spec.context_size - estimated)
+                    remaining_tokens=min(capacity - estimated, max_tokens)
+                    if max_tokens > 0 else capacity - estimated)
                 apply_effort_policy(payload, decision)
             payload = self.router.sessions.request(payload, self.spec.slot)
             parts = urlsplit(self.url)
