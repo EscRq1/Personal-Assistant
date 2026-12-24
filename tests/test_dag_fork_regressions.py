@@ -38,6 +38,32 @@ class DagForkRegressionTests(unittest.TestCase):
         self.assertIsNotNone(control.dag)
         self.assertEqual(len(control.stages), 4)
 
+    def test_begin_task_schema_requires_exactly_one_planning_mode(self):
+        schema = next(t for t in TASK_TOOLS if t['function']['name'] == 'begin_task')
+        parameters = schema['function']['parameters']
+        self.assertEqual(parameters['oneOf'], [{'required': ['steps']}, {'required': ['dag']}])
+        self.assertNotIn('steps', parameters['required'])
+        self.assertNotIn('dag', parameters['required'])
+        control = AgentControl('Implement changes')
+        with self.assertRaisesRegex(ValueError, 'exactly one'):
+            control.control('begin_task', {
+                'objective': 'Implement changes', 'success_criteria': ['working patch'],
+                'steps': steps(), 'dag': DAG,
+            })
+
+    def test_dag_schema_exposes_only_canonical_node_fields(self):
+        from dag_plan import DAG_SCHEMA
+        node_schema = DAG_SCHEMA['properties']['nodes']['items']
+        self.assertEqual(node_schema['required'], ['id', 'stage', 'task', 'flags'])
+        self.assertEqual(set(node_schema['properties']), {
+            'id', 'stage', 'task', 'predecessors', 'flags', 'complexity', 'importance',
+        })
+        self.assertEqual(DAG_SCHEMA['properties']['nodes']['minItems'], 1)
+        self.assertEqual(node_schema['properties']['flags']['minItems'], 1)
+        self.assertEqual(node_schema['properties']['stage']['enum'], [
+            'exploration', 'implementation', 'execution_testing', 'delivery',
+        ])
+
     def test_begin_task_still_requires_a_planning_representation(self):
         control = AgentControl('Implement changes')
         with self.assertRaisesRegex(ValueError, 'steps or a DAG'):

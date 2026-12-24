@@ -55,10 +55,11 @@ def decoded(value):
     return value
 
 
-def obj_schema(name, description, properties, required=()):
+def obj_schema(name, description, properties, required=(), **parameter_keywords):
     return {"type": "function", "function": {"name": name, "description": description,
             "parameters": {"type": "object", "properties": properties,
-                           "required": list(required), "additionalProperties": False}}}
+                           "required": list(required), "additionalProperties": False,
+                           **parameter_keywords}}}
 
 
 STR = {"type": "string"}
@@ -71,11 +72,12 @@ TASK_TOOLS = [
                "and initialize later if complexity becomes evident. If required by the backend, call once. Choose ONE "
                "planning mode: (a) sequential stages via `steps` — 2–6 ordered major stages, each with a unique ID, "
                "title, phase and priority (Priority 0=30, 1=18, 2=10, 3=5; phase caps apply); or (b) a dependency "
-               "DAG via `dag` — nodes with explicit predecessors/successors that the backend schedules, running "
+               "DAG via `dag` — nodes with explicit predecessors that the backend schedules, running "
                "independent nodes in parallel and dependent nodes only after prerequisites complete. Provide `steps` "
                "OR `dag`, never both. Reuse existing work.",
                {"objective": STR, "steps": PLAN_SCHEMA, "dag": DAG_SCHEMA, "success_criteria": STRINGS,
-                "acceptance": {"type": "array", "items": CHECK_SCHEMA}}, ("objective", "success_criteria")),
+                "acceptance": {"type": "array", "items": CHECK_SCHEMA}}, ("objective", "success_criteria"),
+               oneOf=[{"required": ["steps"]}, {"required": ["dag"]}]),
     obj_schema("update_task", "Only after an explicit user append or resuming on a new turn. "
                "Replace pending stages only; current and previous stages and budgets are immutable.",
                {"objective": STR, "steps": PLAN_SCHEMA | {"minItems": 0}, "success_criteria": STRINGS,

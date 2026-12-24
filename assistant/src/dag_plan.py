@@ -441,21 +441,30 @@ def stages_for_task():
 
 
 DAG_SCHEMA = {
-    "type": "object", "description": "Optional backend DAG plan; fork creation is never a model tool.",
-    "properties": {"global_tool_budget": {"type": "integer", "minimum": 1, "maximum": GLOBAL_TOOL_BUDGET},
-                   "nodes": {"type": "array", "maxItems": MAX_NODES_PER_STAGE * len(STAGES), "items": {
-                       "type": "object", "additionalProperties": False,
-                       "properties": {"id": {"type": "string"}, "node_name": {"type": "string"}, "name": {"type": "string"},
-                           "stage": {"type": "string", "enum": list(STAGE_ALIASES)},
-                           "task": {"type": "string"}, "description": {"type": "string"},
-                           "predecessors": {"type": "array", "items": {"type": "string"}},
-                           "successors": {"type": "array", "items": {"type": "string"}},
-                           "flags": {"type": "array", "items": {"type": "string", "enum": sorted(FLAGS)}},
-                           "complexity": {"type": "string", "enum": sorted(COMPLEXITY)},
-                           "importance": {"type": "string", "enum": sorted(IMPORTANCE)},
-                           "dependencies": {"type": "array", "items": {"type": "string"}},
-                           "requirements": {"type": "array", "items": {"type": "string"}},
-                           "tool_budget": {"type": "integer", "minimum": 1, "maximum": MAX_NODE_TOOL_BUDGET},
-                           "parent_id": {"type": "string"}}}}},
-    "required": ["nodes"], "additionalProperties": False,
+    "type": "object",
+    "description": "Backend DAG plan. Use canonical node fields only; the backend derives reverse edges and tool budgets.",
+    "properties": {
+        "nodes": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": MAX_NODES_PER_STAGE * len(STAGES),
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "id": {"type": "string", "pattern": "^" + ID_RE.pattern + "$"},
+                    "stage": {"type": "string", "enum": list(STAGES)},
+                    "task": {"type": "string", "minLength": 1, "maxLength": 16000, "pattern": "\\S"},
+                    "predecessors": {"type": "array", "items": {"type": "string", "pattern": "^" + ID_RE.pattern + "$"}, "uniqueItems": True},
+                    "flags": {"type": "array", "minItems": 1, "maxItems": 16,
+                              "items": {"type": "string", "enum": sorted(FLAGS)}, "uniqueItems": True},
+                    "complexity": {"type": "string", "enum": sorted(COMPLEXITY)},
+                    "importance": {"type": "string", "enum": sorted(IMPORTANCE)},
+                },
+                "required": ["id", "stage", "task", "flags"],
+            },
+        },
+    },
+    "required": ["nodes"],
+    "additionalProperties": False,
 }
