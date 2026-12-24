@@ -18,6 +18,7 @@ from tools.estimate_tokens import estimate_tokens
 from agent_protocol import CHECK_SCHEMA, validate_checks
 from reasoning_capabilities import MENU_EFFORTS
 from task_plan import PLAN_SCHEMA, make_stages, inspection_call, staged_tools, stable_task_tools
+from dag_plan import DAG_SCHEMA, DAGPlan, build_dag, stages_for_task
 from routing_intent import WEIGHTS as ROUTING_WEIGHTS, routing_intent
 
 log = logging.getLogger(__name__)
@@ -67,10 +68,14 @@ TASK_TOOLS = [
                "deliverable requiring several distinct implementation/verification stages. Default to normal tool use. "
                "Do not initialize for questions, research, small edits, quick experiments, agent spawning, delegation, "
                "or capability smoke tests; multiple calls or workers alone are not enough. If uncertain, work normally "
-               "and initialize later if complexity becomes evident. If required by the backend, call once with 2–6 "
-               "ordered major stages. Reuse existing work. Priority 0=30, 1=18, 2=10, 3=5; phase caps apply.",
-               {"objective": STR, "steps": PLAN_SCHEMA, "success_criteria": STRINGS,
-                "acceptance": {"type": "array", "items": CHECK_SCHEMA}}, ("objective", "steps", "success_criteria")),
+               "and initialize later if complexity becomes evident. If required by the backend, call once. Choose ONE "
+               "planning mode: (a) sequential stages via `steps` — 2–6 ordered major stages, each with a unique ID, "
+               "title, phase and priority (Priority 0=30, 1=18, 2=10, 3=5; phase caps apply); or (b) a dependency "
+               "DAG via `dag` — nodes with explicit predecessors/successors that the backend schedules, running "
+               "independent nodes in parallel and dependent nodes only after prerequisites complete. Provide `steps` "
+               "OR `dag`, never both. Reuse existing work.",
+               {"objective": STR, "steps": PLAN_SCHEMA, "dag": DAG_SCHEMA, "success_criteria": STRINGS,
+                "acceptance": {"type": "array", "items": CHECK_SCHEMA}}, ("objective", "success_criteria")),
     obj_schema("update_task", "Only after an explicit user append or resuming on a new turn. "
                "Replace pending stages only; current and previous stages and budgets are immutable.",
                {"objective": STR, "steps": PLAN_SCHEMA | {"minItems": 0}, "success_criteria": STRINGS,
@@ -178,6 +183,7 @@ class AgentControl:
         self.resumed_from = None
         self.stages = []
         self.stage_index = 0
+        self.dag = None
         self.milestones = []
         self.task_status = "inactive"
         self.plan_update_allowed = False
@@ -199,6 +205,7 @@ class AgentControl:
                     context_estimate=self.context_estimate, observed_paths=sorted(self.observed_paths), mode=self.mode, phase=self.phase, objective=self.objective,
                     revision=self.revision, task_declared=self.task_declared, task_origin=self.task_origin,
                     routing=self.routing_snapshot(), plan=self.plan,
+                    dag=self.dag.to_dict() if self.dag is not None else None,
                     stages=self.stages, stage_index=self.stage_index, task_status=self.task_status, logical_task_id=self.logical_task_id,
                     milestones=self.milestones, plan_update_allowed=self.plan_update_allowed, criteria=self.criteria, current_step=self.current_step,
                     acceptance=self.acceptance, verification_results=self.verification_results, finalized=self.finalized,
@@ -778,13 +785,17 @@ class AgentControl:
         return {k: v for k, v in stage.items() if k not in {"call_ids", "tool_counts"}} if stage else None
 
     def task_state(self):
-        return {"task_id": self.logical_task_id, "task_status": self.task_status, "mode": self.mode,
+        state = {"task_id": self.logical_task_id, "task_status": self.task_status, "mode": self.mode,
                 "task_origin": self.task_origin, "phase": self.phase, "stages": [self.public_stage(s) for s in self.stages],
                 "active_stage": self.public_stage(self.active_stage()), "plan": self.plan, "criteria": self.criteria,
                 "acceptance": self.acceptance, "completion": self.completion,
                 "findings": self.findings, "resumed_from": self.resumed_from,
                 "milestones": [{k: v for k, v in m.items() if k not in {"stage", "evidence_ids"}} for m in self.milestones[-3:]],
                 "plan_update_allowed": self.plan_update_allowed, "routing_penalty": self.routing_penalty, "flags": sorted(self.active_flags)}
+        if self.dag is not None:
+            state["dag"] = self.dag.to_dict()
+            state["dag_ready"] = [n.id for n in self.dag.ready()]
+        return state
 
     def prompt_tools(self, tools):
         """Stable main-turn catalog, independent of task state and stage ID.
@@ -822,6 +833,37 @@ class AgentControl:
                 counts["unknown"] += missing
             stage["tool_counts"] = dict(counts)
         return Counter(stage["tool_counts"])
+
+    def dag_action(self, action, node_id=None, *, count=1, status="completed", result=None,
+                   allow_partial=False, refactor=False, children=None):
+        """Backend-owned DAG node operations. Never a model tool; fork workers use this too."""
+        if self.dag is None:
+            raise ValueError("No DAG is active for this task")
+        if action == "ready":
+            return [n.to_dict() for n in self.dag.ready(allow_partial=allow_partial)]
+        if action == "start":
+            node = self.dag.start(node_id, allow_partial=allow_partial)
+            self.checkpoint()
+            return {"action": "start", "node": node.to_dict(), "ready": [n.id for n in self.dag.ready()]}
+        if action == "charge":
+            remaining = self.dag.charge(node_id, count)
+            self.checkpoint()
+            return {"action": "charge", "node_id": node_id, "remaining": remaining,
+                    "global_remaining": self.dag.remaining()}
+        if action == "finish":
+            node = self.dag.finish(node_id, status, result)
+            self.checkpoint()
+            return {"action": "finish", "node": node.to_dict(), "ready": [n.id for n in self.dag.ready()]}
+        if action == "retry":
+            node = self.dag.retry(node_id, refactor=refactor)
+            self.checkpoint()
+            return {"action": "retry", "node": node.to_dict(), "ready": [n.id for n in self.dag.ready()]}
+        if action == "decompose":
+            new_nodes = self.dag.decompose(node_id, children or [])
+            self.checkpoint()
+            return {"action": "decompose", "children": [n.to_dict() for n in new_nodes],
+                    "ready": [n.id for n in self.dag.ready()]}
+        raise ValueError(f"Unknown DAG action: {action}")
 
     def charge_stage_calls(self, calls, available_names):
         """Atomic admission of an ordinary batch. Failed executions consume budget."""
@@ -960,7 +1002,19 @@ class AgentControl:
             criteria = bounded_list(args["success_criteria"])
             if not objective or not any(criteria):
                 raise ValueError("Objective and success criteria required")
-            stages = make_stages(args["steps"])
+            has_steps = "steps" in args and args["steps"] is not None
+            has_dag = "dag" in args and args["dag"] is not None
+            if has_steps == has_dag:
+                raise ValueError("Provide either steps or a DAG: exactly one planning representation is required")
+            if has_dag:
+                try:
+                    self.dag = build_dag(args["dag"])
+                except (ValueError, TypeError) as exc:
+                    raise ValueError(f"Invalid DAG: {exc}")
+                stages = make_stages(stages_for_task())
+            else:
+                self.dag = None
+                stages = make_stages(args["steps"])
             if self.routing_penalty == "skip_explore":
                 if len(stages) > 3 or any(s["phase"] == "explore" for s in stages):
                     raise ValueError(self.penalty_notice())
@@ -993,6 +1047,8 @@ class AgentControl:
             self.completed_steps = previous.get("completed_steps", [])
             self.findings = previous.get("findings", [])
             self.objective = previous["objective"]
+            saved_dag = previous.get("dag")
+            self.dag = DAGPlan.from_dict(saved_dag) if isinstance(saved_dag, dict) else None
             self.mode, self.task_status, self.task_origin, self.task_declared = "structured", "active", "resumed", True
             self.plan_update_allowed = True
             if previous["task_status"] == "checking":

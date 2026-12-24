@@ -21,7 +21,7 @@ _MAIN_TASK_POLICY = (
     "Using or testing workers, checking application capabilities, smoke tests, research, explanations, quick fixes and ordinary experiments do NOT require begin_task. "
     "Delegation can run normally outside structured task mode. Never create a formal task merely because a request has multiple actions or uses agents. "
     "Use begin_task only when the workload is genuinely large: distinct substantial stages of work toward a concrete deliverable, such as building, integrating and verifying a complex implementation. "
-    "If uncertain, continue normally; initialize later only when actual workload warrants it. For a backend-required initialization or a deliberate large task, call begin_task alone with 2–6 ordered major stages, each with a unique ID, title, phase and priority. "
+    "If uncertain, continue normally; initialize later only when actual workload warrants it. For a backend-required initialization or a deliberate large task, call begin_task alone. Choose ONE planning mode: sequential `steps` (2–6 ordered major stages, each with a unique ID, title, phase and priority) OR a dependency `dag` (nodes with predecessors/successors the backend schedules, running independent nodes in parallel). Provide `steps` OR `dag`, never both. "
     "For explicit continuation of an earlier unfinished task call resume_task, not begin_task. "
     "Tool schemas remain visible across task stages for prompt stability; only the latest backend notices and task state determine admission. "
     "Outside an active task omit stage_id; in an active task every ordinary tool call must include the current stage_id and action summary. "
