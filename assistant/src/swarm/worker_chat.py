@@ -1,6 +1,6 @@
 """One local, task-addressed mailbox per swarm. No inference or workspace access."""
 import threading
-from agent_workspace import checkpoint
+from swarm.agent_workspace import checkpoint
 
 BRIEF = {"type": "string", "maxLength": 6000,
          "description": "Briefing for workers in this dispatch only."}

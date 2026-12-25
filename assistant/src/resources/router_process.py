@@ -10,8 +10,8 @@ from pathlib import Path
 
 import requests
 
-from swarm_sessions import Sessions
-from reasoning_capabilities import EffortDiscovery, load_overrides
+from swarm.swarm_sessions import Sessions
+from resources.reasoning_capabilities import EffortDiscovery, load_overrides
 
 
 def executable(path):

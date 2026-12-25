@@ -11,10 +11,10 @@ import time
 
 from sandbox.package_cache import PackageError, validate_requests, MAX_CACHE_BYTES
 from sandbox.result import cap_text
-from user_approvals import approvals
+from common.user_approvals import approvals
 
 log = logging.getLogger(__name__)
-SCRIPT = Path(__file__).resolve().parent.parent / 'scripts' / 'download_sandbox_wheels.sh'
+SCRIPT = Path(__file__).resolve().parents[2] / 'scripts' / 'download_sandbox_wheels.sh'
 
 REQUEST_PACKAGE_SCHEMA = {
     'type': 'function', 'function': {
@@ -162,7 +162,7 @@ def _request_package(args, ctx, *, manager=None, session=None):
         if ctx.cancel_event.is_set():
             return {'status': 'cancelled'}
         if manager is None:
-            from sandbox_tools import get_manager
+            from sandbox.tools import get_manager
             manager = get_manager()
         if session is None:
             session = manager.get_or_create_for_context(ctx.sandbox_context_id or ctx.chat_id, ctx.cancel_event)

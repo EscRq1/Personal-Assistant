@@ -11,10 +11,10 @@ import queue
 import threading
 import time
 
-from agent_config import AgentConfig, WorkerSpec
-from agent_orchestrator import WorkerPool, worker_control_tools
-from agent_workspace import checkpoint
-from worker_types import validate_parent_messages
+from swarm.agent_config import AgentConfig, WorkerSpec
+from swarm.agent_orchestrator import WorkerPool, worker_control_tools
+from swarm.agent_workspace import checkpoint
+from swarm.worker_types import validate_parent_messages
 
 CONTROL_NAMES = {"worker_messages", "delegate_worker", "delegate_workers", "workers_status", "inspect_worker", "review_worker",
                  "interrupt_worker", "collect_worker", "collect_workers", "swarm_exec", "finish_swarm", "refresh_candidate"}
@@ -34,7 +34,7 @@ def live_tools():
                 "type": "string", "enum": ["assignment", "progress", "transcript", "preflight",
                                             "acceptance", "result", "continuation"],
                 "description": "Read the last 12,000 bytes of this journal instead of a file."}
-    from sandbox_tools import SANDBOX_EXEC_SCHEMA
+    from sandbox.tools import SANDBOX_EXEC_SCHEMA
     tool = deepcopy(SANDBOX_EXEC_SCHEMA)
     tool["function"]["name"] = "swarm_exec"
     tool["function"]["description"] = (
@@ -143,7 +143,7 @@ class LiveSwarm(WorkerPool):
                     except FileNotFoundError:
                         value["journal"] = {"name": journal_name, "not_yet_available": True}
                 elif name == "refresh_candidate":
-                    from agent_workspace import copy_snapshot, manifest, merge_snapshot
+                    from swarm.agent_workspace import copy_snapshot, manifest, merge_snapshot
                     if args:
                         raise ValueError("refresh_candidate takes no arguments")
                     import tempfile

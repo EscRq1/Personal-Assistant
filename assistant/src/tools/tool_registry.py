@@ -1,10 +1,10 @@
 from copy import deepcopy
 from typing import Callable, Any
 from .desktop_tools import DESKTOP_TOOL_SCHEMAS
-from user_approvals import ASK_DESKTOP_SCHEMA, ASK_WEB_SCHEMA, ASK_MEMORY_SCHEMA
-from package_requests import REQUEST_PACKAGE_SCHEMA
-from sandbox_tools import SANDBOX_EXEC_SCHEMA, SANDBOX_INSTALL_SCHEMA
-from repo_tool import REPO_SCHEMA
+from common.user_approvals import ASK_DESKTOP_SCHEMA, ASK_WEB_SCHEMA, ASK_MEMORY_SCHEMA
+from sandbox.package_requests import REQUEST_PACKAGE_SCHEMA
+from sandbox.tools import SANDBOX_EXEC_SCHEMA, SANDBOX_INSTALL_SCHEMA
+from tools.repo_tool import REPO_SCHEMA
 
 SUMMARY_PROMPT = {
     "summary": {"type": "string", "description": "UI label, e.g. Checking parser tests."}

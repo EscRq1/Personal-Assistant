@@ -24,16 +24,16 @@ from fastapi.responses import (
 
 from colorama import Fore, init
 from assistant import Controller, ExecutionContext
-import model_prompts
-from memory_manager import memory_manager, ALLOWED_PROFILE_FIELDS
+import common.model_prompts as model_prompts
+from memory.memory_manager import memory_manager, ALLOWED_PROFILE_FIELDS
 from tools.current_chat_search import set_current_chat, clear_current_chat
 from tools.estimate_tokens import estimate_tokens
 
 from pathlib import Path
-from run_settings import settings
-import chat_finalization
-from agent_control import rebind_task_context, delete_task_context
-from sandbox_uploads import (
+from common.run_settings import settings
+import memory.chat_finalization as chat_finalization
+from adaptive_routing.agent_control import rebind_task_context, delete_task_context
+from sandbox.uploads import (
     AskBodyLimitMiddleware,
     UploadError,
     VisionUpload,
@@ -50,7 +50,7 @@ from sandbox_uploads import (
     normalize_vision_upload,
 )
 
-from sandbox_tools import (
+from sandbox.tools import (
     bind_saved_chat,
     delete_context,
     get_manager as get_sandbox_manager,
@@ -74,7 +74,7 @@ async def lifespan(app: FastAPI):
         try:
             yield
         finally:
-            from agent_runtime import shutdown_delegations
+            from swarm.agent_runtime import shutdown_delegations
             drained = await asyncio.to_thread(shutdown_delegations, 30)
             if not drained:
                 print("[AGENTS] Shutdown cancelled workers; sandbox cleanup is still draining.")
@@ -89,7 +89,7 @@ app.add_middleware(AskBodyLimitMiddleware)
 
 @app.post("/approvals/{approval_id}/decision")
 async def approval_decision(approval_id: str, request: Request):
-    from user_approvals import approvals
+    from common.user_approvals import approvals
     # Decisions are forwarded by Electron's main process via IPC. Browser
     # origins (including sandboxed opaque/null origins) cannot approve tools.
     if request.headers.get("origin") is not None or request.headers.get("sec-fetch-site") is not None:

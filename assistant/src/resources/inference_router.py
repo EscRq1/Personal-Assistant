@@ -5,12 +5,16 @@ import re
 import threading
 import time
 from pathlib import Path
+import sys
+
+# Support both direct script execution and package imports.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import requests
 
-from llama_server_manager import LlamaRouterManager
-from swarm_sessions import ScheduledSessions, StrataSessions
-from router_process import RouterProcess, executable
+from resources.llama_server_manager import LlamaRouterManager
+from swarm.swarm_sessions import ScheduledSessions, StrataSessions
+from resources.router_process import RouterProcess, executable
 
 
 def _unique(pairs):

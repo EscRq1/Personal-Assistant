@@ -85,7 +85,7 @@ save_settings() {
   if [[ -v CHANGES[ASSISTANT_AGENT_CONFIG] ]]; then
     local py="${PYTHON:-python3}"
     if [[ -x .venv/bin/python ]]; then py=.venv/bin/python; fi
-    "$py" -c 'import sys; sys.path.insert(0, "assistant/src"); from agent_config import AgentConfig; AgentConfig.load()' || return 1
+    "$py" -c 'import sys; sys.path.insert(0, "assistant/src"); from swarm.agent_config import AgentConfig; AgentConfig.load()' || return 1
   fi
   if [[ -n "$ENGINE_SETTINGS" ]]; then save_engine || return 1; fi
   (( ${#CHANGES[@]} )) || return 0
@@ -182,14 +182,14 @@ check_engine() {
 import configparser
 import sys
 sys.path.insert(0, "assistant/src")
-from model_catalog import read_models
+from resources.model_catalog import read_models
 try:
     print(f"[llama] {sys.argv[1]} | aliases: {', '.join(read_models(sys.argv[1]))}")
 except (OSError, ValueError, configparser.Error) as exc:
     raise SystemExit(f"Invalid llama.cpp configuration: {exc}") from exc
 PYTHON
-  elif [[ -f assistant/src/inference_router.py ]]; then
-    "$py" assistant/src/inference_router.py
+  elif [[ -f assistant/src/resources/inference_router.py ]]; then
+    "$py" assistant/src/resources/inference_router.py
   else
     echo "Install the multi-engine backend before selecting $ASSISTANT_ENGINE." >&2
     return 1

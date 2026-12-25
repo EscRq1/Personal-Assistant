@@ -7,11 +7,11 @@ import hashlib
 import re
 
 
-from resource_manager import resource_manager
+from resources.resource_manager import resource_manager
 from colorama import Fore, init
 import chromadb
 
-from rag_gates import (
+from memory.rag_gates import (
     RAGGate,
     MEMORY_ANCHORS,
     CONVERSATIONAL_ANCHORS,
@@ -55,7 +55,7 @@ class MemoryManager:
     def __init__(self, db_path=None):
         if db_path is None:
             base = os.path.dirname(os.path.abspath(__file__))
-            db_path = os.path.join(base, "../memory_db")
+            db_path = os.path.join(base, "../../memory_db")
 
         self.persist_directory = db_path
 

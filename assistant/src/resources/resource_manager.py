@@ -272,7 +272,7 @@ class ResourceManager:
             "[RESOURCE MANAGER] loading Jina reranker..."
         )
 
-        from jina_reranker import JinaReranker
+        from resources.jina_reranker import JinaReranker
 
         self._jina = JinaReranker(
             device="cuda",

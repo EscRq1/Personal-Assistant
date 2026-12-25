@@ -1,7 +1,7 @@
 """Worker tool loop, structured reports, progress, and cancellation for shared slots."""
 from __future__ import annotations
 
-from agent_control import AgentControl, EFFORTS
+from adaptive_routing.agent_control import AgentControl, EFFORTS
 
 import json
 import logging
@@ -11,12 +11,12 @@ from contextlib import contextmanager
 from functools import partial
 from types import SimpleNamespace
 
-import model_prompts
-from worker_chat import PEER_TOOLS, WorkerChat
-from worker_types import FORKED, context_size_for, normalize_worker_type
-from agent_workspace import AgentWorkspaces, checkpoint
-from shared_model_client import SharedModelClient, stop_shared_clients
-from agent_protocol import completion, FINISH_SCHEMA, run_checks
+import common.model_prompts as model_prompts
+from swarm.worker_chat import PEER_TOOLS, WorkerChat
+from swarm.worker_types import FORKED, context_size_for, normalize_worker_type
+from swarm.agent_workspace import AgentWorkspaces, checkpoint
+from swarm.shared_model_client import SharedModelClient, stop_shared_clients
+from swarm.agent_protocol import completion, FINISH_SCHEMA, run_checks
 
 log = logging.getLogger(__name__)
 _active_lock = threading.Lock()
@@ -218,8 +218,8 @@ class WorkerRuntime:
 
     def _run_worker(self, ctx, cancel, workspaces, name, task, session, journal, client, progress,
                     runtime_options=None):
-        from sandbox_tools import SANDBOX_EXEC_SCHEMA
-        from package_requests import REQUEST_PACKAGE_SCHEMA
+        from sandbox.tools import SANDBOX_EXEC_SCHEMA
+        from sandbox.package_requests import REQUEST_PACKAGE_SCHEMA
         runtime_options = runtime_options or {}
         worker_type = normalize_worker_type(runtime_options.get("worker_type"))
         required = context_size_for(worker_type)
@@ -538,7 +538,7 @@ class WorkerRuntime:
             else:
                 if ctx is None:
                     return {"error": "missing_approval_context"}
-                from package_requests import request_package
+                from sandbox.package_requests import request_package
                 # Preserve the child/batch cancellation chain but route decisions
                 # through the parent turn's UI stream. Never resolve its sandbox.
                 approval_ctx = SimpleNamespace(

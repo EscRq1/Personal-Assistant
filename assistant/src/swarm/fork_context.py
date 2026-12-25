@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import copy
 import json
 
-from dag_plan import FORK_CONTEXT_SIZE
+from adaptive_routing.dag_plan import FORK_CONTEXT_SIZE
 from tools.estimate_tokens import estimate_tokens
 
 MAX_PARENT_MESSAGES = 128

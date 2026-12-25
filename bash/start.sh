@@ -15,9 +15,9 @@ if (( CHECK_ONLY == 1 )); then
   exit 0
 fi
 if (( CHECK_ONLY == 2 )); then
-  [[ -f assistant/src/router_smoke.py ]] || { echo "--smoke requires the multi-engine patch" >&2; exit 1; }
-  if [[ -x .venv/bin/python ]]; then exec .venv/bin/python assistant/src/router_smoke.py; fi
-  exec "${PYTHON:-python3}" assistant/src/router_smoke.py
+  [[ -f assistant/src/resources/router_smoke.py ]] || { echo "--smoke requires the multi-engine patch" >&2; exit 1; }
+  if [[ -x .venv/bin/python ]]; then exec .venv/bin/python assistant/src/resources/router_smoke.py; fi
+  exec "${PYTHON:-python3}" assistant/src/resources/router_smoke.py
 fi
 
 export API_PORT="${API_PORT:-5000}"

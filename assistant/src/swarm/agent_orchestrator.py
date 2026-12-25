@@ -18,14 +18,14 @@ from dataclasses import asdict
 from collections import deque
 from statistics import median
 
-from worker_chat import BRIEF, CHAT_TOOL
-from agent_protocol import TASK_SCHEMA
-from agent_protocol import assignment, workspace_path
-from worker_types import (FORKED, STANDARD, WORKER_TYPES, context_size_for,
+from swarm.worker_chat import BRIEF, CHAT_TOOL
+from swarm.agent_protocol import TASK_SCHEMA
+from swarm.agent_protocol import assignment, workspace_path
+from swarm.worker_types import (FORKED, STANDARD, WORKER_TYPES, context_size_for,
                           normalize_worker_type, slot_context_size, validate_parent_messages)
-from agent_runtime import WorkerRuntime, BatchCancellation, ProgressReporter, active_batch
-from swarm_telemetry import SwarmTelemetry
-from agent_workspace import checkpoint, copy_snapshot, manifest, merge_snapshot
+from swarm.agent_runtime import WorkerRuntime, BatchCancellation, ProgressReporter, active_batch
+from swarm.swarm_telemetry import SwarmTelemetry
+from swarm.agent_workspace import checkpoint, copy_snapshot, manifest, merge_snapshot
 from sandbox.session import SessionState
 
 log = logging.getLogger(__name__)
@@ -102,7 +102,7 @@ class WorkerPool(WorkerRuntime):
             return self._run(ctx)
 
     def _run(self, ctx):
-        from sandbox_tools import get_manager
+        from sandbox.tools import get_manager
         batch_id = uuid.uuid4().hex
         self._condition = threading.Condition()
         self._events = deque(maxlen=256)
@@ -814,7 +814,7 @@ class WorkerPool(WorkerRuntime):
                     "progress": self.progress.snapshot(task_id), "health": self._health(item, task_id),
                     "assignment": asdict(item["assignment"])}
             if arguments.get("path") is not None:
-                from agent_workspace import live_preview
+                from swarm.agent_workspace import live_preview
                 view.update(live_preview(self.workspaces.manager, item["session"], arguments["path"], self.cancel))
             return view
         item["status_seen"] = True

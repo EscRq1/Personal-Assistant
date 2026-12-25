@@ -1,8 +1,12 @@
 """Opt-in real engine test. No Electron, sandbox, chat history or Jina needed."""
 import json
+import sys
+from pathlib import Path
 
-from inference_router import create_router
-from resource_manager import ResourceManager
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from resources.inference_router import create_router
+from resources.resource_manager import ResourceManager
 
 
 def probe(router, resource, alias, stream):

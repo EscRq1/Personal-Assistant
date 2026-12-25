@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from dag_plan import DAGPlan, MAX_ACTIVE_FORK_WORKERS, MAX_NODES_PER_STAGE
+from adaptive_routing.dag_plan import DAGPlan, MAX_ACTIVE_FORK_WORKERS, MAX_NODES_PER_STAGE
 
 
 @dataclass

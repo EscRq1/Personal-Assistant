@@ -8,12 +8,12 @@ import socket
 from copy import deepcopy
 
 
-import model_prompts
-from reasoning_capabilities import apply_effort_policy
-from agent_control import AgentControl, TASK_TOOLS, CONTROL_NAMES as TASK_CONTROL_NAMES, main_journal
-from desktop_manager import DesktopManager
-from user_approvals import ask_desktop_access, ask_tool_access, has_tool_access, approvals, permission_snapshot, tool_access_error, TOOL_ACCESS
-from package_requests import request_package
+import common.model_prompts as model_prompts
+from resources.reasoning_capabilities import apply_effort_policy
+from adaptive_routing.agent_control import AgentControl, TASK_TOOLS, CONTROL_NAMES as TASK_CONTROL_NAMES, main_journal
+from desktop.manager import DesktopManager
+from common.user_approvals import ask_desktop_access, ask_tool_access, has_tool_access, approvals, permission_snapshot, tool_access_error, TOOL_ACCESS
+from sandbox.package_requests import request_package
 from tools.desktop_tools import (
     DESKTOP_INSTRUCTIONS, DESKTOP_NAMES,
     prepare_desktop_results, append_tool_results,
@@ -35,14 +35,14 @@ from tools.execute import (
 )
 
 from colorama import Fore
-from resource_manager import resource_manager
-from memory_manager import memory_manager
-from inference_router import create_router
+from resources.resource_manager import resource_manager
+from memory.memory_manager import memory_manager
+from resources.inference_router import create_router
 from tools.estimate_tokens import estimate_tokens
 
-from sandbox_tools import sandbox_exec as execute_sandbox_tool
-from sandbox_tools import sandbox_install as install_sandbox_packages
-from live_swarm import LiveSwarm, CONTROL_NAMES, live_tools, close_swarm
+from sandbox.tools import sandbox_exec as execute_sandbox_tool
+from sandbox.tools import sandbox_install as install_sandbox_packages
+from swarm.live_swarm import LiveSwarm, CONTROL_NAMES, live_tools, close_swarm
 
 # Request-scoped context propagated through asyncio.to_thread().
 _execution_context = ContextVar("execution_context", default=None)
@@ -1063,8 +1063,8 @@ class Controller:
                         if control.task_status == "checking" and control.acceptance:
                             ctx.task_event("task_verification", "running", f"Running {len(control.acceptance)} acceptance checks", source="backend")
                             def verify_main():
-                                from sandbox_tools import get_manager
-                                from agent_protocol import run_checks
+                                from sandbox.tools import get_manager
+                                from swarm.agent_protocol import run_checks
                                 manager = get_manager()
                                 session = manager.get_or_create_for_context(ctx.sandbox_context_id or ctx.chat_id, ctx.cancel_event)
                                 return run_checks(manager, session, control.acceptance, ctx.cancel_event, "acceptance")
@@ -1853,7 +1853,7 @@ class Controller:
         return install_sandbox_packages(args, _execution_context.get())
 
     def repo_inspect(self, **args):
-        from repo_tool import repo_command
+        from tools.repo_tool import repo_command
         try:
             command = repo_command(args)
         except ValueError as exc:

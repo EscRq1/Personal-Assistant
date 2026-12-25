@@ -15,11 +15,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from tools.estimate_tokens import estimate_tokens
-from agent_protocol import CHECK_SCHEMA, validate_checks
-from reasoning_capabilities import MENU_EFFORTS
-from task_plan import PLAN_SCHEMA, make_stages, inspection_call, staged_tools, stable_task_tools
-from dag_plan import DAG_SCHEMA, DAGPlan, build_dag, stages_for_task
-from routing_intent import WEIGHTS as ROUTING_WEIGHTS, routing_intent
+from swarm.agent_protocol import CHECK_SCHEMA, validate_checks
+from resources.reasoning_capabilities import MENU_EFFORTS
+from adaptive_routing.task_plan import PLAN_SCHEMA, make_stages, inspection_call, staged_tools, stable_task_tools
+from adaptive_routing.dag_plan import DAG_SCHEMA, DAGPlan, build_dag, stages_for_task
+from adaptive_routing.routing_intent import WEIGHTS as ROUTING_WEIGHTS, routing_intent
 
 log = logging.getLogger(__name__)
 _journal_lock = threading.RLock()

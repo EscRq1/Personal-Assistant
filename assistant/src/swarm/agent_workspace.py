@@ -6,7 +6,7 @@ import json
 import os
 import threading
 from pathlib import Path
-from agent_protocol import workspace_path
+from swarm.agent_protocol import workspace_path
 
 from sandbox.session import SessionState
 from sandbox.workspace import SKIP_DIRS, _copy_node, _open_directory

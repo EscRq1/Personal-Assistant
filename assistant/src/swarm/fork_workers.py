@@ -10,10 +10,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import threading
 
-from agent_protocol import Assignment, validate_checks
-from dag_execution import DAGExecution
-from dag_plan import DAGPlan, FORK_CONTEXT_SIZE, MAX_ACTIVE_FORK_WORKERS
-from fork_context import capabilities, inherit_messages, parent_snapshot
+from swarm.agent_protocol import Assignment, validate_checks
+from adaptive_routing.dag_execution import DAGExecution
+from adaptive_routing.dag_plan import DAGPlan, FORK_CONTEXT_SIZE, MAX_ACTIVE_FORK_WORKERS
+from swarm.fork_context import capabilities, inherit_messages, parent_snapshot
 
 
 @dataclass

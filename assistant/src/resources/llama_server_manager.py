@@ -2,8 +2,8 @@
 import os
 from pathlib import Path
 
-from model_catalog import read_models
-from router_process import RouterProcess, executable
+from resources.model_catalog import read_models
+from resources.router_process import RouterProcess, executable
 
 
 class LlamaRouterManager(RouterProcess):

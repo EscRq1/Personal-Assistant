@@ -12,12 +12,13 @@ import threading
 import time
 from pathlib import Path
 
-from desktop_control.models import ActRequest, Settings
-from desktop_control.protocol import receive_message, send_message
-from user_approvals import has_desktop_access
+from desktop.models import ActRequest, Settings
+from desktop.protocol import receive_message, send_message
+from common.user_approvals import has_desktop_access
 
 log = logging.getLogger(__name__)
-PROJECT_DIR = Path(__file__).resolve().parent
+SOURCE_DIR = Path(__file__).resolve().parent.parent
+PROJECT_DIR = SOURCE_DIR
 
 
 def interrupted(ctx):
@@ -67,7 +68,7 @@ class DesktopManager:
         return [
             sys.executable,
             "-m",
-            "desktop_control.runtime",
+            "desktop.runtime",
             "--fd",
             str(fd),
             "--mode",
@@ -97,7 +98,7 @@ class DesktopManager:
                 self.connection.settimeout(5)
                 self.process = subprocess.Popen(
                     self._worker_command(child.fileno()),
-                    cwd=PROJECT_DIR,
+                    cwd=SOURCE_DIR,
                     pass_fds=(child.fileno(),),
                     start_new_session=True,
                 )

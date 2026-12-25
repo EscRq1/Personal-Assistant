@@ -15,8 +15,8 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
-from reasoning_capabilities import apply_effort_policy
-from agent_control import estimate_prompt_tokens
+from resources.reasoning_capabilities import apply_effort_policy
+from adaptive_routing.agent_control import estimate_prompt_tokens
 
 _clients = set()
 _registry_lock = threading.Lock()
