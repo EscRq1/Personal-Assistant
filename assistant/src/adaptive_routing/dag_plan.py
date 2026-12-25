@@ -20,7 +20,7 @@ STAGE_ALIASES = {
 PHASE_FOR_STAGE = {"exploration": "explore", "implementation": "implement",
                    "execution_testing": "verify", "delivery": "finalize"}
 ROUTING_POINTS = 20                 # Existing AgentControl routing threshold.
-GLOBAL_TOOL_BUDGET = 20             # Default DAG execution envelope.
+GLOBAL_TOOL_BUDGET = 63             # Default DAG execution envelope.
 MAX_NODES_PER_STAGE = 3
 MAX_ACTIVE_FORK_WORKERS = 3
 MAIN_SLOTS_PER_STAGE = 1
@@ -28,7 +28,7 @@ FORK_SLOTS_PER_STAGE = 2
 FORK_CONTEXT_SIZE = 128 * 1024
 RETRY_TOOL_BUDGET = 2
 REFACTOR_TOOL_BUDGET = 2
-MAX_NODE_TOOL_BUDGET = 8
+MAX_NODE_TOOL_BUDGET = 30
 MAX_RETRIES = 2
 MAX_DECOMPOSITIONS = 2
 FLAGS = frozenset({"backend_implementation", "frontend_implementation",
@@ -80,7 +80,7 @@ def node_budget(flags, complexity="medium", importance="medium"):
         raise ValueError("Invalid node complexity or importance")
     if flags - FLAGS:
         raise ValueError("Unknown node flags: " + ", ".join(sorted(flags - FLAGS)))
-    value = {"low": 2, "medium": 4, "high": 6}[complexity]
+    value = {"low": 4, "medium": 8, "high": 14}[complexity]
     value += {"low": -1, "medium": 0, "high": 2}[importance]
     value += int(bool(flags & IMPLEMENTATION_FLAGS))
     value += int("testing" in flags)
@@ -140,10 +140,10 @@ class DAGNode:
         requirements = _strings(raw.get("requirements"), f"{ident}.requirements")
         desired = node_budget(flags, complexity, importance)
         requested = raw.get("tool_budget", desired)
-        if type(requested) is not int or not 1 <= requested <= MAX_NODE_TOOL_BUDGET:
+        if type(requested) is not int or not 1 <= requested <= MAX_NODE_TOOL_BUDGET + MAX_RETRIES * RETRY_TOOL_BUDGET:
             raise ValueError(f"{ident}.tool_budget must be between 1 and {MAX_NODE_TOOL_BUDGET}")
         # The backend ceiling is derived from flags; a model request can only reduce it.
-        budget = min(requested, desired)
+        budget = requested if "status" in raw else min(requested, desired)
         parent = raw.get("parent_id")
         parent = None if parent is None else _ident(parent, f"{ident}.parent_id")
         node = cls(ident, stage, task, predecessors, successors, flags, complexity, importance,
@@ -198,7 +198,7 @@ class DAGPlan:
             self._allocate_budgets()
         else:
             for node in self.nodes:
-                if type(node.tool_budget) is not int or not 1 <= node.tool_budget <= MAX_NODE_TOOL_BUDGET:
+                if type(node.tool_budget) is not int or not 1 <= node.tool_budget <= MAX_NODE_TOOL_BUDGET + MAX_RETRIES * RETRY_TOOL_BUDGET:
                     raise ValueError(f"Invalid persisted budget for {node.id}")
         if type(self.used_tools) is not int or not 0 <= self.used_tools <= self.global_tool_budget:
             raise ValueError("Invalid persisted DAG tool usage")
@@ -235,6 +235,8 @@ class DAGPlan:
                     if ident == node.id:
                         raise ValueError(f"{node.id} cannot reference itself")
             for predecessor in node.predecessors:
+                if STAGES.index(by_id[predecessor].stage) > STAGES.index(node.stage):
+                    raise ValueError("Dependency cannot point backwards across stages")
                 if node.id not in by_id[predecessor].successors:
                     raise ValueError(f"Edge {predecessor}->{node.id} must be present in both directions")
             for successor in node.successors:
@@ -278,16 +280,22 @@ class DAGPlan:
         raise KeyError(ident)
 
     def ready(self, allow_partial=False):
-        return [node for node in self.nodes if node.status == "pending" and
+        unfinished = [n for n in self.nodes if n.status in {"pending", "running"}]
+        if not unfinished:
+            return []
+        stage = min(STAGES.index(n.stage) for n in unfinished)
+        return [node for node in unfinished if node.status == "pending" and
+                STAGES.index(node.stage) == stage and
                 all(self.node(p).status in {"completed", "decomposed"} or
-                    (allow_partial and self.node(p).status == "partial") for p in node.predecessors)]
+                    (allow_partial and p not in node.dependencies and self.node(p).status == "partial")
+                    for p in node.predecessors)]
 
     def charge(self, node_id, count=1):
         if type(count) is not int or count < 1:
             raise ValueError("Tool charge must be a positive integer")
         node = self.node(node_id)
         used = node.result.get("used_tools", 0)
-        if node.status in {"completed", "failed", "blocked", "decomposed"}:
+        if node.status != "running":
             raise ValueError("Cannot charge a terminal node")
         if used + count > node.tool_budget or self.used_tools + count > self.global_tool_budget:
             raise ValueError("DAG tool budget exhausted")
@@ -316,6 +324,8 @@ class DAGPlan:
         node = self.node(node_id)
         if node.status != "running":
             raise ValueError("Node must be running before it can finish")
+        if status == "completed" and not set(node.requirements) <= set((result or {}).get("satisfied_requirements", [])):
+            raise ValueError("Node requirements not satisfied")
         node.status = status
         if isinstance(result, dict):
             used = node.result.get("used_tools", 0)
@@ -333,7 +343,7 @@ class DAGPlan:
         if self.remaining() < amount:
             raise ValueError("Insufficient global budget for retry")
         used = node.result.get("used_tools", 0)
-        if used + node.tool_budget + amount > MAX_NODE_TOOL_BUDGET + MAX_RETRIES * RETRY_TOOL_BUDGET:
+        if node.tool_budget + amount > MAX_NODE_TOOL_BUDGET + MAX_RETRIES * RETRY_TOOL_BUDGET:
             raise ValueError("Node retry budget ceiling reached")
         node.tool_budget += amount
         if refactor and "refactor" not in node.flags:
@@ -365,6 +375,9 @@ class DAGPlan:
         for successor in old_successors:
             succ = by_id[successor]
             succ.predecessors = [p for p in succ.predecessors if p != node_id]
+            if node_id in succ.dependencies:
+                succ.dependencies.remove(node_id)
+                succ.dependencies.extend(raw["id"] for raw in children)
         parent.successors = []
         parent.status = "decomposed"
         parent.decompositions += 1
@@ -376,8 +389,8 @@ class DAGPlan:
             child = DAGNode.from_dict(item)
             if child.id in by_id or any(child.id == n.id for n in new_nodes):
                 raise ValueError(f"Duplicate child node ID: {child.id}")
-            if STAGES.index(child.stage) < STAGES.index(parent.stage):
-                raise ValueError("Decomposition cannot move a node to an earlier stage")
+            if child.stage != parent.stage:
+                raise ValueError("Decomposition must stay in the parent stage")
             new_nodes.append(child)
             by_id[child.id] = child
         # Children depend on the decomposed parent; old successors depend on all
@@ -394,7 +407,7 @@ class DAGPlan:
                     succ.predecessors.append(child.id)
                 if successor not in child.successors:
                     child.successors.append(successor)
-        combined = DAGPlan(working + new_nodes, self.global_tool_budget, self.used_tools, self.revision)
+        combined = DAGPlan(working + new_nodes, self.global_tool_budget, self.used_tools, self.revision, restore=True)
         self.nodes = combined.nodes
         self.used_tools = combined.used_tools
         self.revision += 1
@@ -431,6 +444,9 @@ def build_dag(raw, *, global_tool_budget=GLOBAL_TOOL_BUDGET):
         raw = raw.get("nodes", [])
     if not isinstance(raw, list):
         raise ValueError("DAG nodes must be a list")
+    for item in raw:
+        if not isinstance(item, dict) or set(item) & {"status", "attempts", "retries", "decompositions", "result", "parent_id", "remaining_budget"}:
+            raise ValueError("Runtime DAG fields are backend-owned")
     return DAGPlan([DAGNode.from_dict(item) for item in raw], global_tool_budget)
 
 
@@ -460,6 +476,8 @@ DAG_SCHEMA = {
                               "items": {"type": "string", "enum": sorted(FLAGS)}, "uniqueItems": True},
                     "complexity": {"type": "string", "enum": sorted(COMPLEXITY)},
                     "importance": {"type": "string", "enum": sorted(IMPORTANCE)},
+                    "requirements": {"type": "array", "items": {"type": "string"}},
+                    "dependencies": {"type": "array", "items": {"type": "string"}},
                 },
                 "required": ["id", "stage", "task", "flags"],
             },

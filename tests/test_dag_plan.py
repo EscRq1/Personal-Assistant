@@ -22,11 +22,11 @@ class DAGTests(unittest.TestCase):
             node('deliver', 'delivery', ['delivery'], ['test']),
         ])
         self.assertEqual([n.id for n in plan.ready()], ['backend', 'frontend'])
-        self.assertLessEqual(sum(n.tool_budget for n in plan.nodes), 20)
+        self.assertLessEqual(sum(n.tool_budget for n in plan.nodes), 63)
         plan.start('backend')
         plan.charge('backend', 2)
         self.assertEqual(plan.remaining('backend'), plan.node('backend').tool_budget - 2)
-        self.assertEqual(plan.remaining(), 20 - 2)
+        self.assertEqual(plan.remaining(), 63 - 2)
         plan.finish('backend')
         self.assertNotIn('backend', [n.id for n in plan.ready()])
 
@@ -88,7 +88,7 @@ class DAGTaskIntegrationTests(unittest.TestCase):
             self.assertEqual([stage['phase'] for stage in result['stages']],
                              ['explore', 'implement', 'verify', 'finalize'])
             self.assertEqual(control.dag.routing_points, 20)
-            self.assertEqual(control.dag.global_tool_budget, 20)
+            self.assertEqual(control.dag.global_tool_budget, 63)
             control.dag_action('start', 'backend')
             control.dag_action('charge', 'backend', count=2)
             restored = AgentControl('Build a feature', journal=Path(directory) / 'resumed.json', context_id='chat')
@@ -106,3 +106,34 @@ class DAGTaskIntegrationTests(unittest.TestCase):
                 {'id': 'deliver', 'title': 'Deliver', 'phase': 'finalize', 'priority': 3}]})
         self.assertIsNone(control.dag)
         self.assertEqual(len(result['stages']), 2)
+
+
+class SequentialDAGRegressionTests(unittest.TestCase):
+    def test_runtime_admission_and_join(self):
+        import json
+        from adaptive_routing.agent_control import AgentControl
+        c = AgentControl('Build feature')
+        c.control('begin_task', {'objective':'Build feature','success_criteria':['done'], 'dag': {'nodes': [node('a'), node('b'), node('test','execution_testing',['testing'],['a','b'])]}})
+        c.enforce_stage_limit()
+        self.assertEqual(c.active_dag_node().id, 'a')
+        call = {'id':'call1','function':{'name':'sandbox_exec','arguments':json.dumps({'stage_id':'implementation','summary':'implement','command':'echo ok'})}}
+        c.charge_stage_calls([call], {'sandbox_exec'})
+        self.assertEqual(c.dag.used_tools, 1)
+        self.assertEqual(c.active_stage()['calls'], 1)
+        c.outcomes['call1'] = {'failed':False,'tool':'sandbox_exec'}
+        c.control('marked_current_stage_done', {'stage_id':'implementation','node_id':'a','summary':'done','evidence_ids':['call1']})
+        self.assertEqual(c.active_dag_node().id,'b')
+        self.assertEqual(c.active_stage()['id'],'implementation')
+        c.control('marked_current_stage_done', {'stage_id':'implementation','node_id':'b','summary':'done'})
+        c.enforce_stage_limit()
+        self.assertEqual(c.active_dag_node().id,'test')
+
+    def test_penalty_and_barrier(self):
+        from adaptive_routing.agent_control import AgentControl
+        c = AgentControl('Build feature')
+        c.routing_penalty = 'skip_explore'
+        c.control('begin_task', {'objective':'Build feature','success_criteria':['done'], 'dag': {'nodes':[node('a'),node('delivery','delivery',['delivery'])]}})
+        self.assertEqual(len(c.stages),3)
+        self.assertEqual([n.id for n in c.dag.ready()],['a'])
+        with self.assertRaises(ValueError):
+            c.advance_stage('done','premature')

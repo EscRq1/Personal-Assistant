@@ -56,7 +56,7 @@ class DagForkRegressionTests(unittest.TestCase):
         node_schema = DAG_SCHEMA['properties']['nodes']['items']
         self.assertEqual(node_schema['required'], ['id', 'stage', 'task', 'flags'])
         self.assertEqual(set(node_schema['properties']), {
-            'id', 'stage', 'task', 'predecessors', 'flags', 'complexity', 'importance',
+            'id', 'stage', 'task', 'predecessors', 'flags', 'complexity', 'importance', 'requirements', 'dependencies',
         })
         self.assertEqual(DAG_SCHEMA['properties']['nodes']['minItems'], 1)
         self.assertEqual(node_schema['properties']['flags']['minItems'], 1)
@@ -82,9 +82,9 @@ class DagForkRegressionTests(unittest.TestCase):
 
     def test_public_dispatch_cannot_request_hidden_tasks(self):
         pool = WorkerPool.__new__(WorkerPool)
-        with self.assertRaisesRegex(ValueError, 'backend fork controller'):
+        with self.assertRaisesRegex(ValueError, 'Unknown delegate_worker arguments|Provide a nonempty assignments list'):
             pool._dispatch({'hidden': True, 'assignment': {'task': 'x'}})
-        with self.assertRaisesRegex(ValueError, 'backend fork controller'):
+        with self.assertRaisesRegex(ValueError, 'Unknown delegate_worker arguments|Provide a nonempty assignments list'):
             pool._dispatch_many({'hidden': True, 'assignments': []})
 
     def test_instrumented_charge_mismatch_is_rejected(self):

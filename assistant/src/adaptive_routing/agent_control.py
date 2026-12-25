@@ -73,7 +73,7 @@ TASK_TOOLS = [
                "planning mode: (a) sequential stages via `steps` — 2–6 ordered major stages, each with a unique ID, "
                "title, phase and priority (Priority 0=30, 1=18, 2=10, 3=5; phase caps apply); or (b) a dependency "
                "DAG via `dag` — nodes with explicit predecessors that the backend schedules, running "
-               "independent nodes in parallel and dependent nodes only after prerequisites complete. Provide `steps` "
+               "nodes sequentially and dependent nodes only after prerequisites complete. Provide `steps` "
                "OR `dag`, never both. Reuse existing work.",
                {"objective": STR, "steps": PLAN_SCHEMA, "dag": DAG_SCHEMA, "success_criteria": STRINGS,
                 "acceptance": {"type": "array", "items": CHECK_SCHEMA}}, ("objective", "success_criteria"),
@@ -86,8 +86,8 @@ TASK_TOOLS = [
                {"stage_id": STR, "summary": STR, "next_action": STR, "evidence_ids": STRINGS},
                ("stage_id", "summary", "next_action")),
     obj_schema("marked_current_stage_done", "Mark the current stage done and automatically checkpoint/advance. "
-               "Only mark genuinely finished stages; cite observed tool IDs where available.",
-               {"stage_id": STR, "summary": STR, "evidence_ids": STRINGS}, ("stage_id", "summary")),
+               "For DAG tasks this completes only the active node; cite observed tool IDs and satisfied requirements.",
+               {"stage_id": STR, "summary": STR, "evidence_ids": STRINGS, "node_id": STR, "satisfied_requirements": STRINGS}, ("stage_id", "summary")),
     obj_schema("stop_task", "Pause the task without resetting its stages or budgets.", {"reason": STR}, ("reason",)),
     obj_schema("resume_task", "Resume the latest unfinished task in this chat ONLY when the user requests continuation.",
                {}, ()),
@@ -867,6 +867,30 @@ class AgentControl:
                     "ready": [n.id for n in self.dag.ready()]}
         raise ValueError(f"Unknown DAG action: {action}")
 
+    def active_dag_node(self):
+        stage = self.active_stage()
+        if self.dag is None or not stage:
+            return None
+        return next((n for n in self.dag.nodes if n.stage == stage["id"] and n.status == "running"), None)
+
+    def schedule_dag(self):
+        stage = self.active_stage()
+        if self.dag is None or not stage:
+            return None
+        if self.active_dag_node():
+            return None
+        ready = [n for n in self.dag.ready() if n.stage == stage["id"]]
+        if ready and stage["calls"] < stage["budget"] and self.dag.remaining():
+            self.dag.start(ready[0].id)
+            self.checkpoint()
+            return None
+        nodes = [n for n in self.dag.nodes if n.stage == stage["id"]]
+        for node in nodes:
+            if node.status == "pending":
+                node.status = "blocked"
+        done = all(n.status in {"completed", "decomposed"} for n in nodes)
+        return self.advance_stage("done" if done else "forced_partial", "DAG stage resolved" if done else "DAG dependencies or budget blocked remaining work")
+
     def charge_stage_calls(self, calls, available_names):
         """Atomic admission of an ordinary batch. Failed executions consume budget."""
         stage = self.active_stage()
@@ -889,6 +913,12 @@ class AgentControl:
         ids = [call["id"] for call in calls]
         if len(set(ids)) != len(ids) or set(ids) & set(stage["call_ids"]):
             raise ValueError("Duplicate stage call IDs")
+        if self.dag is not None:
+            node = self.active_dag_node()
+            if node is None:
+                raise ValueError("No active DAG node")
+            self.dag.charge(node.id, len(calls))
+            node.result.setdefault("call_ids", []).extend(ids)
         counts = self.stage_tool_counts(stage, self.outcomes)
         counts.update(call["function"]["name"] for call in calls)
         stage["tool_counts"] = dict(counts)
@@ -902,14 +932,20 @@ class AgentControl:
         if not stage:
             return None
         remaining = stage["budget"] - stage["calls"]
-        signature = (stage["id"], remaining if remaining <= min(5, stage["budget"] - 1) else None, stage["rejections"])
+        node = self.active_dag_node()
+        signature = (stage["id"], node.id if node else None, self.dag.remaining(node.id) if node else None, remaining if remaining <= min(5, stage["budget"] - 1) else None, stage["rejections"])
         if signature == self.stage_notice_signature:
             return None
         self.stage_notice_signature = signature
-        if signature[1] is not None:
+        if signature[3] is not None:
             self.flag("stage_budget_warning")
             self.emit_task_event("stage_budget", "warning",
                                  f"Stage {stage['id']}: {remaining} calls remaining ({stage['calls']}/{stage['budget']} used)")
+        if node:
+            return ("Backend active DAG node: " + canonical(node.to_dict()) +
+                    f". Stage {stage['id']}; {remaining} stage calls remain; {self.dag.remaining(node.id)} node calls remain. "
+                    "Execute only this node. Call marked_current_stage_done with node_id, evidence_ids and satisfied_requirements to complete it. "
+                    "At zero remaining calls report completion with evidence or pause; further ordinary calls are rejected.")
         return ("Backend execution stage: " + canonical(self.public_stage(stage)) +
                 f". {remaining} ordinary calls remain. Every ordinary call requires this stage's ID and a summary. "
                 "Mark done before exhaustion; "
@@ -934,6 +970,16 @@ class AgentControl:
         stage = self.active_stage()
         if not stage:
             raise ValueError("No active stage")
+        if self.dag is not None:
+            nodes = [n for n in self.dag.nodes if n.stage == stage["id"]]
+            if status == "done" and any(n.status not in {"completed", "decomposed"} for n in nodes):
+                raise ValueError("Unresolved DAG nodes prevent stage completion")
+            if status != "done":
+                for node in nodes:
+                    if node.status == "running":
+                        self.dag.finish(node.id, "partial", node.result)
+                    elif node.status == "pending":
+                        node.status = "blocked"
         stage.update(status=status, note=summary)
         evidence = list(dict.fromkeys([*ids, *(i for i in stage["call_ids"] if i in self.outcomes)]))
         next_action = self.stages[self.stage_index + 1]["title"] if self.stage_index + 1 < len(self.stages) else "Final reporting"
@@ -976,6 +1022,23 @@ class AgentControl:
 
     def enforce_stage_limit(self):
         stage = self.active_stage()
+        if stage and self.dag is not None:
+            node = self.active_dag_node()
+            if node and stage["rejections"] >= 5:
+                self.dag.finish(node.id, "partial", node.result)
+                stage["rejections"] = 0
+                if stage["calls"] < stage["budget"]:
+                    try:
+                        self.dag.retry(node.id)
+                    except ValueError:
+                        pass
+            transition = self.schedule_dag()
+            while transition and self.active_stage() and not self.active_dag_node():
+                next_transition = self.schedule_dag()
+                if not next_transition:
+                    break
+                transition = next_transition
+            return self.task_state() if transition else None
         if stage and (stage["calls"] >= stage["budget"] or stage["rejections"] >= 5):
             reason = "call quota exhausted" if stage["calls"] >= stage["budget"] else "five rejected or non-progressing rounds"
             return self.advance_stage("forced_partial", f"Backend stage {reason}; completion not established")
@@ -1013,7 +1076,13 @@ class AgentControl:
                     self.dag = build_dag(args["dag"])
                 except (ValueError, TypeError) as exc:
                     raise ValueError(f"Invalid DAG: {exc}")
-                stages = make_stages(stages_for_task())
+                specs = stages_for_task()
+                if self.routing_penalty == "skip_explore":
+                    if any(n.stage == "exploration" for n in self.dag.nodes):
+                        self.dag = None
+                        raise ValueError(self.penalty_notice())
+                    specs = [s for s in specs if s["id"] != "exploration"]
+                stages = make_stages(specs)
             else:
                 self.dag = None
                 stages = make_stages(args["steps"])
@@ -1063,6 +1132,8 @@ class AgentControl:
         elif not self.active_stage():
             raise ValueError("No active stage")
         elif name == "update_task":
+            if self.dag is not None and "steps" in args:
+                raise ValueError("Cannot replace DAG stages with a linear plan")
             if not self.plan_update_allowed:
                 raise ValueError("Task revision requires a user append or resumed new turn")
             prefix = self.stages[:self.stage_index + 1]
@@ -1088,9 +1159,29 @@ class AgentControl:
             if not summary or any(i not in self.outcomes for i in ids):
                 raise ValueError("A summary and valid evidence IDs are required")
             if name == "marked_current_stage_done":
-                observations = [self.outcomes[i] for i in stage["call_ids"] if i in self.outcomes]
+                node = self.active_dag_node()
+                observations = [self.outcomes[i] for i in (node.result.get("call_ids", []) if node else stage["call_ids"]) if i in self.outcomes]
                 if any(self.outcomes[i]["failed"] for i in ids) or (observations and observations[-1]["failed"]):
                     raise ValueError("Latest stage execution or cited evidence failed; repair or pause instead of marking done")
+                if self.dag is not None:
+                    node = self.active_dag_node()
+                    if node is None or args.get("node_id") != node.id:
+                        raise ValueError("Completion requires the active DAG node_id")
+                    own_ids = node.result.get("call_ids", [])
+                    if not set(ids) <= set(own_ids):
+                        raise ValueError("Evidence must belong to the active node")
+                    if own_ids and not ids:
+                        raise ValueError("Cite successful node tool evidence")
+                    if not set(node.requirements) <= set(args.get("satisfied_requirements", [])):
+                        raise ValueError("Node requirements not acknowledged")
+                    if any(self.outcomes[i]["failed"] for i in ids):
+                        raise ValueError("Node evidence failed")
+                    if node.requirements and not ids:
+                        raise ValueError("Node requirements need tool evidence")
+                    self.dag.finish(node.id, "completed", {**node.result, "summary": summary, "evidence_ids": ids, "satisfied_requirements": args.get("satisfied_requirements", [])})
+                    stage["rejections"] = 0
+                    self.checkpoint()
+                    return self.schedule_dag() or self.task_state()
                 return self.advance_stage("done", summary, ids)
             if sum(m["stage_id"] == stage["id"] and not m["automatic"] for m in self.milestones) >= 3:
                 raise ValueError("Maximum 3 explicit checkpoints per stage")
