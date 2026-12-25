@@ -2409,7 +2409,7 @@ class ExecutionContext:
             return True
 
     def task_event(self, name, status, summary, *, source="model", call_id=None):
-        """Log all task events; show only initialization and advancement in the UI."""
+        """Log every task event; surface concise DAG/stage updates in the UI."""
         limit = 4096 if name == "stage_advance" else 700
         clean = "".join(c if c.isprintable() else " " for c in str(summary))[:limit]
         # IDs correlate requests and results without printing raw tool arguments.
@@ -2427,6 +2427,16 @@ class ExecutionContext:
                 "tool": "stage_advance",
                 "summary": f"{source.upper()} · {status.upper()} — {clean}",
                 "status": status,
+            }
+        elif name.startswith("node_") or name == "dag_stage":
+            # Terminal logs above always receive the full event.  The thinking
+            # bubble gets a short, human-readable note like sequential stage
+            # advancement, without dumping the complete DAG snapshot.
+            self.backend_stage = {
+                "tool": name,
+                "summary": clean,
+                "status": status,
+                "dag_event": True,
             }
 
     @property

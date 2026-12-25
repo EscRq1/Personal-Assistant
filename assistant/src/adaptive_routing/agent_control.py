@@ -17,8 +17,9 @@ from pathlib import Path
 from tools.estimate_tokens import estimate_tokens
 from swarm.agent_protocol import CHECK_SCHEMA, validate_checks
 from resources.reasoning_capabilities import MENU_EFFORTS
-from adaptive_routing.task_plan import PLAN_SCHEMA, make_stages, inspection_call, staged_tools, stable_task_tools
-from adaptive_routing.dag_plan import DAG_SCHEMA, DAGPlan, build_dag, stages_for_task
+from adaptive_routing.task_plan import GLOBAL_TOOL_BUDGET, PLAN_SCHEMA, make_stages, inspection_call, staged_tools, stable_task_tools
+from adaptive_routing.dag_plan import (DAG_SCHEMA, DAGPlan, DECOMPOSITION_STAGE, DECOMPOSITION_TOOL_BUDGET,
+                                       build_dag, stages_for_task)
 from adaptive_routing.routing_intent import WEIGHTS as ROUTING_WEIGHTS, routing_intent
 
 log = logging.getLogger(__name__)
@@ -72,9 +73,10 @@ TASK_TOOLS = [
                "and initialize later if complexity becomes evident. If required by the backend, call once. Choose ONE "
                "planning mode: (a) sequential stages via `steps` — 2–6 ordered major stages, each with a unique ID, "
                "title, phase and priority (Priority 0=30, 1=18, 2=10, 3=5; phase caps apply); or (b) a dependency "
-               "DAG via `dag` — nodes with explicit predecessors that the backend schedules, running "
-               "nodes sequentially and dependent nodes only after prerequisites complete. Provide `steps` "
-               "OR `dag`, never both. Reuse existing work.",
+               "DAG via `dag` — first declare `stages` with id, title, phase and priority, then declare `nodes` "
+               "that reference those stages and use explicit predecessors. The backend assigns stage and node "
+               "tool budgets, schedules nodes sequentially, and controls retries/decomposition. Both modes share "
+               "a maximum global tool budget of 100. Provide `steps` OR `dag`, never both. Reuse existing work.",
                {"objective": STR, "steps": PLAN_SCHEMA, "dag": DAG_SCHEMA, "success_criteria": STRINGS,
                 "acceptance": {"type": "array", "items": CHECK_SCHEMA}}, ("objective", "success_criteria"),
                oneOf=[{"required": ["steps"]}, {"required": ["dag"]}]),
@@ -565,7 +567,7 @@ class AgentControl:
             "Required task initialization. Reuse all work already done. "
             "Record only remaining steps and explicit success criteria; do not restart work."
         )
-        schema["function"]["parameters"]["required"] = ["objective", "steps", "success_criteria"]
+        schema["function"]["parameters"]["required"] = ["objective", "success_criteria"]
         if self.routing_penalty:
             schema["function"]["description"] += " " + self.penalty_notice()
         if self.routing_penalty == "skip_explore":
@@ -838,13 +840,15 @@ class AgentControl:
 
     def dag_action(self, action, node_id=None, *, count=1, status="completed", result=None,
                    allow_partial=False, refactor=False, children=None):
-        """Backend-owned DAG node operations. Never a model tool; fork workers use this too."""
+        """Backend-owned DAG operations with terminal/thinking notifications."""
         if self.dag is None:
             raise ValueError("No DAG is active for this task")
         if action == "ready":
             return [n.to_dict() for n in self.dag.ready(allow_partial=allow_partial)]
         if action == "start":
             node = self.dag.start(node_id, allow_partial=allow_partial)
+            self._dag_event("node_started", "running", node,
+                            f"Node {node.id} started in stage {node.stage}; budget {node.tool_budget} calls")
             self.checkpoint()
             return {"action": "start", "node": node.to_dict(), "ready": [n.id for n in self.dag.ready()]}
         if action == "charge":
@@ -854,18 +858,42 @@ class AgentControl:
                     "global_remaining": self.dag.remaining()}
         if action == "finish":
             node = self.dag.finish(node_id, status, result)
+            self._dag_event("node_finished", status, node,
+                            f"Node {node.id} finished with status {status}; "
+                            f"{node.result.get('used_tools', 0)} calls used")
             self.checkpoint()
             return {"action": "finish", "node": node.to_dict(), "ready": [n.id for n in self.dag.ready()]}
+        if action == "recover":
+            outcome = self.dag.recover_partial(node_id, children=children)
+            decision = outcome["decision"]
+            node = self.dag.node(node_id)
+            self._dag_event("node_recovery", decision, node,
+                            f"Node {node.id} partial result: {decision}; importance {node.importance}; "
+                            f"retry budget {node.tool_budget}")
+            self.checkpoint()
+            return {"action": "recover", **outcome}
         if action == "retry":
             node = self.dag.retry(node_id, refactor=refactor)
+            self._dag_event("node_retry", "pending", node,
+                            f"Node {node.id} retry {node.retries}; checkpoint resumed with {node.tool_budget} calls")
             self.checkpoint()
             return {"action": "retry", "node": node.to_dict(), "ready": [n.id for n in self.dag.ready()]}
         if action == "decompose":
             new_nodes = self.dag.decompose(node_id, children or [])
+            parent = self.dag.node(node_id)
+            self._dag_event("node_decomposed", "decomposed", parent,
+                            f"Node {node.id} decomposed into {len(new_nodes)} nodes; special stage "
+                            f"{DECOMPOSITION_STAGE} has {DECOMPOSITION_TOOL_BUDGET} calls and at most 3 nodes")
             self.checkpoint()
             return {"action": "decompose", "children": [n.to_dict() for n in new_nodes],
                     "ready": [n.id for n in self.dag.ready()]}
         raise ValueError(f"Unknown DAG action: {action}")
+
+    def _dag_event(self, name, status, node, summary):
+        """Send one concise thinking update and a complete terminal log line."""
+        self.emit_task_event(name, status, summary)
+        if name in {"node_finished", "node_recovery", "node_decomposed"}:
+            self.milestone(summary, automatic=True, persist=False)
 
     def active_dag_node(self):
         stage = self.active_stage()
@@ -879,17 +907,27 @@ class AgentControl:
             return None
         if self.active_dag_node():
             return None
-        ready = [n for n in self.dag.ready() if n.stage == stage["id"]]
-        if ready and stage["calls"] < stage["budget"] and self.dag.remaining():
-            self.dag.start(ready[0].id)
+        ready = [n for n in self.dag.ready(allow_partial=True) if n.stage == stage["id"]]
+        stage_remaining = stage["budget"] - stage["calls"]
+        if ready and stage_remaining > 0 and self.dag.remaining():
+            node = ready[0]
+            # A retry may have a smaller per-attempt allowance, but the stage
+            # envelope remains the hard upper bound for this stage.
+            self.dag.start(node.id)
+            self._dag_event("node_started", "running", node,
+                            f"Node {node.id} started in stage {stage['id']}; "
+                            f"{stage_remaining} stage calls and {self.dag.remaining()} global calls remain")
             self.checkpoint()
             return None
         nodes = [n for n in self.dag.nodes if n.stage == stage["id"]]
         for node in nodes:
             if node.status == "pending":
                 node.status = "blocked"
-        done = all(n.status in {"completed", "decomposed"} for n in nodes)
-        return self.advance_stage("done" if done else "forced_partial", "DAG stage resolved" if done else "DAG dependencies or budget blocked remaining work")
+        done = all(n.status in {"completed", "decomposed", "partial"} for n in nodes)
+        status = "done" if done else "forced_partial"
+        summary = ("DAG stage resolved" if done else
+                   "DAG dependencies, node budget, or global budget blocked remaining work")
+        return self.advance_stage(status, summary)
 
     def charge_stage_calls(self, calls, available_names):
         """Atomic admission of an ordinary batch. Failed executions consume budget."""
@@ -919,6 +957,10 @@ class AgentControl:
                 raise ValueError("No active DAG node")
             self.dag.charge(node.id, len(calls))
             node.result.setdefault("call_ids", []).extend(ids)
+            self._dag_event("node_tools", "charged", node,
+                            f"Node {node.id}: {len(calls)} calls charged; "
+                            f"node remaining {self.dag.remaining(node.id)}, "
+                            f"global remaining {self.dag.remaining()}")
         counts = self.stage_tool_counts(stage, self.outcomes)
         counts.update(call["function"]["name"] for call in calls)
         stage["tool_counts"] = dict(counts)
@@ -966,22 +1008,51 @@ class AgentControl:
                                  f"Stage {entry['stage_id'] or 'none'}: {summary}. Next: {next_action or 'preserve current state'}")
         return entry
 
+    def _sync_dag_stages(self):
+        """Keep controller stages aligned with backend-owned DAG stages."""
+        if self.dag is None:
+            return
+        by_id = {stage["id"]: stage for stage in self.stages}
+        for spec in self.dag.stage_specs:
+            ident = spec.get("id")
+            if not ident or ident in by_id:
+                continue
+            phase = spec.get("phase", "implement")
+            priority = spec.get("priority", 0)
+            budget = spec.get("budget", DECOMPOSITION_TOOL_BUDGET)
+            stage = {"id": ident, "title": spec.get("title", ident), "phase": phase,
+                     "priority": priority, "budget": budget, "calls": 0, "reads": 0,
+                     "rejections": 0, "call_ids": [], "tool_counts": {},
+                     "status": "pending", "note": ""}
+            index = self.stages.index(by_id[spec["parent_stage"]]) + 1 if spec.get("parent_stage") in by_id else len(self.stages)
+            self.stages.insert(index, stage)
+            by_id[ident] = stage
+        # A decomposition stage is inserted after its parent.  If the parent was
+        # the current stage, advance into it only after the parent is resolved.
+        self.dag.stage_specs = [dict(spec) for spec in self.dag.stage_specs]
+
     def advance_stage(self, status, summary, ids=()):
         stage = self.active_stage()
         if not stage:
             raise ValueError("No active stage")
         if self.dag is not None:
             nodes = [n for n in self.dag.nodes if n.stage == stage["id"]]
-            if status == "done" and any(n.status not in {"completed", "decomposed"} for n in nodes):
+            if status == "done" and any(n.status not in {"completed", "decomposed", "partial"} for n in nodes):
                 raise ValueError("Unresolved DAG nodes prevent stage completion")
             if status != "done":
                 for node in nodes:
                     if node.status == "running":
                         self.dag.finish(node.id, "partial", node.result)
+                        self._dag_event("node_forced_advance", "partial", node,
+                                        f"Node {node.id} forced to partial when stage {stage['id']} advanced")
                     elif node.status == "pending":
                         node.status = "blocked"
+                        self._dag_event("node_forced_advance", "blocked", node,
+                                        f"Node {node.id} blocked when stage {stage['id']} advanced")
         stage.update(status=status, note=summary)
         evidence = list(dict.fromkeys([*ids, *(i for i in stage["call_ids"] if i in self.outcomes)]))
+        if self.dag is not None:
+            self._sync_dag_stages()
         next_action = self.stages[self.stage_index + 1]["title"] if self.stage_index + 1 < len(self.stages) else "Final reporting"
         self.milestone(summary, next_action, ids=evidence, automatic=True, persist=False)
         if status == "done":
@@ -992,6 +1063,8 @@ class AgentControl:
         self.last_progress_round = self.rounds
         self.active_flags.difference_update({"stage_budget_warning", "stage_inspection_limit",
                                               "stagnation", "repeated_action", "repeated_observation"})
+        if self.dag is not None:
+            self._sync_dag_stages()
         if self.stage_index == len(self.stages):
             all_done = all(s["status"] == "done" for s in self.stages)
             self.close_task("checking" if all_done and self.acceptance else "completed" if all_done else "partial",
@@ -1000,6 +1073,8 @@ class AgentControl:
             self.stages[self.stage_index]["status"] = "active"
             self.phase = self.stages[self.stage_index]["phase"]
             self.current_step = self.stages[self.stage_index]["id"]
+        if self.dag is not None:
+            self._sync_dag_stages()
         self.checkpoint()
         next_stage = self.active_stage()
         destination = (f"{next_stage['id']} ({next_stage['budget']} calls)" if next_stage else self.task_status)
@@ -1024,14 +1099,18 @@ class AgentControl:
         stage = self.active_stage()
         if stage and self.dag is not None:
             node = self.active_dag_node()
-            if node and stage["rejections"] >= 5:
+            exhausted = bool(node and (stage["calls"] >= stage["budget"]
+                                       or self.dag.remaining(node.id) <= 0))
+            if node and (exhausted or stage["rejections"] >= 5):
                 self.dag.finish(node.id, "partial", node.result)
                 stage["rejections"] = 0
-                if stage["calls"] < stage["budget"]:
-                    try:
-                        self.dag.retry(node.id)
-                    except ValueError:
-                        pass
+                outcome = self.dag.recover_partial(node.id)
+                self._dag_event("node_recovery", outcome["decision"], node,
+                                f"Node {node.id} forced partial recovery: {outcome['decision']}; "
+                                f"importance {node.importance}; reason "
+                                f"{'budget exhausted' if exhausted else 'rejected rounds'}")
+                self.milestone(f"Node {node.id}: {outcome['decision']} after partial result",
+                               automatic=True, persist=False)
             transition = self.schedule_dag()
             while transition and self.active_stage() and not self.active_dag_node():
                 next_transition = self.schedule_dag()
@@ -1072,20 +1151,43 @@ class AgentControl:
             if has_steps == has_dag:
                 raise ValueError("Provide either steps or a DAG: exactly one planning representation is required")
             if has_dag:
+                raw_dag = args["dag"]
                 try:
-                    self.dag = build_dag(args["dag"])
+                    # DAG stage declarations are made first.  The backend uses
+                    # their priorities/phase caps to create the stage envelopes,
+                    # then validates and allocates nodes against those envelopes.
+                    declared = raw_dag.get("stages") if isinstance(raw_dag, dict) else None
+                    if declared is not None:
+                        # Reserve the special decomposition envelope up front.
+                        dag_stage_max = GLOBAL_TOOL_BUDGET - DECOMPOSITION_TOOL_BUDGET
+                        stages = make_stages(declared, minimum=2, maximum=dag_stage_max)
+                        self.dag = build_dag(raw_dag, stage_budgets={s["id"]: s["budget"] for s in stages},
+                                             stage_specs=stages, stage_order=[s["id"] for s in stages])
+                        self.dag.stage_specs = stages
+                        self.dag.stage_order = [s["id"] for s in stages]
+                    else:
+                        # Backward-compatible backend restore/legacy calls still
+                        # work, although the public schema now requires stages.
+                        self.dag = build_dag(raw_dag)
+                        stages = make_stages(stages_for_task(),
+                                             maximum=GLOBAL_TOOL_BUDGET - DECOMPOSITION_TOOL_BUDGET)
+                        self.dag.stage_budgets = {s["id"]: s["budget"] for s in stages
+                                                  if s["id"] in self.dag.stage_budgets}
+                        self.dag.stage_specs = stages
+                        self.dag.stage_order = [s["id"] for s in stages if s["id"] in self.dag._stages()]
                 except (ValueError, TypeError) as exc:
+                    self.dag = None
                     raise ValueError(f"Invalid DAG: {exc}")
-                specs = stages_for_task()
                 if self.routing_penalty == "skip_explore":
                     if any(n.stage == "exploration" for n in self.dag.nodes):
                         self.dag = None
                         raise ValueError(self.penalty_notice())
-                    specs = [s for s in specs if s["id"] != "exploration"]
-                stages = make_stages(specs)
+                    stages = [s for s in stages if s["id"] != "exploration"]
+                    self.dag.stage_order = [s["id"] for s in stages]
+                    self.dag.stage_specs = stages
             else:
                 self.dag = None
-                stages = make_stages(args["steps"])
+                stages = make_stages(args["steps"], maximum=GLOBAL_TOOL_BUDGET)
             if self.routing_penalty == "skip_explore":
                 if len(stages) > 3 or any(s["phase"] == "explore" for s in stages):
                     raise ValueError(self.penalty_notice())
@@ -1179,6 +1281,8 @@ class AgentControl:
                     if node.requirements and not ids:
                         raise ValueError("Node requirements need tool evidence")
                     self.dag.finish(node.id, "completed", {**node.result, "summary": summary, "evidence_ids": ids, "satisfied_requirements": args.get("satisfied_requirements", [])})
+                    self._dag_event("node_finished", "completed", node,
+                                    f"Node {node.id} finished with status completed; {summary}")
                     stage["rejections"] = 0
                     self.checkpoint()
                     return self.schedule_dag() or self.task_state()

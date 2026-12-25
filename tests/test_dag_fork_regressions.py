@@ -56,8 +56,9 @@ class DagForkRegressionTests(unittest.TestCase):
         node_schema = DAG_SCHEMA['properties']['nodes']['items']
         self.assertEqual(node_schema['required'], ['id', 'stage', 'task', 'flags'])
         self.assertEqual(set(node_schema['properties']), {
-            'id', 'stage', 'task', 'predecessors', 'flags', 'complexity', 'importance', 'requirements', 'dependencies',
+            'id', 'stage', 'task', 'predecessors', 'flags', 'complexity', 'importance', 'requirements',
         })
+        self.assertEqual(DAG_SCHEMA['required'], ['stages', 'nodes'])
         self.assertEqual(DAG_SCHEMA['properties']['nodes']['minItems'], 1)
         self.assertEqual(node_schema['properties']['flags']['minItems'], 1)
         self.assertEqual(node_schema['properties']['stage']['enum'], [
