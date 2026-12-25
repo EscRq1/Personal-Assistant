@@ -31,7 +31,7 @@ LEVELS = {"routine": 384, "explore": 1024, "implement": 2304,
           "verify": 1024, "finalize": 1536}
 MAX_REASONING_BUDGET = 8192
 CONTROL_NAMES = {"begin_task", "update_task", "complete_task", "task_checkpoint",
-                 "marked_current_stage_done", "stop_task", "resume_task", "cancel_task"}
+                 "marked_current_stage_done", "decompose_node", "stop_task", "resume_task", "cancel_task"}
 # Routing evidence is intentionally separate from health/progress counters.
 # Delegation, routine actions, research and permission prompts are zero-weight.
 
@@ -90,6 +90,11 @@ TASK_TOOLS = [
     obj_schema("marked_current_stage_done", "Mark the current stage done and automatically checkpoint/advance. "
                "For DAG tasks this completes only the active node; cite observed tool IDs and satisfied requirements.",
                {"stage_id": STR, "summary": STR, "evidence_ids": STRINGS, "node_id": STR, "satisfied_requirements": STRINGS}, ("stage_id", "summary")),
+    obj_schema("decompose_node", "Only when backend requires decomposition of a partial node. Supply 1–3 child tasks; backend assigns budgets and preserves importance.",
+               {"node_id": STR, "children": {"type": "array", "minItems": 1, "maxItems": 3,
+                "items": {**DAG_SCHEMA["properties"]["nodes"]["items"],
+                          "properties": {k: v for k, v in DAG_SCHEMA["properties"]["nodes"]["items"]["properties"].items() if k not in {"stage", "predecessors"}},
+                          "required": ["id", "task", "flags"]}}}, ("node_id", "children")),
     obj_schema("stop_task", "Pause the task without resetting its stages or budgets.", {"reason": STR}, ("reason",)),
     obj_schema("resume_task", "Resume the latest unfinished task in this chat ONLY when the user requests continuation.",
                {}, ()),
@@ -798,7 +803,7 @@ class AgentControl:
                 "plan_update_allowed": self.plan_update_allowed, "routing_penalty": self.routing_penalty, "flags": sorted(self.active_flags)}
         if self.dag is not None:
             state["dag"] = self.dag.to_dict()
-            state["dag_ready"] = [n.id for n in self.dag.ready()]
+            state["dag_ready"] = [n.id for n in self.dag.ready(allow_partial=True)]
         return state
 
     def prompt_tools(self, tools):
@@ -812,6 +817,13 @@ class AgentControl:
         return stable_task_tools(
             [t for t in tools if t["function"]["name"] != "complete_task"], CONTROL_NAMES)
 
+    def pending_decomposition(self):
+        stage = self.active_stage()
+        if self.dag is None or not stage:
+            return None
+        return next((n for n in self.dag.nodes if n.stage == stage["id"] and
+                     n.status == "partial" and n.result.get("decision") == "decompose"), None)
+
     def task_tools(self, tools):
         if not self.routing_enabled and not self.worker:
             return [t for t in tools if t["function"]["name"] not in CONTROL_NAMES]
@@ -824,6 +836,12 @@ class AgentControl:
         tools = [t for t in tools if t["function"]["name"] not in
                  {"begin_task", "resume_task", "complete_task"} and
                  (t["function"]["name"] != "update_task" or self.plan_update_allowed)]
+        if self.pending_decomposition():
+            return [t for t in tools if t["function"]["name"] in {"decompose_node", "stop_task", "cancel_task"}]
+        tools = [t for t in tools if t["function"]["name"] != "decompose_node"]
+        node = self.active_dag_node()
+        if node and (not self.dag.remaining(node.id) or not self.dag.remaining() or stage["calls"] >= stage["budget"]):
+            return [t for t in tools if t["function"]["name"] in {"marked_current_stage_done", "stop_task", "cancel_task"}]
         return staged_tools(tools, stage["id"], CONTROL_NAMES)
 
     @staticmethod
@@ -882,7 +900,7 @@ class AgentControl:
             new_nodes = self.dag.decompose(node_id, children or [])
             parent = self.dag.node(node_id)
             self._dag_event("node_decomposed", "decomposed", parent,
-                            f"Node {node.id} decomposed into {len(new_nodes)} nodes; special stage "
+                            f"Node {parent.id} decomposed into {len(new_nodes)} nodes; special stage "
                             f"{DECOMPOSITION_STAGE} has {DECOMPOSITION_TOOL_BUDGET} calls and at most 3 nodes")
             self.checkpoint()
             return {"action": "decompose", "children": [n.to_dict() for n in new_nodes],
@@ -905,7 +923,7 @@ class AgentControl:
         stage = self.active_stage()
         if self.dag is None or not stage:
             return None
-        if self.active_dag_node():
+        if self.active_dag_node() or self.pending_decomposition():
             return None
         ready = [n for n in self.dag.ready(allow_partial=True) if n.stage == stage["id"]]
         stage_remaining = stage["budget"] - stage["calls"]
@@ -913,21 +931,34 @@ class AgentControl:
             node = ready[0]
             # A retry may have a smaller per-attempt allowance, but the stage
             # envelope remains the hard upper bound for this stage.
-            self.dag.start(node.id)
+            self.dag.start(node.id, allow_partial=True)
             self._dag_event("node_started", "running", node,
                             f"Node {node.id} started in stage {stage['id']}; "
                             f"{stage_remaining} stage calls and {self.dag.remaining()} global calls remain")
             self.checkpoint()
             return None
+        if ready and (stage_remaining <= 0 or not self.dag.remaining()):
+            node = ready[0]
+            self.dag.start(node.id, allow_partial=True)
+            self.dag.finish(node.id, "partial", node.result)
+            outcome = self.dag.recover_partial(node.id)
+            if outcome["decision"] == "decompose":
+                self.checkpoint()
+                return None
+            if outcome["decision"] != "advance":
+                self.close_task("paused", f"Node {node.id} has no remaining execution budget")
+                return self.task_state()
+            self.checkpoint()
+            return self.schedule_dag()
         nodes = [n for n in self.dag.nodes if n.stage == stage["id"]]
         for node in nodes:
             if node.status == "pending":
                 node.status = "blocked"
-        done = all(n.status in {"completed", "decomposed", "partial"} for n in nodes)
+        done = all(n.status in {"completed", "decomposed"} for n in nodes)
         status = "done" if done else "forced_partial"
         summary = ("DAG stage resolved" if done else
                    "DAG dependencies, node budget, or global budget blocked remaining work")
-        return self.advance_stage(status, summary)
+        return self.advance_stage(status, summary, source="backend")
 
     def charge_stage_calls(self, calls, available_names):
         """Atomic admission of an ordinary batch. Failed executions consume budget."""
@@ -974,6 +1005,9 @@ class AgentControl:
         if not stage:
             return None
         remaining = stage["budget"] - stage["calls"]
+        pending = self.pending_decomposition()
+        if pending:
+            return "Backend requires decompose_node for this unfinished node: " + canonical(pending.to_dict()) + ". Supply 1–3 child tasks, or pause if decomposition is impossible. Ordinary tools are disabled."
         node = self.active_dag_node()
         signature = (stage["id"], node.id if node else None, self.dag.remaining(node.id) if node else None, remaining if remaining <= min(5, stage["budget"] - 1) else None, stage["rejections"])
         if signature == self.stage_notice_signature:
@@ -1031,7 +1065,7 @@ class AgentControl:
         # the current stage, advance into it only after the parent is resolved.
         self.dag.stage_specs = [dict(spec) for spec in self.dag.stage_specs]
 
-    def advance_stage(self, status, summary, ids=()):
+    def advance_stage(self, status, summary, ids=(), *, source=None):
         stage = self.active_stage()
         if not stage:
             raise ValueError("No active stage")
@@ -1083,7 +1117,7 @@ class AgentControl:
         self.emit_task_event("stage_advance", status,
                              f"Stage {stage['id']} ({stage['calls']}/{stage['budget']} calls) -> {destination}. "
                              f"Tools (admitted): {invoked}. {summary[:200]}",
-                             source="model" if status == "done" else "backend")
+                             source=source or ("model" if status == "done" else "backend"))
         return self.task_state()
 
     def reject_stage_attempt(self, reason="Non-progressing or rejected action"):
@@ -1100,7 +1134,16 @@ class AgentControl:
         if stage and self.dag is not None:
             node = self.active_dag_node()
             exhausted = bool(node and (stage["calls"] >= stage["budget"]
-                                       or self.dag.remaining(node.id) <= 0))
+                                       or self.dag.remaining(node.id) <= 0 or self.dag.remaining() <= 0))
+            if self.pending_decomposition():
+                if stage["rejections"] >= 5:
+                    self.close_task("paused", "Required DAG decomposition could not be established")
+                    return self.task_state()
+                return None
+            if node and exhausted and stage["rejections"] < 5 and not node.result.get("completion_grace"):
+                node.result["completion_grace"] = True
+                self.checkpoint()
+                return None
             if node and (exhausted or stage["rejections"] >= 5):
                 self.dag.finish(node.id, "partial", node.result)
                 stage["rejections"] = 0
@@ -1111,6 +1154,12 @@ class AgentControl:
                                 f"{'budget exhausted' if exhausted else 'rejected rounds'}")
                 self.milestone(f"Node {node.id}: {outcome['decision']} after partial result",
                                automatic=True, persist=False)
+                if outcome["decision"] == "hold":
+                    self.close_task("paused", f"Node {node.id} requires recovery but retry/decomposition budget is exhausted")
+                    return self.task_state()
+                if outcome["decision"] == "decompose":
+                    self.checkpoint()
+                    return None
             transition = self.schedule_dag()
             while transition and self.active_stage() and not self.active_dag_node():
                 next_transition = self.schedule_dag()
@@ -1233,6 +1282,14 @@ class AgentControl:
             self.flag("task_resumed")
         elif not self.active_stage():
             raise ValueError("No active stage")
+        elif name == "decompose_node":
+            node = self.pending_decomposition()
+            if node is None or args["node_id"] != node.id:
+                raise ValueError("No matching backend-required decomposition")
+            self.dag_action("decompose", node.id, children=args["children"])
+            self.active_stage()["rejections"] = 0
+            self._sync_dag_stages()
+            return self.schedule_dag() or self.task_state()
         elif name == "update_task":
             if self.dag is not None and "steps" in args:
                 raise ValueError("Cannot replace DAG stages with a linear plan")

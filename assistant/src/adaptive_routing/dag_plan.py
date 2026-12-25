@@ -409,6 +409,7 @@ class DAGPlan:
                 stages.index(node.stage) == stage and
                 all(self.node(p).status in {"completed", "decomposed"} or
                     (allow_partial and p not in node.dependencies and self.node(p).status == "partial"
+                     and self.node(p).importance == "low"
                      and self.node(p).result.get("partial_advanced") is True)
                     for p in node.predecessors)]
 
@@ -496,6 +497,8 @@ class DAGPlan:
         node.retries += 1
         node.status = "pending"
         node.result.pop("decision", None)
+        node.result.pop("partial_advanced", None)
+        node.result.pop("completion_grace", None)
         self.revision += 1
         return node
 
@@ -505,20 +508,27 @@ class DAGPlan:
         if node.status not in {"partial", "failed", "blocked"}:
             raise ValueError("Node is not unfinished")
         policy = partial_result_policy(node.importance, decompositions=int(self.decomposition_used))
-        if policy == "advance":
+        if policy == "advance" and node.status == "partial":
             node.result["partial_advanced"] = True
             node.result["decision"] = "advance"
             self.revision += 1
             return {"decision": "advance", "node": node.to_dict(),
                     "ready": [n.id for n in self.ready(allow_partial=True)]}
+        if policy == "decompose" and children is None:
+            node.result["decision"] = "decompose"
+            self.revision += 1
+            return {"decision": "decompose", "node": node.to_dict(), "ready": []}
         if policy == "decompose" and children is not None:
             return {"decision": "decompose", "children": [n.to_dict() for n in self.decompose(node_id, children)]}
         try:
             retried = self.retry(node_id)
         except ValueError:
-            return {"decision": "advance", "node": node.to_dict(),
-                    "ready": [n.id for n in self.ready(allow_partial=True)],
-                    "reason": "retry budget exhausted"}
+            decision = "decompose" if not self.decomposition_used and node.importance != "low" else "hold"
+            node.result["decision"] = decision
+            node.result.pop("partial_advanced", None)
+            self.revision += 1
+            return {"decision": decision, "node": node.to_dict(),
+                    "ready": [], "reason": "retry budget exhausted"}
         return {"decision": "retry", "node": retried.to_dict(), "ready": [n.id for n in self.ready()]}
 
     def decompose(self, node_id, children):
@@ -545,7 +555,11 @@ class DAGPlan:
         parent.decompositions += 1
         new_nodes = []
         for raw in children:
+            if not isinstance(raw, dict) or set(raw) - {"id", "stage", "task", "flags", "complexity", "importance", "requirements", "predecessors", "successors"}:
+                raise ValueError("Invalid decomposition child fields")
             item = dict(raw)
+            if IMPORTANCE_WEIGHT.get(item.get("importance", "medium"), 0) < IMPORTANCE_WEIGHT[parent.importance]:
+                item["importance"] = parent.importance
             item["parent_id"] = node_id
             item["stage"] = DECOMPOSITION_STAGE
             item["predecessors"] = []
