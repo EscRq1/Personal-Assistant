@@ -16,20 +16,20 @@ from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "assistant/src"))
-from agent_config import AgentConfig
-from agent_control import AgentControl, TASK_TOOLS, obj_schema
-from inference_router import create_router
-from resource_manager import ResourceManager
-from router_process import _session_members
-from shared_model_client import SharedModelClient
-from user_approvals import TOOL_ACCESS, ask_tool_access, ask_desktop_access
+from swarm.agent_config import AgentConfig
+from adaptive_routing.agent_control import AgentControl, TASK_TOOLS, obj_schema
+from resources.inference_router import create_router
+from resources.resource_manager import ResourceManager
+from resources.router_process import _session_members
+from swarm.shared_model_client import SharedModelClient
+from common.user_approvals import TOOL_ACCESS, ask_tool_access, ask_desktop_access
 
 # Keep the real controller, watchdog, client, resource and router code. Exclude
 # unrelated desktop, sandbox and retrieval imports from this CPU-only suite.
 with patch.dict(sys.modules, {k: MagicMock() for k in (
-    "desktop_manager", "package_requests", "tools.desktop_tools",
+    "desktop.manager", "sandbox.package_requests", "tools.desktop_tools",
     "tools.web_search", "tools.current_chat_search", "tools.tool_registry", "tools.execute",
-    "memory_manager", "tools.estimate_tokens", "sandbox_tools", "live_swarm")}):
+    "memory.memory_manager", "tools.estimate_tokens", "sandbox.tools", "swarm.live_swarm")}):
     import assistant as assistant_module
     from assistant import Controller, ExecutionContext, ToolController
 

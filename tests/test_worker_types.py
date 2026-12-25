@@ -9,10 +9,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "assistant/src"))
-from agent_config import AgentConfig, WorkerSpec
-from agent_orchestrator import WorkerPool, worker_control_tools
-from agent_protocol import assignment
-from worker_types import (FORKED, STANDARD, context_size_for, normalize_worker_type,
+from swarm.agent_config import AgentConfig, WorkerSpec
+from swarm.agent_orchestrator import WorkerPool, worker_control_tools
+from swarm.agent_protocol import assignment
+from swarm.worker_types import (FORKED, STANDARD, context_size_for, normalize_worker_type,
                           slot_context_size, validate_parent_messages)
 
 
@@ -123,8 +123,8 @@ class WorkerTypeTests(unittest.TestCase):
         client.complete.side_effect = complete
         parent = [{"role": "user", "content": "main history"}]
         with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules, {
-                "sandbox_tools": SimpleNamespace(SANDBOX_EXEC_SCHEMA={"function": {"name": "sandbox_exec"}}),
-                "package_requests": SimpleNamespace(REQUEST_PACKAGE_SCHEMA={"function": {"name": "request_package"}})}):
+                "sandbox.tools": SimpleNamespace(SANDBOX_EXEC_SCHEMA={"function": {"name": "sandbox_exec"}}),
+                "sandbox.package_requests": SimpleNamespace(REQUEST_PACKAGE_SCHEMA={"function": {"name": "request_package"}})}):
             result = pool._run_worker(Mock(), threading.Event(), workspaces, "agent1", task,
                 SimpleNamespace(id="session"), Path(directory), client, progress,
                 {"worker_type": "forked", "context_size": 131072, "parent_messages": parent})

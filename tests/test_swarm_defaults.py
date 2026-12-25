@@ -7,14 +7,14 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "assistant/src"))
-from agent_config import AgentConfig
-from agent_runtime import ProgressReporter
+from swarm.agent_config import AgentConfig
+from swarm.agent_runtime import ProgressReporter
 
 
 class SwarmTests(unittest.TestCase):
     def test_default_pool(self):
         with patch.dict(os.environ, ASSISTANT_AGENT_CONFIG=str(
-                Path(__file__).resolve().parents[1] / "assistant/src/agents.json")):
+                Path(__file__).resolve().parents[1] / "assistant/src/swarm/agents.json")):
             config = AgentConfig.load()
         self.assertEqual(config.max_agents, 8)
         self.assertEqual(config.shared_model.slots, 9)

@@ -312,7 +312,7 @@ mode and task declaration status. The same breakdown is stored in the task check
 
 ## Signals and progress
 
-`Thresholds` in `assistant/src/agent_control.py` defines the initial defaults:
+`Thresholds` in `assistant/src/adaptive_routing/agent_control.py` defines the initial defaults:
 
 | Signal | Default trigger |
 |---|---|

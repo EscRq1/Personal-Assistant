@@ -6,10 +6,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'assistant/src'))
-from agent_control import AgentControl, TASK_TOOLS
-from agent_orchestrator import WorkerPool
-from dag_plan import build_dag
-from fork_workers import ForkWorkerController
+from adaptive_routing.agent_control import AgentControl, TASK_TOOLS
+from swarm.agent_orchestrator import WorkerPool
+from adaptive_routing.dag_plan import build_dag
+from swarm.fork_workers import ForkWorkerController
 
 
 DAG = {'nodes': [{
@@ -52,7 +52,7 @@ class DagForkRegressionTests(unittest.TestCase):
             })
 
     def test_dag_schema_exposes_only_canonical_node_fields(self):
-        from dag_plan import DAG_SCHEMA
+        from adaptive_routing.dag_plan import DAG_SCHEMA
         node_schema = DAG_SCHEMA['properties']['nodes']['items']
         self.assertEqual(node_schema['required'], ['id', 'stage', 'task', 'flags'])
         self.assertEqual(set(node_schema['properties']), {

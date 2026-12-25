@@ -7,8 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "assistant/src"))
-from agent_config import WorkerSpec
-from swarm_sessions import Sessions, ScheduledSessions, StrataSessions
+from swarm.agent_config import WorkerSpec
+from swarm.swarm_sessions import Sessions, ScheduledSessions, StrataSessions
 
 
 class SessionTests(unittest.TestCase):

@@ -9,7 +9,7 @@ A Linux desktop assistant that runs language models locally. The Electron interf
 - **Adaptive harness** — [Phase-dependent thinking limits, task routing, convergence signals, verification and checkpoints](docs/Adaptive_Harness.md).
 - **Streaming** — Follow reasoning and tool calls, stop a response or add instructions while the assistant is working.
 
-Keep `setup.sh` and `start.sh` together in the repository root. The scripts support the original llama.cpp backend. Strata, Basalt and `--smoke` require the multi-engine backend in `assistant/src/inference_router.py`.
+Keep `setup.sh` and `start.sh` together in the repository root. The scripts support the original llama.cpp backend. Strata, Basalt and `--smoke` require the multi-engine backend in `assistant/src/resources/inference_router.py`.
 
 ## Quick start
 
@@ -162,7 +162,7 @@ Basalt keeps the router running across model switches. For multi-GPU inference, 
 | `LLAMA_CUDA_VISIBLE_DEVICES`, `STRATA_CUDA_VISIBLE_DEVICES`, `BASALT_CUDA_VISIBLE_DEVICES` | GPU visibility for each engine |
 | `ASSISTANT_ROUTER_PORT` | Local inference port, default `8080` |
 | `ASSISTANT_LOAD_TIMEOUT` | Strata and Basalt control request timeout in seconds, default `600` |
-| `ASSISTANT_AGENT_CONFIG` | Worker settings, default [agents.json](assistant/src/agents.json) |
+| `ASSISTANT_AGENT_CONFIG` | Worker settings, default [agents.json](assistant/src/swarm/agents.json) |
 | `ASSISTANT_SANDBOX_DIR` | Workspace storage, default `~/.assistant/sandbox` |
 | `SANDBOX_WHEEL_CACHE` | Approved Python wheels, default `~/.assistant/sandbox-wheels` |
 

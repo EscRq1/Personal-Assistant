@@ -11,8 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "assistant/src"))
-from agent_control import AgentControl, LEVELS
-from reasoning_capabilities import (EffortCapabilities, EffortDiscovery, EFFORT_RANK,
+from adaptive_routing.agent_control import AgentControl, LEVELS
+from resources.reasoning_capabilities import (EffortCapabilities, EffortDiscovery, EFFORT_RANK,
                                     MENU_EFFORTS, RANK, apply_effort_policy, load_overrides)
 
 
@@ -168,7 +168,7 @@ class CapabilityTests(unittest.TestCase):
 
     def test_real_worker_http_payload_with_metadata_discovery(self):
         import requests
-        from shared_model_client import SharedModelClient
+        from swarm.shared_model_client import SharedModelClient
 
         requests_seen = []
         class Handler(BaseHTTPRequestHandler):

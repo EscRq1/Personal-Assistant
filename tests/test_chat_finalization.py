@@ -8,8 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "assistant/src"))
-from chat_finalization import finalize_saved_chat, process_pending_chats, persist_session
-from user_approvals import filter_desktop_tools, has_tool_access, ask_tool_access
+from memory.chat_finalization import finalize_saved_chat, process_pending_chats, persist_session
+from common.user_approvals import filter_desktop_tools, has_tool_access, ask_tool_access
 
 
 class History:

@@ -8,16 +8,16 @@ from types import SimpleNamespace
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "assistant/src"))
-import model_prompts as prompts
-from agent_protocol import FINISH_SCHEMA
-from agent_runtime import PROGRESS_SCHEMA
-from live_swarm import CONTROL_NAMES, live_tools
-from package_requests import REQUEST_PACKAGE_SCHEMA
-from repo_tool import normalize
-from sandbox_tools import SANDBOX_EXEC_SCHEMA
+import common.model_prompts as prompts
+from swarm.agent_protocol import FINISH_SCHEMA
+from swarm.agent_runtime import PROGRESS_SCHEMA
+from swarm.live_swarm import CONTROL_NAMES, live_tools
+from sandbox.package_requests import REQUEST_PACKAGE_SCHEMA
+from tools.repo_tool import normalize
+from sandbox.tools import SANDBOX_EXEC_SCHEMA
 from tools.tool_registry import TOOLS
-from user_approvals import TOOL_ACCESS, filter_desktop_tools, permission_snapshot, tool_access_error
-from worker_chat import PEER_TOOLS
+from common.user_approvals import TOOL_ACCESS, filter_desktop_tools, permission_snapshot, tool_access_error
+from swarm.worker_chat import PEER_TOOLS
 
 
 def index(tools):

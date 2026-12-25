@@ -2,8 +2,8 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'assistant/src'))
-from dag_plan import FORK_CONTEXT_SIZE, build_dag
-from fork_workers import ForkWorkerController
+from adaptive_routing.dag_plan import FORK_CONTEXT_SIZE, build_dag
+from swarm.fork_workers import ForkWorkerController
 
 
 def plan():

@@ -2,8 +2,8 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'assistant/src'))
-from dag_plan import build_dag
-from dag_execution import DAGExecution
+from adaptive_routing.dag_plan import build_dag
+from adaptive_routing.dag_execution import DAGExecution
 
 
 def plan():

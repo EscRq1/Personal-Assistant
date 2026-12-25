@@ -13,8 +13,8 @@ from unittest.mock import Mock
 BASE = Path(__file__).resolve().parents[1] / "assistant"
 sys.path[:0] = [str(BASE / "images"), str(BASE / "src")]
 from repo_inspect import inspect
-from repo_tool import repo_command
-from agent_runtime import WorkerRuntime
+from tools.repo_tool import repo_command
+from swarm.agent_runtime import WorkerRuntime
 
 
 class Navigation(unittest.TestCase):
@@ -189,7 +189,7 @@ class Navigation(unittest.TestCase):
     def test_large_batch_transport(self):
         from unittest.mock import patch
         import subprocess
-        import sandbox_tools
+        import sandbox.tools as sandbox_tools
         Path("rows").write_text(("λ" * 150 + "\n") * 120)
         args = dict(operation="batch", operations=[dict(operation="read", path="rows")]*3)
         command = repo_command(args)

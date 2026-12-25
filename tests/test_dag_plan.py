@@ -2,7 +2,7 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'assistant/src'))
-from dag_plan import build_dag, DAGPlan
+from adaptive_routing.dag_plan import build_dag, DAGPlan
 
 
 def node(ident, stage='implementation', flags=None, predecessors=None, successors=None, **kw):
@@ -78,7 +78,7 @@ if __name__ == '__main__':
 class DAGTaskIntegrationTests(unittest.TestCase):
     def test_dag_only_initialization_and_resume(self):
         import tempfile
-        from agent_control import AgentControl
+        from adaptive_routing.agent_control import AgentControl
         raw = [node('backend', successors=['test']), node('test', 'execution_testing', ['testing'], ['backend'])]
         with tempfile.TemporaryDirectory() as directory:
             journal = Path(directory) / 'task.json'
@@ -97,7 +97,7 @@ class DAGTaskIntegrationTests(unittest.TestCase):
             self.assertEqual(restored.dag.node('backend').status, 'running')
 
     def test_legacy_stage_plan_remains_valid(self):
-        from agent_control import AgentControl
+        from adaptive_routing.agent_control import AgentControl
         control = AgentControl('Build a feature')
         result = control.control('begin_task', {
             'objective': 'Build a feature', 'success_criteria': ['tests pass'],

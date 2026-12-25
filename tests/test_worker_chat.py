@@ -9,11 +9,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "assistant/src"))
-from agent_config import AgentConfig
-from agent_orchestrator import WorkerPool
-from agent_protocol import assignment
-from live_swarm import live_tools, CONTROL_NAMES
-from worker_chat import WorkerChat
+from swarm.agent_config import AgentConfig
+from swarm.agent_orchestrator import WorkerPool
+from swarm.agent_protocol import assignment
+from swarm.live_swarm import live_tools, CONTROL_NAMES
+from swarm.worker_chat import WorkerChat
 
 
 class ChatTests(unittest.TestCase):
@@ -103,8 +103,8 @@ class ChatTests(unittest.TestCase):
             return {"role":"assistant","tool_calls":[{"id":str(len(requests)),"function":{
                 "name":key,"arguments":json.dumps(body)}}]}, "tool_calls"
         client.complete.side_effect = complete
-        with patch.dict(sys.modules, {"sandbox_tools": SimpleNamespace(SANDBOX_EXEC_SCHEMA={"function":{"name":"sandbox_exec"}}),
-                "package_requests": SimpleNamespace(REQUEST_PACKAGE_SCHEMA={"function":{"name":"request_package"}})}):
+        with patch.dict(sys.modules, {"sandbox.tools": SimpleNamespace(SANDBOX_EXEC_SCHEMA={"function":{"name":"sandbox_exec"}}),
+                "sandbox.package_requests": SimpleNamespace(REQUEST_PACKAGE_SCHEMA={"function":{"name":"request_package"}})}):
             result = p._run_worker(Mock(),threading.Event(),workspaces,"agent2",task,
                                    SimpleNamespace(id="session"), self.root,client,progress)
         self.assertEqual(result["status"], "completed", result)

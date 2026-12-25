@@ -8,10 +8,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "assistant/src"))
-from agent_config import AgentConfig
-from agent_orchestrator import WorkerPool
-from live_swarm import live_tools, CONTROL_NAMES
-from swarm_sessions import Sessions
+from swarm.agent_config import AgentConfig
+from swarm.agent_orchestrator import WorkerPool
+from swarm.live_swarm import live_tools, CONTROL_NAMES
+from swarm.swarm_sessions import Sessions
 
 
 class BatchTests(unittest.TestCase):

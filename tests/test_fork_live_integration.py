@@ -5,9 +5,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'assistant/src'))
-from agent_protocol import Assignment
-from agent_orchestrator import WorkerPool
-from live_swarm import FORK_COMMANDS, CONTROL_NAMES, live_tools
+from swarm.agent_protocol import Assignment
+from swarm.agent_orchestrator import WorkerPool
+from swarm.live_swarm import FORK_COMMANDS, CONTROL_NAMES, live_tools
 
 
 class ForkLiveIntegrationTests(unittest.TestCase):

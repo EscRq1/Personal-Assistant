@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "assistant/src"))
-from agent_control import AgentControl, TASK_TOOLS, obj_schema
+from adaptive_routing.agent_control import AgentControl, TASK_TOOLS, obj_schema
 
 
 def spec(ident, phase, priority):

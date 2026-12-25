@@ -6,7 +6,7 @@ from pathlib import Path
 from itertools import product
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "assistant/src"))
-from agent_control import AgentControl, EFFORTS, LEVELS, Thresholds
+from adaptive_routing.agent_control import AgentControl, EFFORTS, LEVELS, Thresholds
 
 
 def stage(ident, phase="implement", priority=0):
@@ -173,8 +173,8 @@ class AdaptiveControlTests(unittest.TestCase):
         self.assertEqual(c.successful_inspections, 0)
 
     def test_disabled_routing_blocks_task_controls(self):
-        from agent_control import TASK_TOOLS, obj_schema
-        from model_prompts import main_policy
+        from adaptive_routing.agent_control import TASK_TOOLS, obj_schema
+        from common.model_prompts import main_policy
         c = AgentControl("Implement the backend, refactor the frontend and fix the graph. "
                          "Please implement the changes and output a standalone patch. " * 3,
                          routing_enabled=False)
@@ -193,7 +193,7 @@ class AdaptiveControlTests(unittest.TestCase):
             c.control("begin_task", {"objective": "Build", "steps": plan(), "success_criteria": ["works"]})
 
     def test_run_setting_default_and_persistence(self):
-        from run_settings import RunSettings
+        from common.run_settings import RunSettings
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"
             self.assertTrue(RunSettings(path).snapshot()["adaptive_routing"])
@@ -426,7 +426,7 @@ class AdaptiveControlTests(unittest.TestCase):
         self.assertEqual(c.routing_snapshot()["score"], 0)
 
     def test_routine_smoke_test_does_not_enter_task_mode(self):
-        from agent_control import TASK_TOOLS, obj_schema
+        from adaptive_routing.agent_control import TASK_TOOLS, obj_schema
         c = AgentControl("Try spawning agents to test app capabilities")
         self.assertTrue(c.simple_agent_probe())
         self.assertFalse(c.initialization_required())
