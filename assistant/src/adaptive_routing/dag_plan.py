@@ -34,6 +34,9 @@ MAX_NODE_TOOL_BUDGET = 20
 MAX_RETRIES = 2
 MAX_DECOMPOSITIONS = 1
 DECOMPOSITION_TOOL_BUDGET = 20
+DAG_NORMAL_TOOL_BUDGET = 100
+DAG_RETRY_TOOL_BUDGET = 25
+DAG_GLOBAL_TOOL_BUDGET = DAG_NORMAL_TOOL_BUDGET + DECOMPOSITION_TOOL_BUDGET + DAG_RETRY_TOOL_BUDGET
 DECOMPOSITION_MAX_NODES = 3
 # Compatibility names used by older fork adapters.  New retries use the
 # checkpoint allowance rather than adding a fixed amount of budget.
@@ -255,7 +258,7 @@ class DAGNode:
 class DAGPlan:
     nodes: list[DAGNode]
     # Preserve the original positional field order for existing adapters.
-    global_tool_budget: int = GLOBAL_TOOL_BUDGET
+    global_tool_budget: int = DAG_GLOBAL_TOOL_BUDGET
     used_tools: int = 0
     revision: int = 0
     routing_points: int = ROUTING_POINTS
@@ -265,10 +268,11 @@ class DAGPlan:
     stage_order: list[str] = field(default_factory=list)
     stage_specs: list[dict] = field(default_factory=list)
     stage_used: dict = field(default_factory=dict)
+    retry_budget: int | None = None
 
     def __post_init__(self):
-        if type(self.global_tool_budget) is not int or not 1 <= self.global_tool_budget <= GLOBAL_TOOL_BUDGET:
-            raise ValueError(f"global_tool_budget must be between 1 and {GLOBAL_TOOL_BUDGET}")
+        if type(self.global_tool_budget) is not int or not 1 <= self.global_tool_budget <= DAG_GLOBAL_TOOL_BUDGET:
+            raise ValueError(f"global_tool_budget must be between 1 and {DAG_GLOBAL_TOOL_BUDGET}")
         if self.routing_points != ROUTING_POINTS:
             raise ValueError("The existing 20-point routing budget is immutable")
         self.nodes = list(self.nodes)
@@ -282,13 +286,17 @@ class DAGPlan:
                 self.stage_order.append(DECOMPOSITION_STAGE)
         if not self.stage_budgets:
             self.stage_budgets = default_stage_budgets()
-        # Decomposition is part of the same 100-call envelope.  Reserve its 20
-        # calls from the outset so a large normal plan cannot starve it.
+        # Keep ordinary, decomposition and retry envelopes disjoint.
         normal_stages = [s for s in self.stage_order if s != DECOMPOSITION_STAGE]
         normal_budgets = {s: self.stage_budgets.get(s, default_stage_budgets().get(s, 1)) for s in normal_stages}
         reserve = (DECOMPOSITION_TOOL_BUDGET
                    if self.global_tool_budget >= DECOMPOSITION_TOOL_BUDGET + len(normal_stages) else 0)
-        normal_max = self.global_tool_budget - reserve
+        max_retry = min(DAG_RETRY_TOOL_BUDGET, max(0, self.global_tool_budget - DAG_NORMAL_TOOL_BUDGET - reserve))
+        if self.retry_budget is None:
+            self.retry_budget = max_retry
+        if type(self.retry_budget) is not int or not 0 <= self.retry_budget <= max_retry:
+            raise ValueError("Invalid persisted DAG retry budget")
+        normal_max = self.global_tool_budget - reserve - self.retry_budget
         self.stage_budgets = normalize_stage_budgets(normal_budgets, normal_max, stages=normal_stages)
         if self.decomposition_used:
             self.stage_budgets[DECOMPOSITION_STAGE] = DECOMPOSITION_TOOL_BUDGET
@@ -306,9 +314,16 @@ class DAGPlan:
         if not self.stage_used:
             self.stage_used = {stage: 0 for stage in self._stages()}
             for node in self.nodes:
-                self.stage_used[node.stage] = self.stage_used.get(node.stage, 0) + node.result.get("used_tools", 0)
+                self.stage_used[node.stage] = self.stage_used.get(node.stage, 0) + node.result.get("used_tools", 0) - node.result.get("retry_used", 0)
         if any(type(value) is not int or value < 0 for value in self.stage_used.values()):
             raise ValueError("Invalid persisted stage tool usage")
+        for node in self.nodes:
+            total = node.result.get("used_tools", 0)
+            retry = node.result.get("retry_used", 0)
+            if type(retry) is not int or not 0 <= retry <= total:
+                raise ValueError("Invalid persisted node retry usage")
+        if self.retry_used > self.retry_budget or sum(self.stage_used.values()) + self.retry_used != self.used_tools:
+            raise ValueError("Persisted DAG budget pools do not match total usage")
 
     def _normalize_edges(self):
         by_id = {node.id: node for node in self.nodes}
@@ -391,7 +406,7 @@ class DAGPlan:
                 addition = min(remaining, max(0, desired[i] - 1))
                 nodes[i].tool_budget += addition
                 remaining -= addition
-            # Unused calls remain in the stage envelope for retries/recovery.
+            # Unused ordinary calls remain in their stage, never in the retry pool.
 
     def node(self, ident):
         for node in self.nodes:
@@ -428,15 +443,33 @@ class DAGPlan:
         if node.status != "running":
             raise ValueError("Cannot charge a terminal node")
         attempt_used = node.result.get("attempt_used", used)
-        stage_used = self.stage_used.get(node.stage, 0)
-        if (attempt_used + count > node.tool_budget or self.used_tools + count > self.global_tool_budget
-                or stage_used + count > self._stage_budget(node.stage)):
+        if count > self.available(node_id):
             raise ValueError("DAG tool budget exhausted")
         node.result["used_tools"] = used + count
         node.result["attempt_used"] = attempt_used + count
-        self.stage_used[node.stage] = stage_used + count
+        if self.uses_retry_pool(node):
+            node.result["retry_used"] = node.result.get("retry_used", 0) + count
+        else:
+            self.stage_used[node.stage] = self.stage_used.get(node.stage, 0) + count
         self.used_tools += count
-        return self.remaining(node_id)
+        return self.available(node_id)
+
+    @property
+    def retry_used(self):
+        return sum(n.result.get("retry_used", 0) for n in self.nodes)
+
+    def retry_remaining(self):
+        return max(0, self.retry_budget - self.retry_used)
+
+    def uses_retry_pool(self, node):
+        # Older checkpoints/custom small envelopes have no separate reserve.
+        return self.retry_budget > 0 and node.retries > 0
+
+    def available(self, node_id):
+        node = self.node(node_id)
+        pool = (self.retry_remaining() if self.uses_retry_pool(node) else
+                max(0, self._stage_budget(node.stage) - self.stage_used.get(node.stage, 0)))
+        return min(self.remaining(node_id), self.remaining(), pool)
 
     def remaining(self, node_id=None):
         if node_id is not None:
@@ -467,10 +500,14 @@ class DAGPlan:
             used = node.result.get("used_tools", 0)
             attempt_used = node.result.get("attempt_used", used)
             call_ids = node.result.get("call_ids", [])
+            retry_used = node.result.get("retry_used", 0)
+            attempt_reads = node.result.get("attempt_reads", 0)
             node.result = dict(result)
             node.result["used_tools"] = used
             node.result["attempt_used"] = attempt_used
             node.result["call_ids"] = call_ids
+            node.result["retry_used"] = retry_used
+            node.result["attempt_reads"] = attempt_reads
         return node
 
     def retry(self, node_id, *, refactor=False, reduce_budget=True):
@@ -485,13 +522,15 @@ class DAGPlan:
         reduction = 2 if reduce_budget and not refactor else 0
         stage_available = max(0, self._stage_budget(node.stage) - self.stage_used.get(node.stage, 0))
         global_available = self.global_tool_budget - self.used_tools
-        allowance = min(previous - reduction, stage_available, global_available)
+        pool_available = self.retry_remaining() if self.retry_budget else stage_available
+        allowance = min(previous - reduction, pool_available, global_available)
         if allowance < 1:
             raise ValueError("Insufficient budget for retry")
         node.checkpoint = dict(node.result)
         node.checkpoint["used_tools"] = used
         node.tool_budget = allowance
         node.result["attempt_used"] = 0
+        node.result["attempt_reads"] = 0
         if refactor and "refactor" not in node.flags:
             node.flags.append("refactor")
         node.retries += 1
@@ -597,7 +636,8 @@ class DAGPlan:
                            used_tools=self.used_tools, revision=self.revision,
                            routing_points=self.routing_points, restore=True,
                            stage_budgets=old_budgets, decomposition_used=True,
-                           stage_order=order, stage_specs=specs, stage_used=self.stage_used)
+                           stage_order=order, stage_specs=specs, stage_used=self.stage_used,
+                           retry_budget=self.retry_budget)
         children_allocated = [n for n in combined.nodes if n.stage == DECOMPOSITION_STAGE]
         for child in children_allocated:
             child.stage_budget = DECOMPOSITION_TOOL_BUDGET
@@ -627,6 +667,10 @@ class DAGPlan:
                 "stage_order": list(self._stages()), "stage_specs": copy.deepcopy(self.stage_specs),
                 "stage_used": dict(self.stage_used), "used_tools": self.used_tools,
                 "remaining_tools": self.remaining(), "routing_points": self.routing_points,
+                "retry_budget": self.retry_budget, "retry_used": self.retry_used,
+                "retry_remaining": self.retry_remaining(),
+                "stage_retry_used": {stage: sum(n.result.get("retry_used", 0) for n in self.nodes if n.stage == stage)
+                                     for stage in self._stages()},
                 "max_nodes_per_stage": MAX_NODES_PER_STAGE,
                 "nodes": [n.to_dict() for n in self.nodes], "revision": self.revision}
 
@@ -636,7 +680,8 @@ class DAGPlan:
             raise ValueError("Invalid persisted DAG")
         allowed = {"nodes", "global_tool_budget", "used_tools", "revision", "routing_points",
                    "stages", "remaining_tools", "max_nodes_per_stage","stage_budgets", 
-                   "decomposition_used", "stage_order", "stage_specs", "stage_used"}
+                   "decomposition_used", "stage_order", "stage_specs", "stage_used",
+                   "retry_budget", "retry_used", "retry_remaining", "stage_retry_used"}
         if set(raw) - allowed:
             raise ValueError("Invalid persisted DAG fields: " + ", ".join(sorted(set(raw) - allowed)))
         nodes = [DAGNode.from_dict(item) for item in raw.get("nodes", [])]
@@ -651,10 +696,10 @@ class DAGPlan:
                    routing_points=raw.get("routing_points", ROUTING_POINTS), restore=True,
                    stage_budgets=raw.get("stage_budgets", {}), decomposition_used=decomposition,
                    stage_order=raw.get("stage_order", []), stage_specs=raw.get("stage_specs", []),
-                   stage_used=raw.get("stage_used", {}))
+                   stage_used=raw.get("stage_used", {}), retry_budget=raw.get("retry_budget", 0))
 
 
-def build_dag(raw, *, global_tool_budget=GLOBAL_TOOL_BUDGET, stage_budgets=None, stage_order=None, stage_specs=None):
+def build_dag(raw, *, global_tool_budget=DAG_GLOBAL_TOOL_BUDGET, stage_budgets=None, stage_order=None, stage_specs=None):
     """Build a DAG, accepting explicit stages or the legacy nodes-only form."""
     explicit_stages = isinstance(raw, dict) and "stages" in raw
     if isinstance(raw, dict):
@@ -685,7 +730,7 @@ def build_dag(raw, *, global_tool_budget=GLOBAL_TOOL_BUDGET, stage_budgets=None,
         # Stage declarations use the same priority/phase budget rules as steps.
         from adaptive_routing.task_plan import make_stages
         try:
-            made = make_stages(stage_specs, minimum=2, maximum=global_tool_budget - DECOMPOSITION_TOOL_BUDGET)
+            made = make_stages(stage_specs, minimum=2, maximum=min(DAG_NORMAL_TOOL_BUDGET, global_tool_budget - DECOMPOSITION_TOOL_BUDGET))
         except ValueError:
             made = make_stages(stage_specs, minimum=2, maximum=global_tool_budget)
         stage_budgets = {item["id"]: item["budget"] for item in made}

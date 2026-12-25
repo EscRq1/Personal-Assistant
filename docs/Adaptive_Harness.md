@@ -139,6 +139,47 @@ with status `done`. Forced advancement never means success. If any stage was for
 final task status is partial. Successful final advancement closes the task without asking
 permission; it is deliberately distinct from cancellation.
 
+#### DAG budget pools
+
+Sequential task plans retain the **100-call** global ceiling (including future
+stage revisions). DAG plans instead have a **145-call** aggregate ceiling:
+
+| Budget pool | Maximum | Charged for |
+|---|---:|---|
+| Ordinary stages | 100 | Initial attempts in ordinary stages |
+| Decomposition | 20 | Initial attempts in the one decomposition stage |
+| Shared retry reserve | 25 | All retry attempts, including decomposition children |
+
+The backend still assigns each stage and node its own smaller quota. A 100-call
+ordinary ceiling does not guarantee 100 allocated calls: the existing canonical
+stage caps (18, 30, 10, 5) and node allocation rules still apply. Unused calls in
+one pool do not replenish another. The pre-task 20-point routing score and
+forced-initialization penalty are unchanged.
+
+A retry receives at most the previous attempt allowance minus two calls (the
+existing refactor exception remains), capped by the remaining shared retry
+reserve and aggregate budget. At most two retries per node and one decomposition
+per DAG remain allowed. Retry attempts do not consume the stage's ordinary quota,
+so an otherwise exhausted stage can still recover its current node without
+starving its siblings. Non-exploration retries may perform up to three ancillary
+inspection calls per attempt, separately from ordinary stage inspection quotas.
+When retry capacity is exhausted, the existing importance/dependency recovery
+policy applies; high-importance partial predecessors are not implicitly approved.
+
+The task state exposes aggregate usage, `retry_budget`, `retry_used`,
+`retry_remaining`, `stage_retry_used`, and each node's cumulative retry usage.
+Controller stages retain ordinary `calls` and track `retry_calls` separately;
+logs and backend notices identify the active pool. Failed admitted calls are
+charged, and checkpoint/resume preserves both pools without refilling them.
+Existing checkpoints without a retry reserve retain their old shared-budget
+semantics and original aggregate ceiling; start a new DAG to use the new pools.
+
+To tune subsequent tasks, edit `DAG_NORMAL_TOOL_BUDGET`,
+`DECOMPOSITION_TOOL_BUDGET`, and `DAG_RETRY_TOOL_BUDGET` in
+`assistant/src/adaptive_routing/dag_plan.py`. The aggregate is derived from
+these values. Sequential `GLOBAL_TOOL_BUDGET` and the priority/phase ceilings
+remain in `assistant/src/adaptive_routing/task_plan.py`.
+
 - `task_checkpoint`: record a summary, next action and optional observed evidence IDs
   (up to three explicit milestones per stage); automatic checkpoints also record stage transitions.
 - `update_task`: only authorized once per applied user append or resumed new turn. Can

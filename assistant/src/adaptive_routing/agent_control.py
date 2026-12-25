@@ -17,8 +17,9 @@ from pathlib import Path
 from tools.estimate_tokens import estimate_tokens
 from swarm.agent_protocol import CHECK_SCHEMA, validate_checks
 from resources.reasoning_capabilities import MENU_EFFORTS
-from adaptive_routing.task_plan import GLOBAL_TOOL_BUDGET, PLAN_SCHEMA, make_stages, inspection_call, staged_tools, stable_task_tools
+from adaptive_routing.task_plan import GLOBAL_TOOL_BUDGET, PLAN_SCHEMA, cap_stage_budgets, make_stages, inspection_call, staged_tools, stable_task_tools
 from adaptive_routing.dag_plan import (DAG_SCHEMA, DAGPlan, DECOMPOSITION_STAGE, DECOMPOSITION_TOOL_BUDGET,
+                                       DAG_NORMAL_TOOL_BUDGET, DAG_GLOBAL_TOOL_BUDGET, DAG_RETRY_TOOL_BUDGET,
                                        build_dag, stages_for_task)
 from adaptive_routing.routing_intent import WEIGHTS as ROUTING_WEIGHTS, routing_intent
 
@@ -75,8 +76,10 @@ TASK_TOOLS = [
                "title, phase and priority (Priority 0=30, 1=18, 2=10, 3=5; phase caps apply); or (b) a dependency "
                "DAG via `dag` — first declare `stages` with id, title, phase and priority, then declare `nodes` "
                "that reference those stages and use explicit predecessors. The backend assigns stage and node "
-               "tool budgets, schedules nodes sequentially, and controls retries/decomposition. Both modes share "
-               "a maximum global tool budget of 100. Provide `steps` OR `dag`, never both. Reuse existing work.",
+               "tool budgets, schedules nodes sequentially, and controls retries/decomposition. Sequential tasks have "
+               f"{GLOBAL_TOOL_BUDGET} calls; DAG tasks have {DAG_GLOBAL_TOOL_BUDGET} aggregate calls "
+               f"({DAG_NORMAL_TOOL_BUDGET} ordinary, {DECOMPOSITION_TOOL_BUDGET} decomposition, "
+               f"{DAG_RETRY_TOOL_BUDGET} shared retry reserve). Provide `steps` OR `dag`, never both. Reuse existing work.",
                {"objective": STR, "steps": PLAN_SCHEMA, "dag": DAG_SCHEMA, "success_criteria": STRINGS,
                 "acceptance": {"type": "array", "items": CHECK_SCHEMA}}, ("objective", "success_criteria"),
                oneOf=[{"required": ["steps"]}, {"required": ["dag"]}]),
@@ -840,7 +843,7 @@ class AgentControl:
             return [t for t in tools if t["function"]["name"] in {"decompose_node", "stop_task", "cancel_task"}]
         tools = [t for t in tools if t["function"]["name"] != "decompose_node"]
         node = self.active_dag_node()
-        if node and (not self.dag.remaining(node.id) or not self.dag.remaining() or stage["calls"] >= stage["budget"]):
+        if node and not self.dag_node_available(node, stage):
             return [t for t in tools if t["function"]["name"] in {"marked_current_stage_done", "stop_task", "cancel_task"}]
         return staged_tools(tools, stage["id"], CONTROL_NAMES)
 
@@ -850,7 +853,7 @@ class AgentControl:
         if "tool_counts" not in stage:
             counts = Counter(outcomes.get(i, {}).get("tool") or "unknown"
                              for i in stage.get("call_ids", []))
-            missing = stage.get("calls", 0) - sum(counts.values())
+            missing = stage.get("calls", 0) + stage.get("retry_calls", 0) - sum(counts.values())
             if missing > 0:
                 counts["unknown"] += missing
             stage["tool_counts"] = dict(counts)
@@ -919,6 +922,12 @@ class AgentControl:
             return None
         return next((n for n in self.dag.nodes if n.stage == stage["id"] and n.status == "running"), None)
 
+    def dag_node_available(self, node, stage):
+        available = self.dag.available(node.id)
+        if not self.dag.uses_retry_pool(node):
+            available = min(available, max(0, stage["budget"] - stage["calls"]))
+        return available
+
     def schedule_dag(self):
         stage = self.active_stage()
         if self.dag is None or not stage:
@@ -927,17 +936,18 @@ class AgentControl:
             return None
         ready = [n for n in self.dag.ready(allow_partial=True) if n.stage == stage["id"]]
         stage_remaining = stage["budget"] - stage["calls"]
-        if ready and stage_remaining > 0 and self.dag.remaining():
+        if ready and self.dag_node_available(ready[0], stage):
             node = ready[0]
-            # A retry may have a smaller per-attempt allowance, but the stage
-            # envelope remains the hard upper bound for this stage.
+            # Initial attempts use their stage envelope; retries use the
+            # independent task-wide reserve, even at the ordinary stage cap.
             self.dag.start(node.id, allow_partial=True)
             self._dag_event("node_started", "running", node,
                             f"Node {node.id} started in stage {stage['id']}; "
-                            f"{stage_remaining} stage calls and {self.dag.remaining()} global calls remain")
+                            f"{stage_remaining} ordinary stage calls, {self.dag.retry_remaining()} retry calls "
+                            f"and {self.dag.remaining()} aggregate calls remain")
             self.checkpoint()
             return None
-        if ready and (stage_remaining <= 0 or not self.dag.remaining()):
+        if ready:
             node = ready[0]
             self.dag.start(node.id, allow_partial=True)
             self.dag.finish(node.id, "partial", node.result)
@@ -945,7 +955,7 @@ class AgentControl:
             if outcome["decision"] == "decompose":
                 self.checkpoint()
                 return None
-            if outcome["decision"] != "advance":
+            if outcome["decision"] not in {"advance", "retry"}:
                 self.close_task("paused", f"Node {node.id} has no remaining execution budget")
                 return self.task_state()
             self.checkpoint()
@@ -966,7 +976,11 @@ class AgentControl:
         if not stage:
             return
         reads = 0
-        if stage["calls"] + len(calls) > stage["budget"]:
+        node = self.active_dag_node() if self.dag is not None else None
+        if self.dag is not None and node is None:
+            raise ValueError("No active DAG node")
+        retry = node is not None and self.dag.uses_retry_pool(node)
+        if not retry and stage["calls"] + len(calls) > stage["budget"]:
             raise ValueError("Batch exceeds remaining stage budget; split it")
         for call in calls:
             fn = call.get("function") or {}
@@ -976,27 +990,31 @@ class AgentControl:
             if args.get("stage_id") != stage["id"] or not isinstance(args.get("summary"), str) or not args["summary"].strip() or len(args["summary"]) > 500:
                 raise ValueError("Every call requires current stage_id and nonempty summary")
             reads += int(inspection_call(fn["name"], args))
-        if stage["phase"] != "explore" and stage["reads"] + reads > 3:
+        prior_reads = node.result.get("attempt_reads", 0) if retry else stage["reads"]
+        if stage["phase"] != "explore" and prior_reads + reads > 3:
             self.flag("stage_inspection_limit")
             raise ValueError("Ancillary inspection limit (3) reached; advance actual stage work")
         ids = [call["id"] for call in calls]
         if len(set(ids)) != len(ids) or set(ids) & set(stage["call_ids"]):
             raise ValueError("Duplicate stage call IDs")
         if self.dag is not None:
-            node = self.active_dag_node()
-            if node is None:
-                raise ValueError("No active DAG node")
             self.dag.charge(node.id, len(calls))
             node.result.setdefault("call_ids", []).extend(ids)
             self._dag_event("node_tools", "charged", node,
                             f"Node {node.id}: {len(calls)} calls charged; "
-                            f"node remaining {self.dag.remaining(node.id)}, "
-                            f"global remaining {self.dag.remaining()}")
+                            f"node remaining {self.dag.available(node.id)}, "
+                            f"retry reserve remaining {self.dag.retry_remaining()}, "
+                            f"aggregate remaining {self.dag.remaining()}")
         counts = self.stage_tool_counts(stage, self.outcomes)
         counts.update(call["function"]["name"] for call in calls)
         stage["tool_counts"] = dict(counts)
-        stage["calls"] += len(calls)
-        stage["reads"] += reads
+        if retry:
+            stage["retry_calls"] = stage.get("retry_calls", 0) + len(calls)
+            stage["retry_reads"] = stage.get("retry_reads", 0) + reads
+            node.result["attempt_reads"] = prior_reads + reads
+        else:
+            stage["calls"] += len(calls)
+            stage["reads"] += reads
         stage["call_ids"].extend(ids)
         self.checkpoint()
 
@@ -1009,7 +1027,7 @@ class AgentControl:
         if pending:
             return "Backend requires decompose_node for this unfinished node: " + canonical(pending.to_dict()) + ". Supply 1–3 child tasks, or pause if decomposition is impossible. Ordinary tools are disabled."
         node = self.active_dag_node()
-        signature = (stage["id"], node.id if node else None, self.dag.remaining(node.id) if node else None, remaining if remaining <= min(5, stage["budget"] - 1) else None, stage["rejections"])
+        signature = (stage["id"], node.id if node else None, self.dag_node_available(node, stage) if node else None, remaining if remaining <= min(5, stage["budget"] - 1) else None, stage["rejections"], self.dag.retry_remaining() if node else None)
         if signature == self.stage_notice_signature:
             return None
         self.stage_notice_signature = signature
@@ -1019,7 +1037,11 @@ class AgentControl:
                                  f"Stage {stage['id']}: {remaining} calls remaining ({stage['calls']}/{stage['budget']} used)")
         if node:
             return ("Backend active DAG node: " + canonical(node.to_dict()) +
-                    f". Stage {stage['id']}; {remaining} stage calls remain; {self.dag.remaining(node.id)} node calls remain. "
+                    f". Stage {stage['id']}; {remaining} ordinary stage calls remain; "
+                    f"{self.dag_node_available(node, stage)} usable node calls remain "
+                    f"(pool: {'retry' if self.dag.uses_retry_pool(node) else 'stage'}). "
+                    f"Shared retry reserve: {self.dag.retry_remaining()}/{self.dag.retry_budget} remaining; "
+                    f"aggregate: {self.dag.remaining()}/{self.dag.global_tool_budget} remaining. "
                     "Execute only this node. Call marked_current_stage_done with node_id, evidence_ids and satisfied_requirements to complete it. "
                     "At zero remaining calls report completion with evidence or pause; further ordinary calls are rejected.")
         return ("Backend execution stage: " + canonical(self.public_stage(stage)) +
@@ -1114,8 +1136,11 @@ class AgentControl:
         destination = (f"{next_stage['id']} ({next_stage['budget']} calls)" if next_stage else self.task_status)
         counts = self.stage_tool_counts(stage, self.outcomes)
         invoked = ", ".join(f"{name} × {count}" for name, count in counts.items()) or "none"
+        usage = f"{stage['calls']}/{stage['budget']} calls"
+        if self.dag is not None:
+            usage += f" (ordinary), {stage.get('retry_calls', 0)} retry calls"
         self.emit_task_event("stage_advance", status,
-                             f"Stage {stage['id']} ({stage['calls']}/{stage['budget']} calls) -> {destination}. "
+                             f"Stage {stage['id']} ({usage}) -> {destination}. "
                              f"Tools (admitted): {invoked}. {summary[:200]}",
                              source=source or ("model" if status == "done" else "backend"))
         return self.task_state()
@@ -1133,8 +1158,7 @@ class AgentControl:
         stage = self.active_stage()
         if stage and self.dag is not None:
             node = self.active_dag_node()
-            exhausted = bool(node and (stage["calls"] >= stage["budget"]
-                                       or self.dag.remaining(node.id) <= 0 or self.dag.remaining() <= 0))
+            exhausted = bool(node and not self.dag_node_available(node, stage))
             if self.pending_decomposition():
                 if stage["rejections"] >= 5:
                     self.close_task("paused", "Required DAG decomposition could not be established")
@@ -1208,7 +1232,7 @@ class AgentControl:
                     declared = raw_dag.get("stages") if isinstance(raw_dag, dict) else None
                     if declared is not None:
                         # Reserve the special decomposition envelope up front.
-                        dag_stage_max = GLOBAL_TOOL_BUDGET - DECOMPOSITION_TOOL_BUDGET
+                        dag_stage_max = DAG_NORMAL_TOOL_BUDGET
                         stages = make_stages(declared, minimum=2, maximum=dag_stage_max)
                         self.dag = build_dag(raw_dag, stage_budgets={s["id"]: s["budget"] for s in stages},
                                              stage_specs=stages, stage_order=[s["id"] for s in stages])
@@ -1219,7 +1243,7 @@ class AgentControl:
                         # work, although the public schema now requires stages.
                         self.dag = build_dag(raw_dag)
                         stages = make_stages(stages_for_task(),
-                                             maximum=GLOBAL_TOOL_BUDGET - DECOMPOSITION_TOOL_BUDGET)
+                                             maximum=DAG_NORMAL_TOOL_BUDGET)
                         self.dag.stage_budgets = {s["id"]: s["budget"] for s in stages
                                                   if s["id"] in self.dag.stage_budgets}
                         self.dag.stage_specs = stages
@@ -1300,6 +1324,8 @@ class AgentControl:
             if (len(prefix) + len(pending) > 6 or {s["id"] for s in prefix} & {s["id"] for s in pending}
                     or sum(s["phase"] == "explore" for s in prefix + pending) > 1):
                 raise ValueError("Revision must preserve unique prior/current stages, one exploration stage and maximum 6 stages")
+            if self.dag is None and "steps" in args:
+                cap_stage_budgets(pending, GLOBAL_TOOL_BUDGET - sum(s["budget"] for s in prefix))
             objective = bounded_text(args.get("objective", self.objective), 16000)
             criteria = bounded_list(args.get("success_criteria", self.criteria))
             checks = validate_checks(args.get("acceptance", self.acceptance))

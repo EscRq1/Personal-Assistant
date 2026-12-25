@@ -2,7 +2,7 @@ import sys
 import unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'assistant/src'))
-from adaptive_routing.dag_plan import build_dag, DAGPlan
+from adaptive_routing.dag_plan import build_dag, DAGPlan, DAG_GLOBAL_TOOL_BUDGET
 
 
 def node(ident, stage='implementation', flags=None, predecessors=None, successors=None, **kw):
@@ -26,7 +26,7 @@ class DAGTests(unittest.TestCase):
         plan.start('backend')
         plan.charge('backend', 2)
         self.assertEqual(plan.remaining('backend'), plan.node('backend').tool_budget - 2)
-        self.assertEqual(plan.remaining(), 100 - 2)
+        self.assertEqual(plan.remaining(), DAG_GLOBAL_TOOL_BUDGET - 2)
         plan.finish('backend')
         self.assertNotIn('backend', [n.id for n in plan.ready()])
 
@@ -72,7 +72,7 @@ class DAGTests(unittest.TestCase):
         self.assertEqual(plan.node('a1').parent_id, 'a')
 
     def test_explicit_stages_share_global_budget_and_score_nodes(self):
-        from adaptive_routing.dag_plan import GLOBAL_TOOL_BUDGET, node_score
+        from adaptive_routing.dag_plan import DAG_NORMAL_TOOL_BUDGET, node_score
         raw = {
             'stages': [
                 {'id': 'implementation', 'title': 'Implement', 'phase': 'implement', 'priority': 0},
@@ -87,9 +87,9 @@ class DAGTests(unittest.TestCase):
         raw['nodes'] = [{k: v for k, v in item.items() if k != 'successors'}
                         for item in raw['nodes']]
         plan = build_dag(raw)
-        self.assertEqual(plan.global_tool_budget, GLOBAL_TOOL_BUDGET)
+        self.assertEqual(plan.global_tool_budget, DAG_GLOBAL_TOOL_BUDGET)
         self.assertEqual(plan.stage_order, ['implementation', 'delivery'])
-        self.assertEqual(plan.stage_budgets['implementation'] + plan.stage_budgets['delivery'] <= 80, True)
+        self.assertEqual(plan.stage_budgets['implementation'] + plan.stage_budgets['delivery'] <= DAG_NORMAL_TOOL_BUDGET, True)
         self.assertGreater(node_score('low', 'high'), node_score('high', 'low'))
         self.assertGreater(plan.node('high').tool_budget, plan.node('low').tool_budget)
 
@@ -137,7 +137,7 @@ class DAGTaskIntegrationTests(unittest.TestCase):
             self.assertEqual([stage['phase'] for stage in result['stages']],
                              ['explore', 'implement', 'verify', 'finalize'])
             self.assertEqual(control.dag.routing_points, 20)
-            self.assertEqual(control.dag.global_tool_budget, 100)
+            self.assertEqual(control.dag.global_tool_budget, DAG_GLOBAL_TOOL_BUDGET)
             control.dag_action('start', 'backend')
             control.dag_action('charge', 'backend', count=2)
             restored = AgentControl('Build a feature', journal=Path(directory) / 'resumed.json', context_id='chat')
