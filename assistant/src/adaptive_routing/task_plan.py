@@ -2,6 +2,7 @@
 import copy
 import re
 
+GLOBAL_TOOL_BUDGET = 100
 BUDGETS = {0: 30, 1: 18, 2: 10, 3: 5}
 PHASE_CAPS = {"explore": 18, "implement": 30, "verify": 10, "finalize": 5,
               "plan": 10, "diagnose": 18}
@@ -18,7 +19,23 @@ STAGE_SCHEMA = {
 PLAN_SCHEMA = {"type": "array", "items": STAGE_SCHEMA, "minItems": 2, "maxItems": 6}
 
 
-def make_stages(specs, *, minimum=2):
+def cap_stage_budgets(stages, maximum=GLOBAL_TOOL_BUDGET):
+    """Reduce largest allocations until the plan fits the shared envelope."""
+    if type(maximum) is not int or maximum < len(stages):
+        raise ValueError("Global tool budget is too small for the stages")
+    values = [stage["budget"] for stage in stages]
+    while sum(values) > maximum:
+        candidates = [i for i, value in enumerate(values) if value > 1]
+        if not candidates:
+            raise ValueError("Global tool budget is smaller than the stage count")
+        index = max(candidates, key=lambda i: (values[i], i))
+        values[index] -= 1
+    for stage, value in zip(stages, values):
+        stage["budget"] = value
+    return stages
+
+
+def make_stages(specs, *, minimum=2, maximum=GLOBAL_TOOL_BUDGET):
     if not isinstance(specs, list) or not minimum <= len(specs) <= 6:
         raise ValueError(f"Provide {minimum}–6 major stages")
     result = []
@@ -38,7 +55,7 @@ def make_stages(specs, *, minimum=2):
                            calls=0, reads=0, rejections=0, call_ids=[], tool_counts={}, status="pending", note=""))
     if sum(stage["phase"] == "explore" for stage in result) > 1:
         raise ValueError("Use one major exploration stage; later stages have bounded ancillary inspection")
-    return result
+    return cap_stage_budgets(result, maximum)
 
 
 def inspection_call(name, args):
@@ -51,7 +68,6 @@ def inspection_call(name, args):
     parts = re.split(r"&&|\|\||[;|\n]", command)
     read = r"^\s*(?:rg|grep|ls|find|cat|head|tail|sed\s+-n|git\s+(?:status|log|show|ls-files|diff))\b"
     return bool(parts) and all(re.match(read, part) for part in parts if part.strip()) and bool(command.strip())
-
 
 
 def staged_tools(tools, active_id, control_names):
@@ -70,11 +86,7 @@ def staged_tools(tools, active_id, control_names):
 
 
 def stable_task_tools(tools, control_names):
-    """Describe ordinary task metadata without embedding the current stage.
-
-    The dispatcher, not the engine's JSON schema, enforces the conditional
-    requirements. Never mutate the shared registry.
-    """
+    """Describe ordinary task metadata without embedding the current stage."""
     output = copy.deepcopy(tools)
     for tool in output:
         fn = tool["function"]

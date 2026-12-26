@@ -63,7 +63,9 @@ flowchart TD
     W --> I
     S -->|20 points| P2[Require begin_task; apply late penalty if warned]
     P2 --> I
-    S -->|Stage limit reached| A[Checkpoint forced_partial and advance]
+    S -->|Stage limit or planned convergence| CV[Completion validation: no ordinary tools]
+    CV -->|Valid completion| B
+    CV -->|Explicit partial or validation exhausted| A[Checkpoint forced_partial and advance]
     D -->|marked_current_stage_done| B[Checkpoint done and advance]
     A --> C
     B --> C
@@ -72,7 +74,7 @@ flowchart TD
     V -->|Pass| F
     V -->|Failure| R[Partial final response]
     C -->|Final stage forced or earlier partial| R
-    S -->|Convergence stop| H[Pause and persist]
+    S -->|Unplanned convergence stop| H[Pause and persist]
     D -->|stop_task| H
     D -->|cancel_task| Q{User approval}
     Q -->|Decline| I
@@ -131,19 +133,149 @@ allowed; subsequent stages have at most three ancillary inspection calls. Detect
 semantics. Repair work can occur in the current implementation or verification stage,
 within its original quota. Backward stage transitions and quota resets are not supported.
 
-The backend warns when five calls remain (or four for a five-call stage) and as they
-decrease. After the last admitted call's observation, the stage is automatically flagged
-`forced_partial`, checkpointed and advanced. Five rejected/non-progressing rounds also
-force advancement. An explicit `marked_current_stage_done` before exhaustion advances
-with status `done`. Forced advancement never means success. If any stage was forced,
-final task status is partial. Successful final advancement closes the task without asking
-permission; it is deliberately distinct from cancellation.
+For sequential tasks, the backend warns when five calls remain (or four for a five-call stage) and as they
+decrease. At exact exhaustion, both sequential stages and DAG node attempts enter
+**completion validation**, not automatic partial completion. The advertised toolkit
+and tool choice remain static for the turn; dispatcher admission allows only
+`marked_current_stage_done`, `marked_current_stage_partial`, pause and approved cancellation.
+No further ordinary calls, retries or inspection allowance are granted in this window.
+
+The backend reports the eligible observed evidence IDs, whether the latest
+admitted receipt succeeded, and the remaining submission attempts. Three rejected
+or non-progressing completion rounds are allowed; repeatedly checking the state
+does not consume attempts. Failed submissions consume no execution budget.
+If the model explicitly reports partial, or all three validation submissions fail,
+a sequential stage advances as `forced_partial`; a DAG node follows its
+importance-based partial recovery policy (retry/decomposition choices if available).
+Five rejected/non-progressing rounds during ordinary execution still trigger the
+existing forced recovery policy. The validation window and admitted evidence
+receipts are persisted and restored without refilling budgets or attempts.
+
+### Planned convergence coordination
+
+Convergence is scoped to the current sequential stage or DAG node attempt.
+Three consecutive tool failures produce a warning; five close the attempt for
+completion validation, even if unused calls remain. The existing eight-round
+no-progress test (repeated observations or consecutive failures) can also close
+an attempt. Gates are evaluated between tool batches; they do not interrupt an
+already admitted batch. Exact quota exhaustion takes precedence and receives
+the usual three completion submissions. Successful new evidence clears the
+failure streak; new stages, nodes, retries and explicit resume reset local
+convergence signals without losing lifetime call totals, evidence or history.
+
+A convergence window has `completion_validation.reason = "convergence"`.
+Ordinary tools are blocked, but successful current-attempt evidence can still
+complete work. A partial report or three invalid submissions uses existing
+recovery: sequential stages advance partial; low-importance DAG nodes advance
+partial; medium/high nodes require a model-selected retry or decomposition.
+Only exhausted recovery options, repeatedly rejected recovery requests, manual
+limits or explicit pause can halt the planned task. Unused allowance on a
+closed attempt is not artificially charged or refunded. A paused validation
+window remains closed to execution on resume, preserving its remaining
+submissions. The model-visible tool catalog and tool choice are unchanged.
+
+Unplanned turns and workers keep the original convergence stop. While an
+ordinary swarm is active, the planned convergence gate is deferred until the
+swarm drains (existing stage budget and rejection limits still apply).
+
+A done report for work with admitted calls must cite successful receipts belonging
+to the current stage or DAG attempt. The backend rejects missing, fabricated,
+cross-stage/attempt, failed, cancelled, denied or rejected evidence, and requires
+the latest admitted execution to have a successful receipt. Retry attempts cannot
+reuse old-attempt evidence. No-tool stages can be marked done as
+`no_execution_evidence` (for example when no additional work was needed), not as
+verified execution. Successful receipt validation is recorded as
+`receipts_verified`; it does not prove semantic correctness. The existing optional
+task-level acceptance checks still verify concrete file/command criteria at final
+completion. Forced advancement never means success; if any stage was forced,
+final task status is partial. Successful final advancement closes the task without
+asking permission; it is deliberately distinct from cancellation.
+
+#### DAG budget pools
+
+Sequential task plans retain the **100-call** global ceiling (including future
+stage revisions). DAG plans instead have a **145-call** aggregate ceiling:
+
+| Budget pool | Maximum | Charged for |
+|---|---:|---|
+| Ordinary stages | 100 | Initial attempts in ordinary stages |
+| Decomposition | 20 | Initial attempts in the one decomposition stage |
+| Shared retry reserve | 25 | All retry attempts, including decomposition children |
+
+The backend still assigns each stage and node its own smaller quota. A 100-call
+ordinary ceiling does not guarantee 100 allocated calls: the existing canonical
+stage caps (18, 30, 10, 5) and node allocation rules still apply. Unused calls in
+one pool do not replenish another. The pre-task 20-point routing score and
+forced-initialization penalty are unchanged.
+
+A retry receives at most the previous attempt allowance minus two calls (the
+existing refactor exception remains), capped by the remaining shared retry
+reserve and aggregate budget. At most two retries per node and one decomposition
+per DAG remain allowed. Retry attempts do not consume the stage's ordinary quota,
+so an otherwise exhausted stage can still recover its current node without
+starving its siblings. Non-exploration retries may perform up to three ancillary
+inspection calls per attempt, separately from ordinary stage inspection quotas.
+The two protected recovery pools provide up to 45 calls in total, not a
+fungible 45-call retry allowance. A decomposition is available once even after
+the 25-call retry reserve is exhausted.
+
+#### Model-selected mandatory DAG recovery
+
+Low-importance partial nodes may still advance under the existing dependency
+policy. Exhausted medium/high-importance nodes enter mandatory recovery and
+block further ordinary execution; the backend does not automatically choose
+between retry and decomposition. The model receives the available options and
+their effective allowances in the stage notice and `dag_recovery` task state:
+
+- `retry_node(node_id, stage_id?, summary?)`: continue the same node from its
+  checkpoint, with the normal reduced allowance. The two-retry limit still applies.
+- `decompose_node(node_id, children, stage_id?, summary?)`: spend the one
+  decomposition opportunity on 2–3 children. Each child inherits the parent's
+  prerequisites and at least its importance; parent requirements are preserved
+  collectively. All former successors wait for the children, including successors
+  in the same ordinary stage. The recovery substage runs immediately, then the
+  suspended ordinary stage resumes with its original counters and allocations.
+
+If only one option remains the backend admits only that option (and pause or
+approved cancellation). If neither remains, it pauses rather than falsely
+advancing an unresolved important node. A recovery substage cannot be decomposed
+again. Recovery choices, topology, stage counters and retry/decomposition usage
+are persistent; a user resuming an invalid recovery attempt can choose again
+without any quota reset.
+
+The public DAG schema requires an explicit `predecessors` list on every node,
+including empty lists for roots. Accepted edges are exposed in `dag.edges`
+and the task log; an edgeless multi-node graph is flagged rather than having
+dependencies invented by the backend. Recovery control arguments report exact
+missing and unknown keys; optional stage metadata is validated against the
+active stage.
+
+The task state exposes aggregate usage, `retry_budget`, `retry_used`,
+`retry_remaining`, `stage_retry_used`, and each node's cumulative retry usage.
+Controller stages project `calls` from the DAG's `stage_used` ledger
+(initial ordinary or decomposition attempts only) and `retry_calls` from
+`stage_retry_used` (retry attempts only). They do not maintain a second mutable
+budget ledger. In particular, retries of decomposition children consume only
+the retry reserve, not the decomposition allowance. `stage_specs` contains
+detached planning metadata and no execution counters. Checkpoint restoration
+rebuilds controller counters from the verified DAG ledger and rejects per-stage
+ledger totals inconsistent with node receipts. Logs and backend notices identify
+the active pool and show its remaining allowance. Failed admitted calls are
+charged, and checkpoint/resume preserves both pools without refilling them.
+Existing checkpoints without a retry reserve retain their old shared-budget
+semantics and original aggregate ceiling; start a new DAG to use the new pools.
+
+To tune subsequent tasks, edit `DAG_NORMAL_TOOL_BUDGET`,
+`DECOMPOSITION_TOOL_BUDGET`, and `DAG_RETRY_TOOL_BUDGET` in
+`assistant/src/adaptive_routing/dag_plan.py`. The aggregate is derived from
+these values. Sequential `GLOBAL_TOOL_BUDGET` and the priority/phase ceilings
+remain in `assistant/src/adaptive_routing/task_plan.py`.
 
 - `task_checkpoint`: record a summary, next action and optional observed evidence IDs
   (up to three explicit milestones per stage); automatic checkpoints also record stage transitions.
 - `update_task`: only authorized once per applied user append or resumed new turn. Can
   change future pending stages, objective and criteria, but never reset current/previous budgets.
-- `stop_task`: pause and preserve state. A convergence stop also pauses.
+- `stop_task`: pause and preserve state. Planned convergence opens completion validation; mandatory DAG recovery may pause if no option remains.
 - `resume_task`: explicit same-chat continuation on a new turn. Restores quotas, stage position
   and milestones, not previous tool permissions or verification claims.
 - `cancel_task`: early termination requires direct user's approval via the existing
@@ -329,7 +461,9 @@ mode and task declaration status. The same breakdown is stored in the task check
 | stagnation | 4 rounds without a new successful observation |
 | elapsed_threshold | 180 seconds on a tool-based turn |
 | path_threshold | 6 distinct explicit path arguments (not verified modified files) |
-| convergence_stop | 8 rounds without new successful evidence AND repeated observations or consecutive failures |
+| convergence_stop | Unplanned turns/workers: 8 rounds without new successful evidence AND repeated observations or consecutive failures |
+| planned_convergence_warning | 3 consecutive failures in the current stage/node attempt |
+| planned_convergence | 5 consecutive failures or the existing 8-round no-progress condition; completion validation, not turn-wide stop |
 | context_pressure | estimated prompt and response reserve exceed supplied context size |
 | context_capacity_stop | worker estimated input and response reserve exceed per-worker context hint |
 

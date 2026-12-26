@@ -224,8 +224,10 @@ class AdaptiveControlTests(unittest.TestCase):
                                      "success_criteria": ["works"],
                                      "acceptance": [{"type": "command", "command": "pytest"}]})
             c.begin_round()
-            c.observe("sandbox_exec", "test1", {}, {"exit_code": 0})
             c.control("marked_current_stage_done", {"stage_id": "write", "summary": "implemented"})
+            args = {"stage_id": "test", "summary": "run test", "command": "pytest"}
+            c.charge_stage_calls([{"id": "test1", "function": {"name": "sandbox_exec", "arguments": json.dumps(args)}}], {"sandbox_exec"})
+            c.observe("sandbox_exec", "test1", args, {"exit_code": 0})
             c.control("marked_current_stage_done", {"stage_id": "test", "summary": "verified", "evidence_ids": ["test1"]})
             self.assertEqual(c.task_status, "checking")
             self.assertTrue(c.apply_verification([{"status": "passed"}])["passed"])
