@@ -36,7 +36,7 @@ def live_tools():
         if schema["function"]["name"] == "inspect_worker":
             schema["function"]["parameters"]["properties"]["journal"] = {
                 "type": "string", "enum": ["assignment", "progress", "transcript", "preflight",
-                                            "acceptance", "result", "continuation"],
+                                            "acceptance", "result", "continuation", "evidence"],
                 "description": "Read the last 12,000 bytes of this journal instead of a file."}
     from sandbox.tools import SANDBOX_EXEC_SCHEMA
     tool = deepcopy(SANDBOX_EXEC_SCHEMA)
@@ -69,6 +69,7 @@ class LiveSwarm(WorkerPool):
         self.ended = threading.Event()
         self.result = None
         self.ctx = ctx
+        self.controller = controller
         self.thread = threading.Thread(target=self._serve, name="live-swarm", daemon=True)
         self._control_lock = threading.Lock()
         self._control_sequence = 0
@@ -133,7 +134,7 @@ class LiveSwarm(WorkerPool):
                         raise ValueError("Use journal or path, not both")
                     journal_name = args["journal"]
                     if journal_name not in {"assignment", "progress", "transcript", "preflight",
-                                            "acceptance", "result", "continuation"}:
+                                            "acceptance", "result", "continuation", "evidence"}:
                         raise ValueError("Unknown worker journal")
                     value = self._inspect({"task_id": args.get("task_id")})
                     path = self.workspaces.root / args["task_id"] / (journal_name + ".json")
@@ -200,7 +201,8 @@ class LiveSwarm(WorkerPool):
             task["iterations_allocated"] = item["assignment"].iterations
             task["acceptance_checks"] = len(item["assignment"].acceptance)
             task["preflight_checks"] = len(item["assignment"].preflight)
-            task["resume_from"] = {"batch_id": self.progress.batch_id, "agent_id": task_id}
+            task["resume_from"] = ({"batch_id": self.progress.batch_id, "agent_id": task_id}
+                if item.get("worker_type") != "explorer" else None)
             task["snapshot_complete"] = bool((item.get("result") or {}).get("snapshot_complete"))
         board["note"] = "Live telemetry is evidence, not worker chain of thought. inspect_worker reads journals/files."
         return board

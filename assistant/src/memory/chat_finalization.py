@@ -152,20 +152,8 @@ def persist_session(assistant, chat_id, get_current_chat_turns, serialize_turns,
 
         now = datetime.now().isoformat(timespec="microseconds")
 
-        compacted_data = assistant.compacted_short_term_memory
-
-        if not compacted_data:
-            compacted_data = existing_meta.get(
-                "compacted_data",
-                "",
-            )
-
-        if isinstance(compacted_data, list):
-            compacted_data = "".join(compacted_data)
-
-        if not isinstance(compacted_data, str):
-            compacted_data = str(compacted_data)
-
+        # Preserve any legacy compaction metadata for older readers, but
+        # never create or use a new Observer rolling summary.
         metadata = dict(existing_meta)
         pending = json.loads(existing_meta.get("pending_profile_inputs", "[]"))
         pending.extend(assistant.pending_profile_inputs)
@@ -197,10 +185,8 @@ def persist_session(assistant, chat_id, get_current_chat_turns, serialize_turns,
             ),
             "updated_at": now,
             "timestamp": now,
-            "compacted_data": compacted_data,
-            "last_compacted_turn": int(
-                assistant.last_compacted_turn
-            ),
+            "compacted_data": existing_meta.get("compacted_data", ""),
+            "last_compacted_turn": existing_meta.get("last_compacted_turn", 0),
         })
 
         # Keep the currently displayed summary synchronized with

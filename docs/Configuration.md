@@ -30,7 +30,7 @@ Paths below are relative to `assistant/src/` unless indicated.
 | `adaptive_routing/routing_intent.py`: WEIGHTS, command classes | Weighted tool-intent classification (not a security parser) |
 | `adaptive_routing/task_plan.py`: GLOBAL_TOOL_BUDGET, BUDGETS, PHASE_CAPS, MIN/MAX_PLAN_STAGES | Sequential plans: total 100; priority allocations 30/18/10/5, additionally phase capped |
 | `adaptive_routing/dag_plan.py`: DAG_NORMAL_TOOL_BUDGET, DAG_RETRY_TOOL_BUDGET, DECOMPOSITION_TOOL_BUDGET, MAX_NODES_PER_STAGE, MAX_RETRIES, COMPLEXITY_WEIGHT, IMPORTANCE_WEIGHT | DAG ordinary 100 + retry 25 + decomposition 20 = 145; two retries/node, one decomposition; allocation and dependency policy |
-| `main.py`: MAX_TURN_TOKENS, MAX_LAST_TURNS, MAX_MEMORY_TOKENS, MAX_LAST_TURNS_FOR_SUMMARY, timeouts | Current-chat and prompt preparation, summary, stop/switch |
+| `memory/working_memory.py`: MAX_LIVE_TURNS, MAX_LIVE_TOKENS; `main.py`: MAX_LAST_TURNS_FOR_SUMMARY, timeouts | Raw current-chat window, final summary, stop/switch |
 | `assistant.py`: DEFAULT_MEMORY_TOKENS, web compression limits, final reporting and stop validation | Main tool/result handling |
 | `common/run_settings.py`: DEFAULTS | UI/back-end persistent setting defaults |
 | `common/user_approvals.py`: APPROVAL_SECONDS, MAX_APPROVAL_REASON_CHARS | Approval TTL and reason length |
@@ -48,7 +48,7 @@ Paths below are relative to `assistant/src/` unless indicated.
 | `sandbox/uploads.py`: MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES, MAX_BODY_BYTES, image bounds | Backend multipart/upload limits |
 | `sandbox/package_cache.py`, `package_requests.py`, `tools.py` | Package limits, manual approval TTL, schemas |
 | `swarm/agent_config.py`: WorkerSpec, SharedModelConfig, AgentConfig, OrchestratorConfig | Agent JSON defaults and validation; prefer JSON |
-| `swarm/worker_types.py`: STANDARD_CONTEXT_SIZE, FORKED_CONTEXT_SIZE | Required logical worker context sizes (64K/128K) |
+| `swarm/worker_types.py`: STANDARD_CONTEXT_SIZE, FORKED_CONTEXT_SIZE, EXPLORER_CONTEXT_SIZE | Required logical worker context sizes (64K/128K/32K) |
 | `swarm/agent_protocol.py`: TASK_SCHEMA, CHECK_SCHEMA, FINISH_SCHEMA, FILE_CHECK_SCRIPT, text/check caps | Assignment/check/result validation and model schemas |
 | `swarm/agent_orchestrator.py`, `agent_workspace.py`, `live_swarm.py`, `agent_runtime.py` | Result previews, journal truncation, progress, recovery, dispatch and inspection |
 | `swarm/worker_chat.py`: brief/message limits, page size | Peer messages and shared briefings |
@@ -80,3 +80,34 @@ See [Layered Memory](Layered_Memory.md#cpu-resident-models). Select the artifact
 5. Preserve budget invariants, user permissions, exact completion validation, static schemas and source provenance. Raising a cap is not a substitute for fixing a loop. Do not change OS permissions or security constraints to work around validation.
 
 The cleanup groups tunable constants near imports and existing top-of-module schemas; configuration models whose fields were already grouped remain configuration models. Helper-dependent schemas stay near their construction helper. It intentionally does not turn every mathematical factor, enum, HTTP status, parsing delimiter or CSS pixel into a knob, move domain policies to a central dispatcher, or change default values. For cross-layer caps, keep GUI/runtime, schema/validation, and both repo-inspection implementations in agreement.
+
+
+## Explicit recall limits
+
+`tools/retrieval_limits.py` defines MIN_RECALL_TOKENS (500), MAX_RECALL_TOKENS (24000), DEFAULT_RECALL_TOKENS (4000), shared by the three main recall tool schemas and backend. Caps are estimated evidence tokens; automatic RAG keeps its existing adaptive budget.
+
+## CPU explorer configuration
+
+Persist options with `./setup.sh --configure-only`. The launcher uses CLI > environment > saved launcher.conf > agents.json > dataclass defaults. `start.sh` accepts the same flags for one run without writing them. Existing main-engine paths, GPU settings and ordinary worker settings are not rewritten. `start.sh --<engine> --check` prints the effective explorer config.
+
+| Setup/start option | `explorers` field | Default |
+| --- | --- | --- |
+| `--explorer-enabled true\|false` | enabled | true |
+| `--explorer-server FILE` | server_binary | empty / external |
+| `--explorer-model GGUF` | model_path | empty / external |
+| `--explorer-model-alias NAME` | model_alias | LFM3-1.7B |
+| `--explorer-port PORT` | port | 8099 |
+| `--explorer-slots 4` | slots | 4 (fixed) |
+| `--explorer-context-size 32768` | context_size | 32768 (fixed) |
+| `--explorer-threads N` | threads | 8 |
+| `--explorer-threads-batch N` | threads_batch | 12 |
+| `--explorer-max-iterations N` | max_iterations | 12 |
+| `--explorer-max-tool-calls N` | max_tool_calls | 8 |
+| `--explorer-max-report-tokens N` | max_report_tokens | 2048 |
+| `--explorer-request-timeout SECONDS` | request_timeout | 120 |
+| `--explorer-startup-timeout SECONDS` | startup_timeout | 90 |
+| `--explorer-speculation off\|dflash2` | speculation | off |
+| `--explorer-draft-model GGUF` | draft_model_path | empty |
+| `--explorer-draft-tokens N` | draft_tokens | 7 (1–15) |
+
+All flags also have equivalent `ASSISTANT_EXPLORER_*` environment variables: replace the dashes in the option name with underscores, uppercase, and prefix `ASSISTANT_`. The server and model flags retain the existing `ASSISTANT_EXPLORER_SERVER` and `ASSISTANT_EXPLORER_MODEL` variables. Use the literal `none` to clear launcher path overrides instead of editing launcher.conf. Set both target paths together for managed mode; clear both for external mode. DFlash2 requires managed mode and a draft model path. Its actual multi-slot behavior needs live testing. No GPU engine profile changes are required. See [Live Swarm](Live_Swarm.md#cpu-explorer-workers).

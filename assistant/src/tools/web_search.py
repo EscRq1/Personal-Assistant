@@ -363,7 +363,8 @@ def web_lookup(
     max_results: int = MAX_RESULTS,
     page_chars: int = MAX_PAGE_CHARS,
     total_chars: int = MAX_TOTAL_CHARS,
-) -> str:
+    *, structured=False, cancel=None,
+):
     """Collect raw web evidence for the Observer to summarize. The
     returned string is untrusted data — wrap it with wrap_evidence()
     before it enters the model context. An empty return means "no
@@ -378,14 +379,16 @@ def web_lookup(
         search_results = search_web(query, max_results=max_results)
     except Exception as e:
         print(f"[WEB] Search failed: {type(e).__name__}: {e}")
-        return ""
+        return [] if structured else ""
     if not search_results:
         print("[WEB] Search returned no results.")
-        return ""
+        return [] if structured else ""
     print(f"[WEB] Search returned {len(search_results)} result(s)")
 
-    chunks, used = [], 0
+    chunks, records, used = [], [], 0
     for result in search_results:
+        if cancel is not None and cancel.is_set():
+            break
         url = result.get("href") or result.get("url")
         if not url:
             continue
@@ -409,6 +412,8 @@ def web_lookup(
         if len(chunk) > remaining:
             chunk = chunk[:remaining]
         chunks.append(chunk)
+        # Keep actual result metadata separate from untrusted page content.
+        records.append({"url": url, "text": chunk})
         used += separator_chars + len(chunk)
         if used >= total_chars:
             print(f"[WEB] Global evidence limit reached: "
@@ -417,7 +422,7 @@ def web_lookup(
 
     combined = "\n\n".join(chunks)
     print(f"[WEB] Combined evidence: {len(combined)} chars")
-    return combined
+    return records if structured else combined
 
 
 def _untrusted_block(body: str, footer: str) -> str:

@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass
 
 from tools.estimate_tokens import estimate_tokens
+from tools.retrieval_limits import DEFAULT_RECALL_TOKENS, MAX_RECALL_TOKENS, valid_recall_budget, recall_budget_error
 from resources.ettin_reranker import relevance_threshold
 from memory.graph_maintenance import profile_redundant_ids
 from memory.graph_traversal import GraphTraversal
@@ -18,7 +19,7 @@ MAX_RETRIEVAL_CHARS = 12000
 RERANK_TOP_N = 8
 EPISODIC_CONVERSATION_LIMIT = 5
 EPISODIC_TURNS_PER_CONVERSATION = 6
-EXPLICIT_MEMORY_TOKEN_CAP = 10000
+EXPLICIT_MEMORY_TOKEN_CAP = MAX_RECALL_TOKENS
 STANDARD_LAYER_WEIGHTS = [45, 20, 35]
 HISTORICAL_LAYER_WEIGHTS = [30, 10, 60]
 PROCEDURAL_LAYER_WEIGHTS = [30, 35, 35]
@@ -84,7 +85,7 @@ def cancelled(ctx):
     return ctx is not None and ctx.cancel_event.is_set()
 
 
-def pack(rows, token_budget):
+def pack(rows, token_budget, *, max_record_chars=MAX_EPISODE_CHARS):
     """Keep source labels intact; never emit half a JSON record."""
     out, used = [], 0
     for row in rows:
@@ -92,8 +93,8 @@ def pack(rows, token_budget):
         # A single long historical turn should not exclude all other evidence.
         if "text" in record:
             original = str(record["text"])
-            record["text"] = original[:MAX_EPISODE_CHARS]
-            if len(original) > MAX_EPISODE_CHARS:
+            record["text"] = original[:max_record_chars]
+            if len(original) > max_record_chars:
                 record["truncated"] = True
         if "sources" in record:
             record["sources"] = record["sources"][:MAX_PACKED_SOURCES]
@@ -341,23 +342,26 @@ class MemoryRetrievalController:
                 "profile_summary": profile_summary,
                 "route": route.mode, "selection_mode": mode}
 
-    def explicit(self, query, *, max_memory_tokens=EXPLICIT_MEMORY_TOKEN_CAP, ctx=None, exclude_chat_id=None):
-        if type(max_memory_tokens) is not int:
-            return {"error": "max_memory_tokens must be an integer"}
-        budget = max(0, min(EXPLICIT_MEMORY_TOKEN_CAP, max_memory_tokens))
+    def explicit(self, query, *, max_memory_tokens=DEFAULT_RECALL_TOKENS, ctx=None, exclude_chat_id=None):
+        if not valid_recall_budget(max_memory_tokens):
+            return recall_budget_error("max_memory_tokens")
+        budget = max_memory_tokens
         route, facts, episodes, mode = self.retrieve(query, explicit=True, ctx=ctx,
                                                      exclude_chat_id=exclude_chat_id)
         if cancelled(ctx):
             return {"error": "Request cancelled."}
-        knowledge, used = pack(facts, budget//2 if episodes else budget)
+        # Explicit queries may retrieve longer source passages than automatic
+        # RAG. Keep the caller's cap on estimated returned evidence.
+        record_chars = budget * 4
+        knowledge, used = pack(facts, budget//2 if episodes else budget, max_record_chars=record_chars)
         episode_rows, removed = unique_episodes(episodes, knowledge, historical=route.historical)
-        memories, n = pack(episode_rows, budget-used)
+        memories, n = pack(episode_rows, budget-used, max_record_chars=record_chars)
         # Reallocate spare episode budget without exceeding the caller ceiling.
-        knowledge, used = pack(facts, budget-n)
+        knowledge, used = pack(facts, budget-n, max_record_chars=record_chars)
         print(f"[RAG PACK] source=explicit budget={budget} knowledge={len(knowledge)} history={len(memories)} estimated_tokens={used+n} episode_duplicates={removed}", flush=True)
         return {"query": query_excerpt(query), "found": bool(knowledge or memories),
                 "selection_mode": mode, "route": route.mode, "knowledge": knowledge,
-                "memories": memories, "estimated_tokens": used+n,
+                "memories": memories, "requested_tokens": budget, "estimated_tokens": used+n,
                 "truncated": len(knowledge)<len(facts) or len(memories)<len(episode_rows)
                     or any(r.get("truncated") for r in knowledge+memories),
                 "duplicates_removed": removed}

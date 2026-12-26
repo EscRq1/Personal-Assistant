@@ -57,5 +57,24 @@
     "slow_task_seconds": 300,
     "no_progress_seconds": 180,
     "interrupt_timeout": 30
+  },
+  "explorers": {
+    "enabled": true,
+    "slots": 4,
+    "context_size": 32768,
+    "port": 8099,
+    "model_alias": "LFM3-1.7B",
+    "server_binary": "",
+    "model_path": "",
+    "threads": 8,
+    "threads_batch": 12,
+    "max_iterations": 12,
+    "max_tool_calls": 8,
+    "max_report_tokens": 2048,
+    "request_timeout": 120,
+    "startup_timeout": 90,
+    "speculation": "off",
+    "draft_model_path": "",
+    "draft_tokens": 7
   }
 }

@@ -6,7 +6,7 @@ A local-first Linux desktop assistant built with Electron, FastAPI, and intercha
 
 - **Local inference:** llama.cpp, Strata or Basalt; streaming, mid-turn append, cancellation and model switching.
 - **Adaptive execution:** direct conversation, lightweight tool calls, sequential plans and stage-constrained DAGs with separate retry/decomposition allowances.
-- **Live swarm:** the original assistant coordinates independent worker conversations on the same resident model. Workers can be delegated, inspected, interrupted, checked, resumed and batch-collected.
+- **Live swarm:** the original assistant coordinates independent worker conversations on the same resident model. Standard/forked workers can be delegated, inspected, interrupted, checked, resumed and batch-collected. Four independent CPU explorer slots produce evidence-grounded web/memory research reports.
 - **Memory:** current-chat search, profile/notebook, Chroma vector recall, FTS5, RRF, CPU Ettin INT8 reranking, graph retrieval and Observer-managed source-backed knowledge.
 - **Tools:** web research, repository navigation, persistent Docker workspaces, approved package installation and optional desktop observation/control.
 
@@ -213,7 +213,18 @@ The integration includes additional configuration examples under `config/example
 
 The default [agents.json](assistant/src/swarm/agents.json) allows eight workers plus the main assistant. That is a **logical upper limit**, not a recommendation to configure every model for nine parallel slots. The engine must actually advertise idle slots, and the selected model must support the required concurrent context.
 
-For first use, start with two native slots and one worker. A three-slot model can run the assistant and two workers; choose that only if you have enough context capacity and it improves your workload. A single-slot profile supports ordinary conversation and sequential or DAG planning without a swarm. The active model alias overrides the worker file's default alias for a live session. Never configure one model per worker in agents.json.
+For first use, start with two native slots and one worker. A three-slot model can run the assistant and two workers; choose that only if you have enough context capacity and it improves your workload. A single-slot profile supports ordinary conversation, sequential/DAG planning and CPU explorer swarms (no GPU worker lease). The active model alias overrides the worker file's default alias for a live session. Never configure one GPU model per worker in agents.json.
+
+**CPU explorers:** configure a compatible LFM3-1.7B GGUF and llama-server without modifying your main engine profile or reinstalling dependencies:
+
+```bash
+./setup.sh --configure-only \
+  --explorer-server /path/to/llama-server \
+  --explorer-model /path/to/LFM3-1.7B-Q8_0.gguf
+./start.sh --strata --check
+```
+
+The dedicated CPU service provides four independent 32K research slots. See [Live Swarm](docs/Live_Swarm.md#cpu-explorer-workers) for setup, tuning, permissions and optional experimental DFlash2.
 
 See the [Live Swarm guide](docs/Live_Swarm.md) for a complete two-worker config, per-engine requirements, context sizing, standard versus forked workers, workspace merge/review and troubleshooting. The native engine owns physical session/KV allocation; the worker context fields do not magically create more KV memory.
 
@@ -260,7 +271,7 @@ See [Layered memory architecture](docs/Layered_Memory.md) for adaptive memory pa
 - Each checkpoint retains `notSaved=1` and unprocessed user input until summary, profile and graph
   processing succeed. Completed metadata phases are checkpointed independently. On startup, pending records are retried before the API
   opens; failures remain flagged for retry. An interrupted, unfinished generation is
-  not a committed turn. Current-chat memory compaction remains independent.
+  not a committed turn. Current-chat working memory uses a bounded raw window, with older turns searchable without Observer compaction.
 - Startup waits for recovery (set `ASSISTANT_STARTUP_TIMEOUT` in seconds to bound
   the wait; 0 means no launcher deadline). Keep the terminal running until shutdown
   completes. If the process is killed, the last successful checkpoint remains saved.

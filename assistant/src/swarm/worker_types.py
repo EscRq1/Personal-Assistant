@@ -9,7 +9,9 @@ from copy import deepcopy
 
 STANDARD = "standard"
 FORKED = "forked"
-WORKER_TYPES = (STANDARD, FORKED)
+EXPLORER = "explorer"
+WORKER_TYPES = (STANDARD, FORKED, EXPLORER)
+EXPLORER_CONTEXT_SIZE = 32 * 1024
 STANDARD_CONTEXT_SIZE = 64 * 1024
 FORKED_CONTEXT_SIZE = 128 * 1024
 
@@ -18,12 +20,13 @@ def normalize_worker_type(value):
     if value is None:
         return STANDARD
     if value not in WORKER_TYPES:
-        raise ValueError("worker_type must be standard or forked")
+        raise ValueError("worker_type must be standard, forked or explorer")
     return value
 
 
 def context_size_for(value):
-    return FORKED_CONTEXT_SIZE if normalize_worker_type(value) == FORKED else STANDARD_CONTEXT_SIZE
+    return {STANDARD: STANDARD_CONTEXT_SIZE, FORKED: FORKED_CONTEXT_SIZE,
+            EXPLORER: EXPLORER_CONTEXT_SIZE}[normalize_worker_type(value)]
 
 
 def slot_context_size(slot):

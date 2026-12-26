@@ -39,6 +39,7 @@ from resources.resource_manager import resource_manager
 from memory.memory_manager import memory_manager
 from resources.inference_router import create_router
 from tools.estimate_tokens import estimate_tokens
+from tools.retrieval_limits import DEFAULT_RECALL_TOKENS
 
 from sandbox.tools import sandbox_exec as execute_sandbox_tool
 from sandbox.tools import sandbox_install as install_sandbox_packages
@@ -48,7 +49,7 @@ from swarm.live_swarm import LiveSwarm, CONTROL_NAMES, live_tools, close_swarm
 MAX_FINAL_REJECTIONS = 3
 MAX_STOP_REASON_CHARS = 2000
 WEB_RESULT_LIMIT = 5
-DEFAULT_MEMORY_TOKENS = 10000
+DEFAULT_MEMORY_TOKENS = DEFAULT_RECALL_TOKENS
 WEB_COMPRESSION_THRESHOLD_TOKENS = 8000
 WEB_COMPRESSION_MAX_TOKENS = 4096
 
@@ -1242,7 +1243,7 @@ class Controller:
 
             drain_evidence = None
             if ctx.swarm is not None and any(
-                    (call.get("function") or {}).get("name") in {"web_call", "memory_call"}
+                    (call.get("function") or {}).get("name") == "web_call"
                     for call in tool_calls):
                 result = await close_swarm(ctx)
                 drain_evidence = {"role": "user", "content":

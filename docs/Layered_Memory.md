@@ -1,7 +1,7 @@
 # Layered memory and Observer knowledge graph
 
 The previous Chroma chat archive, turn collection, FTS5 index, RRF fusion,
-profile cache, notebook, current-chat search, rolling compaction and task harness
+profile cache, notebook, current-chat search, bounded raw working memory and task harness
 remain in place. This change adds a logical memory controller and an independent
 SQLite knowledge graph rather than migrating archived conversations.
 
@@ -74,7 +74,7 @@ Real CPU latency, accuracy and local score cutoff require workstation testing.
 
 | Layer | Stored data and retrieval |
 |---|---|
-| Working | Existing live turns, current-chat FTS, compaction and active task state |
+| Working | Recent raw turns, archived canonical turns, current-chat FTS and active task state |
 | Personal | Existing profile cache and notebook |
 | Episodic | Existing Chroma/FTS5 turns and weighted RRF |
 | Semantic | New source-backed SQLite entity/property/relation records |
@@ -101,7 +101,23 @@ RAG off does not revoke an explicit grant. Personal memory, current chat
 and notebook remain available under existing rules. No Observer calls are
 made on this recall path.
 
-### Adaptive graph traversal
+### Raw working memory and explicit recall
+
+The foreground chat no longer runs Observer-based rolling summarization. The working window contains up to 12 recent raw turns with an estimated 10,000-token prompt cap. Older turns move to the canonical in-memory archive; a single oversized latest turn is retained intact in storage and excerpted only for prompt display. A model-visible note explains how to recover archived or clipped turns. The existing FTS5 index still sees **all** canonical turns, and normal per-turn checkpoints persist the full transcript. Restoring old chats ignores their legacy compaction boundary and rebuilds the raw window directly from original turns. Legacy metadata remains in storage for compatibility but is never injected. No memory-compaction lock or background Observer request can block a new turn.
+
+The main model chooses an explicit estimated evidence cap for each recall tool:
+
+| Tool | Budget argument | Minimum | Maximum |
+| --- | --- | ---: | ---: |
+| `memory_call` | `max_memory_tokens` | 500 | 24000 |
+| `search_current_chat` | `tokens` | 500 | 24000 |
+| `get_chat_turn` | `max_tokens` | 500 | 24000 |
+
+A 4,000-token default is retained for legacy callers; the static tool schemas request the explicit argument. Values outside the allowed range are rejected. The cap covers estimated returned evidence, not the small response metadata envelope or exact engine-specific tokenizer counts. A focused fact may need 500–2,000 tokens; retrieval of several historical turns may need 4,000–8,000; large code or extensive history may justify 12,000–24,000. The budget is a ceiling, not a target. Explicit historical recall permits longer text passages than automatic RAG, without raising the existing candidate/rerank limits. Returned records can be truncated or skipped with flags; increase the cap or narrow the query. Use current-chat FTS or direct turn retrieval for active-chat details, not cross-chat recall.
+
+Automatic layered RAG retains its adaptive limits and CPU Ettin reranker. Explorers retain their smaller internal recall cap for the 32K slot. Observer still handles final chat titles, profile facts, graph extraction and scheduled graph maintenance (including the existing defer setting). Direct web compression is a separate policy and is not changed.
+
+## Adaptive graph traversal
 
 The memory controller passes its chosen route, lexical seed matches, historical
 flag, excluded live chat and cancellation event to `memory/graph_traversal.py`.

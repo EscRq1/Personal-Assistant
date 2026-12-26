@@ -27,7 +27,7 @@ General convergence is monitored through request-local AgentControl signals for 
 
 Web, explicit memory recall and desktop access are separately gated. Run settings can grant them for the turn, or the model can request the corresponding approval. Denied/expired approvals must not be retried repeatedly. Package downloads and premature task cancellation also require approval through their dedicated workflows. Electron's main process forwards trusted local approval decisions; do not expose these endpoints to untrusted web apps.
 
-Extended RAG is not the permission for memory_call. It controls automatic prompt-time retrieval only. Web and explicit memory calls drain/publish an active live swarm before running in the current main controller. Use current-chat search for facts already in the current conversation and explicit memory_call for historical recall when permitted.
+Extended RAG is not the permission for memory_call. It controls automatic prompt-time retrieval only. Main web calls drain/publish an active live swarm before Observer summarization; explicit memory calls use CPU recall without draining. Explorer workers use their own read-only web/memory retrieval loops and evidence-checked reports within LiveSwarm. Use current-chat search for facts already in the current conversation and explicit memory_call for historical recall when permitted. All three main recall tools expose an estimated evidence cap of 500–24000 tokens; the static schema requests a model-selected budget (legacy default 4000). Raw archived turns are available via FTS5 and direct turn retrieval, with no Observer compaction.
 
 ## Web and current-chat tools
 

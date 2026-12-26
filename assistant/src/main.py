@@ -33,6 +33,7 @@ from pathlib import Path
 from common.run_settings import settings
 import memory.chat_finalization as chat_finalization
 from memory.preparation import prepare_turn, recall_skip_reason
+from memory.working_memory import split_working_turns, render_working_window, MAX_LIVE_TOKENS
 from memory.observer_graph import finalize_graph
 from resources.background_model_manager import background_models
 from adaptive_routing.agent_control import rebind_task_context, delete_task_context
@@ -66,9 +67,6 @@ from sandbox.package_cache import PackageError
 
 # Module policy and limits (preserve defaults unless intentionally tuning).
 MAX_APPROVAL_BODY_BYTES = 2048
-OBSERVER_SUMMARY_MAX_TOKENS = 4096
-BACKGROUND_TASK_TIMEOUT_SECONDS = 5.0
-BACKGROUND_JOIN_TIMEOUT_SECONDS = 15.0
 MIN_PROFILE_INPUT_CHARS = 10
 PROFILE_MIN_CONFIDENCE = 0.6
 OUTPUT_QUEUE_POLL_SECONDS = 0.1
@@ -82,12 +80,6 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MEMORY_IMAGES_DIR = os.path.abspath(
     os.path.join(BASE_DIR, "../memory_images")
 )
-
-MAX_TURN_TOKENS = 10000
-
-MAX_LAST_TURNS = 12
-
-MAX_MEMORY_TOKENS = 10000
 
 MAX_LAST_TURNS_FOR_SUMMARY = 6
 
@@ -116,7 +108,11 @@ async def lifespan(app: FastAPI):
             try:
                 await asyncio.to_thread(assistant.llm.router.terminate)
             finally:
-                await asyncio.to_thread(background_models.close)
+                from resources.explorer_service import explorer_service
+                try:
+                    await asyncio.to_thread(explorer_service.close)
+                finally:
+                    await asyncio.to_thread(background_models.close)
 
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(AskBodyLimitMiddleware)
@@ -189,23 +185,8 @@ class Main:
 
         self.short_term_memory = []
 
-        # Model-facing compressed representation of rolled-over raw memory.
-        self.compacted_short_term_memory = ""
-        self.last_compacted_turn = 0
-        # Archived canonical turns keyed by their turn index.
+        # Archived canonical turns, available through current-chat search.
         self.saved_turns = {}
-
-
-        # Background Observer compaction state.
-        self.pending_compaction_blocks = []
-        self.compaction_task = None
-        self.compaction_context = None
-
-        # True only while an Observer compaction cycle actually owns the
-        # singleton model backend. /ask is rejected while this is true.
-        self.compaction_active = False
-
-        self.compaction_generation = 0
         self.short_term_generation = 0
         self.chat_state_generation = 0
 
@@ -227,10 +208,6 @@ class Main:
         # Protect the active generation context used by /stop.
         self.generation_lock = threading.Lock()
 
-        # Protect the compaction queue shared by the generation worker and
-        # the FastAPI event loop.
-        self.compaction_lock = threading.Lock()
-
         # Request-scoped context for the currently active generation.
         self.generation_context = None
 
@@ -239,69 +216,22 @@ class Main:
         self.sandbox_context_id = "unsaved:" + uuid.uuid4().hex
         self.frontend_draft_id = None
 
-        self.api_loop = None
 
 
     def form_short_term_memory(self):
-        """Build the model-facing short-term context."""
-        print(f"{Fore.CYAN}[DEBUG] Forming a memory injection for the model")
+        """Build a bounded raw window without invoking Observer."""
+        return render_working_window(self.short_term_memory, len(self.saved_turns))
 
-        sections = []
+    def trim_working_memory(self):
+        """Move the older prefix to the canonical archive without summarizing."""
+        archived, recent = split_working_turns(self.short_term_memory)
+        for entry in archived:
+            self.saved_turns[entry["index"]] = entry
+        self.short_term_memory = recent
+        if archived:
+            print(f"[MEMORY] Archived {len(archived)} raw turns; "
+                  f"archive={len(self.saved_turns)}; no Observer", flush=True)
 
-        if self.compacted_short_term_memory:
-            sections.append(
-                "Summarized previous turns:\n"
-                f"{self.compacted_short_term_memory}"
-            )
-
-        # Normal case: use recent live turns.
-        if self.short_term_memory:
-            turns = extract_turns(self.short_term_memory)
-            processed_turns = turns[-MAX_LAST_TURNS:]
-
-        # Normally compaction leaves STM empty while the archived turns are
-        # already represented by compacted_short_term_memory. Only fall back
-        # to an archived turn if it lies beyond the current compaction boundary.
-        elif self.saved_turns:
-            latest_index = max(self.saved_turns)
-
-            if latest_index > self.last_compacted_turn:
-                processed_turns = [self.saved_turns[latest_index]]
-            else:
-                processed_turns = []
-
-        else:
-            processed_turns = []
-
-        recent_turns = []
-        for entry in processed_turns:
-            turn = entry["turn"]
-            print(f"Turn token length: {estimate_tokens(turn)}")
-
-            if estimate_tokens(turn) > MAX_TURN_TOKENS:
-                print(f"Turn token cap exceeded: {estimate_tokens(turn)}")
-                continue
-
-            for item in turn:
-                if not isinstance(item, dict):
-                    continue
-
-                role = item.get("role", "unknown").title()
-                content = item.get("content", "")
-
-                if not isinstance(content, str):
-                    continue
-
-                recent_turns.append(f"{role}: {content}")
-
-        if recent_turns:
-            sections.append(
-                f"Last {MAX_LAST_TURNS} eligible turns:\n"
-                + "\n".join(recent_turns)
-            )
-
-        return "\n\n".join(sections)
-    
     def _refresh_current_chat_index(self):
         turns = list(self.saved_turns.values())
         turns.extend(self.short_term_memory)
@@ -315,38 +245,8 @@ class Main:
 
         self.chat_state_generation += 1
 
-        task = self.compaction_task
-
-        if task is not None:
-            # The task belongs to the FastAPI loop. reset_chat_state() can be
-            # reached from a worker thread during finalization.
-            if self.api_loop is not None:
-                self.api_loop.call_soon_threadsafe(task.cancel)
-            else:
-                task.cancel()
-
-        clear_compaction_owner = False
-
-        with self.compaction_lock:
-            self.pending_compaction_blocks.clear()
-
-            # If no compaction task exists, no callback will be responsible
-            # for clearing compaction_active. Otherwise leave task/context
-            # intact so its done callback can release ownership safely.
-            if task is None:
-                self.compaction_task = None
-                self.compaction_context = None
-                clear_compaction_owner = True
-
-        if clear_compaction_owner:
-            with self.generation_lock:
-                self.compaction_active = False
-
         self.short_term_memory.clear()
         self.saved_turns.clear()
-        self.compacted_short_term_memory = ""
-        self.last_compacted_turn = 0
-        self.compaction_generation = 0
         self.short_term_generation = 0
         self.pending_profile_inputs.clear()
         self.current_chat_id = None
@@ -386,297 +286,6 @@ class Main:
             return manager.import_files(session, paths)
 
         return await asyncio.to_thread(import_copies)
-
-    def rollover_short_term_memory(self):
-        """Archive the complete live block and start a fresh live block."""
-
-        if not self.short_term_memory:
-            return None
-
-        rolled_over = list(self.short_term_memory)
-
-        for entry in rolled_over:
-            self.saved_turns[entry["index"]] = entry
-
-        self.short_term_memory.clear()
-        self.short_term_generation += 1
-
-        return rolled_over
-
-    async def compact_short_term_memory(self, ctx, chat_state_generation):
-        """Background Observer worker. Pending raw blocks are processed in order."""
-
-        while True:
-            if chat_state_generation != self.chat_state_generation:
-                return
-
-            with self.compaction_lock:
-                if not self.pending_compaction_blocks:
-                    return
-                blocks = self.pending_compaction_blocks
-                self.pending_compaction_blocks = []
-
-            if ctx.cancel_event.is_set():
-                with self.compaction_lock:
-                    self.pending_compaction_blocks = blocks + self.pending_compaction_blocks
-                return
-
-            rolled_lines = []
-
-            for block in blocks:
-                for entry in block:
-                    turn_id = entry.get("index")
-
-                    for item in entry.get("turn", []):
-                        rolled_lines.append(
-                            f"Turn {turn_id} | "
-                            f"{item.get('role', 'unknown').title()}: "
-                            f"{item.get('content', '')}"
-                        )
-
-            transcript = "\n".join(rolled_lines)
-            previous_summary = self.compacted_short_term_memory.strip()
-
-            prompt = model_prompts.compact_history(transcript, previous_summary)
-
-            parts = []
-
-            try:
-                async for token in self.llm.ask(
-                    prompt=prompt,
-                    purpose="short-term memory compaction",
-                    thinking = False,
-                    model="Observer",
-                    max_tokens=OBSERVER_SUMMARY_MAX_TOKENS,
-                    ctx=ctx,
-                ):
-                    if ctx.cancel_event.is_set() or chat_state_generation != self.chat_state_generation:
-                        if chat_state_generation == self.chat_state_generation:
-                            with self.compaction_lock:
-                                self.pending_compaction_blocks = blocks + self.pending_compaction_blocks
-                        return
-
-                    parts.append(token)
-
-            except asyncio.CancelledError:
-                if chat_state_generation == self.chat_state_generation:
-                    with self.compaction_lock:
-                        self.pending_compaction_blocks = blocks + self.pending_compaction_blocks
-                raise
-
-            except Exception as exc:
-                with self.compaction_lock:
-                    self.pending_compaction_blocks = blocks + self.pending_compaction_blocks
-                print(f"[MEMORY] Short-term compaction failed: {type(exc).__name__}: {exc}")
-                return
-
-            summary = "".join(parts).strip()
-
-            if not summary:
-                with self.compaction_lock:
-                    self.pending_compaction_blocks = blocks + self.pending_compaction_blocks
-                print("[MEMORY] Observer produced an empty compaction summary.")
-                return
-
-            if chat_state_generation != self.chat_state_generation or ctx.cancel_event.is_set():
-                if chat_state_generation == self.chat_state_generation:
-                    with self.compaction_lock:
-                        self.pending_compaction_blocks = blocks + self.pending_compaction_blocks
-                return
-
-            # Blocks detached above are now committed.
-            # Any newer blocks are still in pending_compaction_blocks.
-
-            self.compacted_short_term_memory = summary
-
-            self.last_compacted_turn = max(
-                entry["index"]
-                for block in blocks
-                for entry in block
-            )
-
-            self.compaction_generation += 1
-
-            print(
-                f"[MEMORY] Short-term memory compacted "
-                f"(generation={self.compaction_generation}, "
-                f"through_turn={self.last_compacted_turn}, "
-                f"summary_tokens={estimate_tokens(summary)})"
-            )
-
-    def _ensure_compaction_task(self):
-        """Ensure queued compaction work has a worker on the FastAPI loop."""
-
-        if self.api_loop is None:
-            return
-
-        generation = self.chat_state_generation
-
-        def create_task():
-            # generation_lock is the admission gate shared by /ask and
-            # compaction. Either generation or compaction may own the backend,
-            # never both.
-            with self.generation_lock:
-                if self.generation_context is not None or self.finalizing:
-                    # An active user generation always wins. Compaction stays
-                    # queued until that generation completely unwinds.
-                    return
-
-                with self.compaction_lock:
-                    if not self.pending_compaction_blocks:
-                        return
-
-                    if (
-                        self.compaction_task is not None
-                        and not self.compaction_task.done()
-                    ):
-                        return
-
-                    ctx = ExecutionContext()
-                    self.compaction_context = ctx
-                    self.compaction_active = True
-
-                    self.compaction_task = asyncio.create_task(
-                        self.compact_short_term_memory(
-                            chat_state_generation=generation,
-                            ctx=ctx,
-                        )
-                    )
-
-                    self.compaction_task.add_done_callback(
-                        self._memory_compaction_done
-                    )
-
-            print(
-                "[MEMORY] Compaction acquired backend ownership."
-            )
-
-        # Task creation and Task.done() inspection happen on the FastAPI
-        # event loop that owns the task.
-        self.api_loop.call_soon_threadsafe(create_task)
-
-    async def stop_memory_compaction(self):
-        """Stop background compaction and wait for the physical Observer request."""
-
-        with self.compaction_lock:
-            task = self.compaction_task
-            ctx = self.compaction_context
-
-        if ctx is not None:
-            ctx.cancel_event.set()
-
-        # Wait until the logical compaction task has unwound.
-        if task is not None and not task.done():
-            try:
-                await asyncio.wait_for(task, timeout=BACKGROUND_TASK_TIMEOUT_SECONDS)
-            except asyncio.TimeoutError:
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-            except asyncio.CancelledError:
-                pass
-            except Exception as exc:
-                print(
-                    f"[MEMORY] Background compaction stop failed: "
-                    f"{type(exc).__name__}: {exc}"
-                )
-
-        # Cancelling compact_short_term_memory() does not forcibly kill a
-        # Python worker thread. Wait for the physical llama request too,
-        # otherwise the next model switch could unload Observer underneath
-        # that still-running request.
-        if ctx is not None and not ctx.llm_done.is_set():
-            try:
-                await asyncio.wait_for(
-                    asyncio.to_thread(ctx.llm_done.wait),
-                    timeout=BACKGROUND_JOIN_TIMEOUT_SECONDS,
-                )
-            except asyncio.TimeoutError:
-                print(
-                    "[MEMORY] Observer inference did not stop safely; "
-                    "keeping compaction ownership active."
-                )
-                return False
-
-        # Any blocks still pending were never successfully committed
-        # into compacted_short_term_memory, so move them back from the
-        # archived store into short-term memory.
-        with self.compaction_lock:
-            pending_blocks = self.pending_compaction_blocks
-            self.pending_compaction_blocks = []
-
-        restored_entries = []
-        for block in pending_blocks:
-            for entry in block:
-                self.saved_turns.pop(entry["index"], None)
-                restored_entries.append(entry)
-
-        if restored_entries:
-            self.short_term_memory.extend(restored_entries)
-            self.short_term_memory.sort(key=lambda entry: entry["index"])
-
-        with self.compaction_lock:
-            self.compaction_task = None
-            self.compaction_context = None
-
-        with self.generation_lock:
-            self.compaction_active = False
-
-        return True
-
-    def _memory_compaction_done(self, task):
-        try:
-            task.result()
-        except asyncio.CancelledError:
-            print("[MEMORY] Compaction task cancelled.")
-        except Exception as exc:
-            print(
-                f"[MEMORY] Compaction failed: "
-                f"{type(exc).__name__}: {exc}"
-            )
-        finally:
-            with self.compaction_lock:
-                owns_task = self.compaction_task is task
-                task_ctx = self.compaction_context if owns_task else None
-
-                if owns_task:
-                    self.compaction_task = None
-                    self.compaction_context = None
-                    pending = bool(self.pending_compaction_blocks)
-                else:
-                    pending = False
-
-            # A canceled compaction is being explicitly drained by save,
-            # shutdown, or reset. Do not immediately start another worker.
-            canceled = bool(task_ctx and task_ctx.cancel_event.is_set())
-
-            if owns_task and pending and not canceled:
-                # Keep compaction_active=True across consecutive blocks so
-                # /ask cannot slip in between two Observer compaction passes.
-                self._ensure_compaction_task()
-                return
-
-            if owns_task:
-                # Normal completion means the physical Observer request has
-                # already unwound. A cancellation can finish the asyncio task
-                # before the underlying worker thread, so keep the backend
-                # admission gate closed in that case.
-                if task_ctx is not None and not task_ctx.llm_done.is_set():
-                    async def release_backend_after_physical_stop():
-                        await asyncio.to_thread(task_ctx.llm_done.wait)
-                        with self.generation_lock:
-                            self.compaction_active = False
-                        print(
-                            "[MEMORY] Compaction backend ownership released "
-                            "after physical Observer inference stopped."
-                        )
-
-                    asyncio.create_task(release_backend_after_physical_stop())
-                else:
-                    with self.generation_lock:
-                        self.compaction_active = False
 
     def run_llm_sync(
         self,
@@ -853,7 +462,7 @@ class Main:
         compacted_data="",
         last_compacted_turn=0,
     ):
-        """Restore canonical chat plus its persisted memory boundary."""
+        """Restore canonical chat; legacy compaction args are ignored."""
 
         self.reset_chat_state()
 
@@ -874,57 +483,12 @@ class Main:
         turns = extract_turns(raw_messages)
         turns.sort(key=lambda entry: entry["index"])
 
-        # Normalize the persisted boundary.
-        try:
-            last_compacted_turn = int(last_compacted_turn or 0)
-        except (TypeError, ValueError):
-            last_compacted_turn = 0
-
-        # Never allow the boundary to exceed the actual transcript.
-        max_turn = max(
-            (entry["index"] for entry in turns),
-            default=0,
-        )
-
-        last_compacted_turn = min(
-            max(last_compacted_turn, 0),
-            max_turn,
-        )
-
-        if isinstance(compacted_data, list):
-            compacted_data = "".join(compacted_data)
-
-        if not isinstance(compacted_data, str):
-            compacted_data = str(compacted_data or "")
-
-        self.compacted_short_term_memory = compacted_data.strip()
-        self.last_compacted_turn = last_compacted_turn
-
-        # Canonical archived portion.
-        self.saved_turns = {
-            entry["index"]: entry
-            for entry in turns
-            if entry["index"] <= self.last_compacted_turn
-        }
-
-        # Only turns after the compaction boundary remain raw STM.
-        self.short_term_memory = [
-            entry
-            for entry in turns
-            if entry["index"] > self.last_compacted_turn
-        ]
-
-        self.current_turn = max_turn
-
-        self.short_term_generation = len(
-            self.short_term_memory
-        )
-
-        self.compaction_generation = (
-            1
-            if self.compacted_short_term_memory
-            else 0
-        )
+        # Legacy compaction metadata is deliberately ignored: the canonical
+        # transcript remains authoritative, including already archived turns.
+        self.current_turn = max((entry["index"] for entry in turns), default=0)
+        self.short_term_memory = turns
+        self.trim_working_memory()
+        self.short_term_generation = len(turns)
 
         self._refresh_current_chat_index()
 
@@ -932,7 +496,7 @@ class Main:
 
         print(
             f"[Chat restore] Restored {len(turns)} turn(s): "
-            f"compacted_through={self.last_compacted_turn}, "
+            f"archived={len(self.saved_turns)}, "
             f"STM={len(self.short_term_memory)} turn(s)."
         )
 
@@ -1173,22 +737,9 @@ class Main:
 
         self.short_term_generation += 1
 
-        token_count = estimate_tokens(self.short_term_memory)
-        print(
-            f"[MEMORY] live short-term tokens={token_count}/"
-            f"{MAX_MEMORY_TOKENS}"
-        )
-
-        if token_count > MAX_MEMORY_TOKENS:
-            rolled_over = self.rollover_short_term_memory()
-            if rolled_over:
-                with self.compaction_lock:
-                    self.pending_compaction_blocks.append(rolled_over)
-                self._ensure_compaction_task()
-                print(
-                    "[MEMORY] Background compaction scheduled "
-                    f"(chat_generation={self.chat_state_generation})"
-                )
+        self.trim_working_memory()
+        print(f"[MEMORY] live window estimated tokens="
+              f"{estimate_tokens(self.form_short_term_memory())}/{MAX_LIVE_TOKENS}")
 
         self._refresh_current_chat_index()
 
@@ -1448,14 +999,11 @@ async def model_efforts(model: str):
 async def ask(request: Request):
     ctx = ExecutionContext()
     ctx.upload_form = None
-    assistant.api_loop = asyncio.get_running_loop()
     # Reserve before reading uploads: /stop and chat navigation must see this
     # request during parsing/import, not only after inference has started.
     with assistant.generation_lock:
         if assistant.finalizing:
             return JSONResponse({"error": "Chat saving/finalization is in progress."}, status_code=409)
-        if assistant.compaction_active:
-            return JSONResponse({"error": "Memory compaction is in progress. Retry after it finishes."}, status_code=409)
         if assistant.generation_context is not None:
             return JSONResponse({"error": "Another generation or upload is already running."}, status_code=409)
         ctx.request_id = uuid.uuid4().hex
@@ -1495,7 +1043,6 @@ async def ask(request: Request):
                 with assistant.generation_lock:
                     if assistant.generation_context is ctx:
                         assistant.generation_context = None
-                assistant._ensure_compaction_task()
 
 
 async def _ask_reserved(request: Request, ctx):
@@ -1592,7 +1139,7 @@ async def _ask_reserved(request: Request, ctx):
     # ------------------------------------------------------------
     # 2. Resolve chat identity
     # Never use short_term_memory emptiness to decide whether the chat is
-    # loaded: background compaction intentionally clears that list.
+    # loaded: the archive and raw window are independent of chat identity.
 
     if chat_id:
         if (
@@ -1623,14 +1170,6 @@ async def _ask_reserved(request: Request, ctx):
 
                     restored = assistant.seed_from_chat_document(
                         document=document,
-                        compacted_data=raw_metadata.get(
-                            "compacted_data",
-                            "",
-                        ),
-                        last_compacted_turn=raw_metadata.get(
-                            "last_compacted_turn",
-                            0,
-                        ),
                     )
 
                     if not restored:
@@ -1688,7 +1227,7 @@ async def _ask_reserved(request: Request, ctx):
         draft_id is not None and draft_id != assistant.frontend_draft_id
     ):
         # No chat_id means a fresh unsaved conversation. This does not happen
-        # merely because compaction cleared the live raw buffer.
+        # merely because the live raw buffer is empty.
         assistant.reset_chat_state()
         assistant.chat_initialized = True
 
@@ -1760,18 +1299,9 @@ async def _ask_reserved(request: Request, ctx):
         except Exception:
             logging.exception("Turn checkpoint failed; retry on explicit save")
             finished_ctx.stream_queue.put(("token", {"save_error": "Chat checkpoint failed. Use Save to retry."}))
-        should_start_compaction = False
-
         with assistant.generation_lock:
             if assistant.generation_context is finished_ctx:
                 assistant.generation_context = None
-                should_start_compaction = True
-
-        # Start queued compaction only after the logical generation has fully
-        # unwound. _ensure_compaction_task() re-checks the same admission gate
-        # on the FastAPI event loop.
-        if should_start_compaction:
-            assistant._ensure_compaction_task()
 
     def generate():
         try:
@@ -1991,14 +1521,6 @@ async def save_session_to_long_term(
     if not await stop_active_generation():
         return JSONResponse(content={"status": "error", "message": "Active generation did not stop."}, status_code=409)
 
-    if not await assistant.stop_memory_compaction():
-        return JSONResponse(
-            content={
-                "status": "error",
-                "message": "Memory compaction is still running.",
-            },
-            status_code=409,
-        )
 
     payload, status_code = await asyncio.to_thread(
         persist_session,
@@ -2034,14 +1556,6 @@ async def finilize_current_chat(
     if not await stop_active_generation():
         return JSONResponse(content={"status": "error", "message": "Active generation did not stop."}, status_code=409)
 
-    if not await assistant.stop_memory_compaction():
-        return JSONResponse(
-            content={
-                "status": "error",
-                "message": "Memory compaction is still running.",
-            },
-            status_code=409,
-        )
 
     payload, status_code = await asyncio.to_thread(
         finalize_session,
@@ -2261,14 +1775,6 @@ async def shutdown_session(
         or None
     )
 
-    if not await assistant.stop_memory_compaction():
-        return JSONResponse(
-            content={
-                "status": "error",
-                "message": "Memory compaction is still running.",
-            },
-            status_code=409,
-        )
 
     payload, status_code = await asyncio.to_thread(persist_session, chat_id)
     if status_code != 200:
@@ -2367,14 +1873,6 @@ async def delete(request: Request):
                 },
                 status_code=409,
             )
-        if not await assistant.stop_memory_compaction():
-            return JSONResponse(
-                content={
-                    "status": "error",
-                    "message": "Memory compaction is still running.",
-                },
-                status_code=409,
-            )
 
     ok = await asyncio.to_thread(
         assistant.memory.delete_history,
@@ -2398,7 +1896,6 @@ async def delete(request: Request):
         logging.getLogger(__name__).exception("Sandbox session deletion failed for chat %s", chat_id)
 
     if assistant.current_chat_id == chat_id:
-        await assistant.stop_memory_compaction()
         assistant.reset_chat_state()
         assistant.chat_initialized = True
 
@@ -2729,18 +2226,8 @@ def debug_memory():
         "saved_turns_count": len(assistant.saved_turns),
         "saved_turns": list(assistant.saved_turns.values()),
 
-        "pending_compaction_blocks_count": len(
-            assistant.pending_compaction_blocks
-        ),
-        "pending_compaction_blocks": assistant.pending_compaction_blocks,
-
-        "compacted_short_term_memory": (
-            assistant.compacted_short_term_memory
-        ),
-        "last_compacted_turn": assistant.last_compacted_turn,
-
-        "compaction_generation": assistant.compaction_generation,
-        "compaction_active": assistant.compaction_active,
+        "working_memory_mode": "raw_window",
+        "working_memory_token_cap": MAX_LIVE_TOKENS,
         "short_term_generation": assistant.short_term_generation,
         "chat_state_generation": assistant.chat_state_generation,
         "current_chat_id": assistant.current_chat_id,

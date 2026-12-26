@@ -11,11 +11,13 @@ enter_assistant_repo "$SCRIPT_DIR" || exit 1
 
 check_engine || exit 1
 if (( CHECK_ONLY == 1 )); then
+  check_agent_settings --show || exit 1
   for key in "${SETTING_KEYS[@]}"; do
     if [[ -v $key ]]; then printf '%s=%s\n' "$key" "${!key}"; fi
   done
   exit 0
 fi
+check_agent_settings || exit 1
 if (( CHECK_ONLY == 2 )); then
   [[ -f assistant/src/resources/router_smoke.py ]] || { echo "--smoke requires the multi-engine patch" >&2; exit 1; }
   if [[ -x .venv/bin/python ]]; then exec .venv/bin/python assistant/src/resources/router_smoke.py; fi

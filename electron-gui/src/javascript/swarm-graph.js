@@ -181,6 +181,7 @@
                 const agent = {
                     name,
                     kind: name === "orchestrator" ? "orchestrator" : "worker",
+                    workerType: asText(rawAgent.worker_type, "standard"),
                     phase: asText(rawAgent.phase, "waiting"),
                     status: asText(rawAgent.status, "running"),
                     done: rawAgent.done === true,
@@ -734,10 +735,10 @@
                     x: -width / 2, y: -height / 2, width, height, rx: 12, class: "swarm-node-box"
                 }));
                 const tooltip = svg("title");
-                tooltip.textContent = `${agent.name} · ${phaseLabel(agent.phase)} · ${statusLabel(agent.status)}`;
+                tooltip.textContent = `${agent.name} · ${agent.workerType === "explorer" ? "Explorer (CPU) · " : ""}${phaseLabel(agent.phase)} · ${statusLabel(agent.status)}`;
                 group.appendChild(tooltip);
                 const name = svg("text", { x: 0, y: -10, class: "swarm-node-name", "text-anchor": "middle" });
-                name.textContent = agent.name;
+                name.textContent = agent.workerType === "explorer" ? agent.name + " · CPU" : agent.name;
                 const phase = svg("text", { x: 0, y: 8, class: "swarm-node-phase", "text-anchor": "middle" });
                 phase.textContent = short(phaseLabel(agent.phase), 24);
                 group.append(name, phase);

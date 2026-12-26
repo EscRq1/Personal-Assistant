@@ -79,15 +79,12 @@ class PromptContracts(unittest.TestCase):
         ctx.cancel_event.set()
         self.assertTrue(all(item["state"] == "disabled" for item in permission_snapshot(TOOLS, ctx).values()))
 
-    def test_context_and_compaction(self):
+    def test_context(self):
         data = ["PROFILE1", "NOTES2", "HISTORY3", "CURRENT4"]
         context = prompts.assistant_context("TIME", *data)
         for item in data:
             self.assertEqual(context.count(item), 1)
         self.assertNotIn("None", prompts.assistant_context("TIME", None, "", None, ""))
-        self.assertIn("NEW1", prompts.compact_history("NEW1"))
-        updated = prompts.compact_history("NEW1", "PRIOR2")
-        self.assertLess(updated.index("PRIOR2"), updated.index("NEW1"))
 
     def test_observer_examples(self):
         def example(text):

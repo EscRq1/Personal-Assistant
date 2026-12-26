@@ -57,13 +57,15 @@ class ProgressReporter:
         self.status = "running"
         self.on_event = on_event
 
-    def set(self, name, phase, used, allocated):
+    def set(self, name, phase, used, allocated, *, worker_type=None):
         with self.lock:
             if self.states.get(name, {}).get("done"):
                 return
             now = time.monotonic()
             state = self.states.setdefault(name, {"started": now, "last_progress": now,
                 "tool_calls": 0, "summary": "", "next_step": "", "last_tool": "", "stream_events": 0})
+            if worker_type is not None:
+                state["worker_type"] = worker_type
             state.update(phase=phase, used=used, allocated=allocated, activity=now,
                          phase_started=now, done=False, status="running")
         self.emit()
@@ -144,7 +146,8 @@ class ProgressReporter:
             summary = summary or "; ".join(
                 describe(name, state) for name, state in sorted(self.states.items()))
             agents = {name: {"phase": s["phase"], "status": s["status"], "done": s["done"],
-                             "iterations_used": s["used"], "iterations_allocated": s["allocated"]}
+                             "iterations_used": s["used"], "iterations_allocated": s["allocated"],
+                             "worker_type": s.get("worker_type", "standard")}
                       for name, s in sorted(self.states.items())}
             stage = {"tool": "workers_status", "batch_id": self.batch_id,
                 "summary": summary or "Preparing delegation batch " + self.batch_id[:8],

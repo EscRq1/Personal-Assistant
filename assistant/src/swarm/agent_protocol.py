@@ -16,6 +16,8 @@ MAX_CHECK_COMMAND_CHARS = 8000
 MAX_CHECK_MIN_BYTES = 512000000
 MAX_CHECK_MAGIC_HEX_CHARS = 128
 MAX_TASK_CHARS = 16000
+MAX_RESEARCH_QUESTIONS = 8
+MAX_RESEARCH_QUESTION_CHARS = 1000
 MAX_RESULT_CHARS = 16000
 MAX_NEXT_STEP_CHARS = 4000
 MAX_ARTIFACTS = 128
@@ -48,6 +50,9 @@ TASK_SCHEMA = {"type": "object", "properties": {
     "task": {"type": "string", "minLength": 1, "maxLength": MAX_TASK_CHARS},
     "iterations": {"type": "integer", "minimum": 1,
         "description": "Rounds for one action each, retries and a final report."},
+    "research_questions": {"type": "array", "maxItems": MAX_RESEARCH_QUESTIONS,
+        "items": {"type": "string", "minLength": 1, "maxLength": MAX_RESEARCH_QUESTION_CHARS},
+        "description": "Explorer only: focused questions for evidence coverage checks."},
     "preflight": {"type": "array", "maxItems": MAX_CHECKS, "items": CHECK_SCHEMA},
     "acceptance": {"type": "array", "maxItems": MAX_CHECKS, "items": CHECK_SCHEMA},
     "resume_from": {"type": "object", "properties": {
@@ -130,13 +135,14 @@ class Assignment:
     acceptance: tuple[dict, ...] = ()
     preflight: tuple[dict, ...] = ()
     resume_from: dict | None = None
+    research_questions: tuple[str, ...] = ()
 
 
 def assignment(value, maximum_iterations, default_iterations):
     # Legacy string tasks remain accepted; new tool schemas ask for explicit budgets.
     if isinstance(value, str):
         value = {"task": value, "iterations": min(default_iterations, maximum_iterations)}
-    if not isinstance(value, dict) or set(value) - {"task", "iterations", "acceptance", "preflight", "resume_from"}:
+    if not isinstance(value, dict) or set(value) - {"task", "iterations", "acceptance", "preflight", "resume_from", "research_questions"}:
         raise ValueError("Each task must contain task, iterations, and optional acceptance/preflight/resume_from")
     task, count = value.get("task"), value.get("iterations")
     if not isinstance(task, str) or not task.strip() or len(task) > MAX_TASK_CHARS:
@@ -151,8 +157,12 @@ def assignment(value, maximum_iterations, default_iterations):
             raise ValueError("Invalid resume batch ID")
         if not isinstance(resume["agent_id"], str) or not re.fullmatch("agent[1-9][0-9]*", resume["agent_id"]):
             raise ValueError("Invalid resume agent ID")
+    questions = value.get("research_questions", [])
+    if not isinstance(questions, list) or len(questions) > MAX_RESEARCH_QUESTIONS or any(
+            not isinstance(q, str) or not q.strip() or len(q) > MAX_RESEARCH_QUESTION_CHARS for q in questions):
+        raise ValueError("Invalid research_questions")
     return Assignment(task.strip(), count, validate_checks(value.get("acceptance", [])),
-                      validate_checks(value.get("preflight", [])), resume)
+                      validate_checks(value.get("preflight", [])), resume, tuple(q.strip() for q in questions))
 
 
 def completion(value):

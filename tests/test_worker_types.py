@@ -22,7 +22,7 @@ class WorkerTypeTests(unittest.TestCase):
         schemas = {item["function"]["name"]: item for item in worker_control_tools(config)}
         for name in ("delegate_worker", "delegate_workers"):
             properties = schemas[name]["function"]["parameters"]["properties"]
-            self.assertEqual(properties["worker_type"]["enum"], ["standard", "forked"])
+            self.assertEqual(properties["worker_type"]["enum"], ["standard", "forked", "explorer"])
             self.assertEqual(properties["worker_type"]["default"], "standard")
         batch = schemas["delegate_workers"]["function"]["parameters"]["properties"]["assignments"]["items"]
         self.assertIn("worker_type", batch["properties"])

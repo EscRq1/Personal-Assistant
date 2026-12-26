@@ -21,12 +21,15 @@ from statistics import median
 from swarm.worker_chat import BRIEF, CHAT_TOOL
 from swarm.agent_protocol import TASK_SCHEMA
 from swarm.agent_protocol import assignment, workspace_path
-from swarm.worker_types import (FORKED, STANDARD, WORKER_TYPES, context_size_for,
+from swarm.worker_types import (EXPLORER, FORKED, STANDARD, WORKER_TYPES, context_size_for,
                           normalize_worker_type, slot_context_size, validate_parent_messages)
 from swarm.agent_runtime import WorkerRuntime, BatchCancellation, ProgressReporter, active_batch
 from swarm.swarm_telemetry import SwarmTelemetry
 from swarm.agent_workspace import checkpoint, copy_snapshot, manifest, merge_snapshot
 from sandbox.session import SessionState
+from resources.explorer_service import ExplorerClient
+from swarm.explorer_runtime import run_explorer
+from common.user_approvals import has_tool_access
 
 # Module policy and limits (preserve defaults unless intentionally tuning).
 MAX_CONTROL_REASON_CHARS = 2000
@@ -48,7 +51,7 @@ def worker_control_tools(config):
     worker_id = {"type": "string", "description": "Idle slot such as worker1. Omit for automatic placement."}
     source_task = {"type": "string", "description": "Finished task in this swarm, e.g. agent1. Excludes resume_from."}
     worker_type = {"type": "string", "enum": list(WORKER_TYPES), "default": STANDARD,
-                   "description": "standard: assignment-only, 64k logical budget; forked: main-model message snapshot, 128k logical budget."}
+                   "description": "standard: 64k GPU slot; forked: 128k GPU slot with main transcript; explorer: separate 32k CPU research slot, web/memory only, no files."}
     batch_item = deepcopy(task)
     batch_item["properties"].update(worker_id=worker_id, source_task=source_task, worker_type=worker_type)
     return [
@@ -57,10 +60,10 @@ def worker_control_tools(config):
                                      "assignments listed in unstarted_indices (zero-based).", {
                      "shared_context": BRIEF, "worker_type": worker_type,
                      "assignments": {"type": "array", "items": batch_item, "minItems": 1,
-                                     "maxItems": max(1, min(config.max_agents, len(config.workers)))}},
+                                     "maxItems": max(1, min(config.max_agents, len(config.workers)) + (config.explorers.slots if config.explorers.enabled else 0))}},
                  ("assignments",)),
         function("delegate_worker", "Start one task from the current candidate or a saved snapshot. "
-                                    "Returns immediately.", {
+                                    "Returns immediately. For explorer use research_questions, no file/command checks or resume_from.", {
                      "worker_id": worker_id, "shared_context": BRIEF,
                      "assignment": task, "source_task": source_task, "worker_type": worker_type},
                  ("assignment",)),
@@ -88,7 +91,7 @@ def worker_control_tools(config):
                      "task_id": {"type": "string"}, "path": {"type": "string"}}, ("task_id",)),
         function("collect_worker", "Review a finished task. Use integrate for conflict-free changes to the "
                                    "candidate. Resolve conflicts via swarm_exec. Use reference for findings "
-                                   "or discard to reject work without copying files.", {
+                                   "or discard to reject work without copying files. Explorer results use reference or discard; reference returns the full research report.", {
                      "task_id": {"type": "string"},
                      "action": {"type": "string", "enum": ["integrate", "reference", "discard"]},
                      "reason": {"type": "string", "description": "Required for reference or discard."}},
@@ -136,6 +139,8 @@ class WorkerPool(WorkerRuntime):
         self.tasks, self.slots = {}, {}
         self.task_sequence = 0
         self.pool = None
+        self.explorer_pool = None
+        self.sessions = None
         self._closing = False
         self.integration = None
         self.session_report = {"status": "partial", "result": "", "artifacts": [],
@@ -189,13 +194,8 @@ class WorkerPool(WorkerRuntime):
         progress.set("orchestrator", "preparing", 0, self.config.orchestrator.max_tasks)
         watcher.start()
         try:
-            lease = self.resources.shared_agent_batch(self.config.shared_model.alias,
-                2, self.config.shared_model.drain_timeout, cancel)
-            with lease as sessions:
-                self.sessions = sessions
-                workers = sessions.workers(self.config.workers, self.config.max_agents)
-                worker_count = len(workers)
-                shared_ready = True
+            with ExitStack() as gpu_stack:
+                self._gpu_stack = gpu_stack
                 try:
                     if cancel.is_set():
                         raise InterruptedError("Worker session cancelled before startup")
@@ -205,30 +205,24 @@ class WorkerPool(WorkerRuntime):
                     self.chat.journal = self.journal
                     self.snapshots = workspaces.root / "dispatch-snapshots"
                     self.snapshots.mkdir(mode=0o700)
+                    config = self.config.explorers
+                    if config.enabled:
+                        self.explorer_pool = ThreadPoolExecutor(max_workers=config.slots, thread_name_prefix="cpu-explorer")
+                        for index in range(config.slots):
+                            self.slots[f"explorer{index+1}"] = {
+                                "client": ExplorerClient(config, index), "task_id": None, "worker_type": EXPLORER}
                     checkpoint(self.journal / "session.json", {
                         "model": self.config.shared_model.alias,
-                        "worker_slots": [spec.slot for spec in workers],
+                        "explorer_slots": config.slots if config.enabled else 0,
+                        "explorer_context": config.context_size,
                         "task_limit": self.config.orchestrator.max_tasks,
                         "batch_timeout": self.config.batch_timeout})
-                    for index, spec in enumerate(workers, 1):
-                        folder = self.journal / "clients" / f"worker{index}"
-                        folder.mkdir(parents=True, mode=0o700)
-                        client = self.client_factory(self.config, spec, folder / "client.log",
-                                                     router_url=self.resources.router_url)
-                        self.slots[f"worker{index}"] = {"client": client, "task_id": None}
-                        with clients_lock:
-                            clients.append(client)
-                    progress.set("orchestrator", "attaching worker slots", 0,
-                                 worker_count)
-                    for index, client in enumerate(clients, 1):
-                        client.attach(cancel)
-                        progress.set("orchestrator", "attaching worker slots", index, worker_count)
                     progress.set("orchestrator", "orchestrating", 0, self.config.orchestrator.max_tasks)
-                    self.pool = ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="shared-worker")
                     self._serve_commands()
                     status = self.session_report["status"]
                 finally:
                     self._closing = True
+                    shared_ready = self.sessions is not None
                     # The coordinator cannot return the GPU lease while worker
                     # commands or model generations are still alive.
                     if self._running():
@@ -241,6 +235,8 @@ class WorkerPool(WorkerRuntime):
                             cleanup_errors.append(str(exc))
                     if self.pool is not None:
                         self.pool.shutdown(wait=True)
+                    if self.explorer_pool is not None:
+                        self.explorer_pool.shutdown(wait=True)
                     if workspaces is not None:
                         self._harvest()
                     if cleanup_errors:
@@ -266,13 +262,13 @@ class WorkerPool(WorkerRuntime):
             status = "partial"
         agents = [item["result"] for item in self.tasks.values() if item.get("result") is not None]
         for item in agents:
-            item["model_resident"] = shared_ready and not bool(cleanup_errors)
+            item["model_resident"] = None if item.get("worker_type") == EXPLORER else shared_ready and not bool(cleanup_errors)
             item["client_closed"] = True
             item["done"] = not bool(cleanup_errors)
             if timed_out.is_set() and item["status"] == "cancelled":
                 item["stop_reason"] = "batch_timeout"
             item["artifact_directory"] = f"/workspace/agent-results-{batch_id}/" + item["id"]
-            if item.get("snapshot_complete"):
+            if item.get("snapshot_complete") and item.get("worker_type") != EXPLORER:
                 item["resume_from"] = {"batch_id": batch_id, "agent_id": item["id"]}
             checkpoint(workspaces.root / item["id"] / "result.json", item)
         result = {"batch_id": batch_id, "mode": "live_swarm", "status": status,
@@ -318,6 +314,34 @@ class WorkerPool(WorkerRuntime):
             "Agent requests drained; shared assistant model stays loaded for final review"
             if result["done"] else None))
         return result
+
+    def _ensure_gpu_workers(self):
+        """Acquire shared GPU sessions only when a standard/forked job is requested."""
+        if self.sessions is not None:
+            return
+        with ExitStack() as startup:
+            sessions = startup.enter_context(self.resources.shared_agent_batch(
+                self.config.shared_model.alias, 2, self.config.shared_model.drain_timeout, self.cancel))
+            workers = sessions.workers(self.config.workers, self.config.max_agents)
+            if not workers:
+                raise RuntimeError("No shared GPU worker slots available")
+            attached = {}
+            for index, spec in enumerate(workers, 1):
+                folder = self.journal / "clients" / f"worker{index}"
+                folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+                client = self.client_factory(self.config, spec, folder / "client.log",
+                                             router_url=self.resources.router_url)
+                with self._clients_lock:
+                    self._clients.append(client)
+                self.progress.set("orchestrator", "attaching worker slots", index-1, len(workers))
+                startup.callback(client.close)
+                client.attach(self.cancel)
+                attached[f"worker{index}"] = {"client": client, "task_id": None}
+            self.pool = ThreadPoolExecutor(max_workers=len(workers), thread_name_prefix="shared-worker")
+            self.sessions = sessions
+            self.slots.update(attached)
+            self._gpu_stack.enter_context(startup.pop_all())
+            checkpoint(self.journal / "gpu_slots.json", [spec.slot for spec in workers])
 
     def _running(self):
         return [item["future"] for item in self.tasks.values()
@@ -499,7 +523,9 @@ class WorkerPool(WorkerRuntime):
         return {"task_id": task_id, "pending": item.get("result") is None,
                 "snapshot_complete": bool((item.get("result") or {}).get("snapshot_complete")),
                 "result": item.get("result"),
-                "next_step": "Inspect the saved state; delegate smaller remaining tasks with source_task."}
+                "next_step": ("Inspect evidence, then delegate a new focused explorer if needed."
+                              if item.get("worker_type") == EXPLORER else
+                              "Inspect the saved state; delegate smaller remaining tasks with source_task.")}
 
     def _harvest(self):
         for task_id, item in self.tasks.items():
@@ -511,7 +537,8 @@ class WorkerPool(WorkerRuntime):
             except Exception as exc:
                 result = {"id": task_id, "status": "failed", "done": True, "iterations": 0,
                           "result": "", "blockers": [str(exc)[:2000]], "snapshot_complete": False}
-            result.update(worker_id=item["worker_id"], disposition=item.get("disposition"))
+            result.update(worker_id=item["worker_id"], disposition=item.get("disposition"),
+                          worker_type=item.get("worker_type", STANDARD))
             with self._supervision_lock:
                 item["result"] = result
                 self._watched_tasks.pop(task_id, None)
@@ -522,7 +549,9 @@ class WorkerPool(WorkerRuntime):
                     self._completed_durations.append(result["duration_seconds"])
             slot = self.slots[item["worker_id"]]
             slot["task_id"] = None
-            if item.get("interrupt_reason"):
+            if item.get("interrupt_reason") and item.get("worker_type") == EXPLORER:
+                result["interruption_reason"] = item["interrupt_reason"]
+            elif item.get("interrupt_reason"):
                 if result["status"] == "cancelled" and not self.cancel.is_set():
                     result.update(status="partial", stop_reason="interrupted",
                                   next_step="Continue or split remaining work from this saved snapshot.")
@@ -566,11 +595,15 @@ class WorkerPool(WorkerRuntime):
                 "verification_status": result.get("verification_status"),
                 "iterations": result.get("iterations"), "snapshot_complete": result.get("snapshot_complete")}
 
-        return {"peer_messages": self.chat.summary(), "batch_budget": self._budget(), "sessions": self.sessions.status(),
+        return {"peer_messages": self.chat.summary(), "batch_budget": self._budget(), "sessions": self.sessions.status() if self.sessions is not None else {"gpu_lease": "not_acquired", "gpu_slots_configured": min(self.config.max_agents, len(self.config.workers)),
+                "note": "Delegate standard/forked work to request available GPU slots."},
+            "explorer_slots": {"capacity": self.config.explorers.slots if self.config.explorers.enabled else 0,
+                               "busy": sum(slot.get("worker_type") == EXPLORER and bool(slot["task_id"]) for slot in self.slots.values())},
             "waiting_for_approval": [name for name, item in self.tasks.items()
                 if item.get("result") is None and self.progress.snapshot(name).get("phase") == "waiting_for_approval"],
             "workers": {name: {"slot": slot["client"].spec.slot,
                     "context_size": slot_context_size(slot),
+                    "worker_type": slot.get("worker_type", STANDARD),
                     "state": "unavailable" if slot.get("unavailable") else (
                         "busy" if slot["task_id"] else "idle"), "task_id": slot["task_id"]}
                 for name, slot in self.slots.items()},
@@ -611,7 +644,7 @@ class WorkerPool(WorkerRuntime):
             raise ValueError("delegate_workers arguments must be an object")
         items = arguments.get("assignments")
         if (set(arguments) - {"assignments", "shared_context", "worker_type"} or not isinstance(items, list)
-                or not 1 <= len(items) <= min(self.config.max_agents, len(self.config.workers))):
+                or not 1 <= len(items) <= min(self.config.max_agents, len(self.config.workers)) + (self.config.explorers.slots if self.config.explorers.enabled else 0)):
             raise ValueError("Provide a nonempty assignments list within the configured worker limit")
         batch_type = normalize_worker_type(arguments.get("worker_type"))
         requests = []
@@ -632,6 +665,12 @@ class WorkerPool(WorkerRuntime):
             raise ValueError("shared_context must be text of at most 6000 characters")
         if len(self.tasks) + len(requests) > self.config.orchestrator.max_tasks:
             raise ValueError("Batch exceeds remaining task budget")
+        # Actual live sessions start with only the independent CPU descriptors.
+        if getattr(self, "_gpu_stack", None) is not None and any(
+                normalize_worker_type(r.get("worker_type")) != EXPLORER for r in requests):
+            self._ensure_gpu_workers()
+        def compatible(name, worker_type):
+            return (self.slots[name].get("worker_type") == EXPLORER) == (worker_type == EXPLORER)
         free = [name for name, slot in self.slots.items()
                 if slot["task_id"] is None and not slot.get("unavailable")]
         if len(requests) > len(free):
@@ -643,6 +682,8 @@ class WorkerPool(WorkerRuntime):
             if name is not None:
                 if name not in free:
                     raise ValueError("Unknown, unavailable, busy or duplicate worker ID")
+                if not compatible(name, normalize_worker_type(request.get("worker_type"))):
+                    raise ValueError("Worker ID belongs to a different slot pool")
                 free.remove(name)
                 chosen[index] = name
         # Reserve large slots for forked requests before automatic standard
@@ -653,7 +694,7 @@ class WorkerPool(WorkerRuntime):
             request = requests[index]
             worker_type = normalize_worker_type(request.get("worker_type"))
             required = context_size_for(worker_type)
-            eligible = [name for name in free if slot_context_size(self.slots[name]) >= required]
+            eligible = [name for name in free if compatible(name, worker_type) and slot_context_size(self.slots[name]) >= required]
             if not eligible:
                 raise ValueError(f"No idle {worker_type} slot has a {required}-token context window")
             if worker_type == FORKED:
@@ -678,26 +719,36 @@ class WorkerPool(WorkerRuntime):
             task = assignment(request.get("assignment"), self.config.max_iterations,
                               self.config.default_iterations)
             source = request.get("source_task")
+            if worker_type == EXPLORER:
+                if source is not None or task.resume_from or task.preflight or task.acceptance:
+                    raise ValueError("Explorers are read-only: no sandbox checks, resume_from or source_task")
+                if task.iterations > self.config.explorers.max_iterations:
+                    raise ValueError("Explorer iteration budget exceeds configured ceiling")
+                if not any(has_tool_access(self.ctx, kind) for kind in ("web", "memory")):
+                    raise ValueError("Grant web or memory access before delegating an explorer")
+            elif task.research_questions:
+                raise ValueError("research_questions belongs to explorer assignments")
             prior = None
             if source is not None:
                 if task.resume_from:
                     raise ValueError("Choose source_task or resume_from")
                 prior = self._finished(source)
-                if not prior["result"].get("snapshot_complete"):
+                if prior.get("worker_type") == EXPLORER or not prior["result"].get("snapshot_complete"):
                     raise ValueError("Source task has no complete saved snapshot")
             parent = validate_parent_messages(getattr(self, "assistant_messages", [])) if worker_type == FORKED else None
             options = {"worker_type": worker_type, "context_size": required,
-                       "parent_messages": parent, "native_kv_sharing": False}
+                       "parent_messages": parent, "native_kv_sharing": False, "shared_context": brief}
             plan.append((name, slot, task, source, prior, options))
 
         accepted = []
         with ExitStack() as leases:
-            submits = [leases.enter_context(self.sessions.reserve(slot["client"].spec.slot, self.cancel))
-                       for _, slot, *_ in plan]
-            snapshot = self._capture_candidate()
+            submits = [None if item[5]["worker_type"] == EXPLORER else
+                       leases.enter_context(self.sessions.reserve(item[1]["client"].spec.slot, self.cancel))
+                       for item in plan]
+            snapshot = self._capture_candidate() if any(item[5]["worker_type"] != EXPLORER for item in plan) else None
             ids = [f"agent{self.task_sequence+i+1}" for i in range(len(plan))]
             self.task_sequence += len(ids)
-            self.chat.register({key: item[2].task for key, item in zip(ids, plan)}, brief)
+            self.chat.register({key: item[2].task for key, item in zip(ids, plan) if item[5]["worker_type"] != EXPLORER}, brief)
             for index, (submit, item) in enumerate(zip(submits, plan)):
                 try:
                     if self.cancel.is_set():
@@ -727,6 +778,8 @@ class WorkerPool(WorkerRuntime):
                   runtime_options=None):
         runtime_options = runtime_options or {"worker_type": STANDARD,
                                               "context_size": context_size_for(STANDARD)}
+        if runtime_options.get("worker_type") == EXPLORER:
+            return self._schedule_explorer(task_id, worker_id, slot, task, runtime_options)
         current_snapshot, current = snapshot
         source = self.workspaces.root / source_task / "workspace" if prior else (
             None if task.resume_from else current_snapshot)
@@ -773,7 +826,7 @@ class WorkerPool(WorkerRuntime):
                  "context_size": runtime_options.get("context_size", context_size_for(STANDARD)),
                  "parent_message_count": len(runtime_options.get("parent_messages") or [])}
         self.tasks[task_id] = entry
-        self.progress.set(task_id, "queued", 0, task.iterations)
+        self.progress.set(task_id, "queued", 0, task.iterations, worker_type=entry["worker_type"])
         with self._supervision_lock:
             self._watched_tasks[task_id] = entry
         try:
@@ -791,6 +844,35 @@ class WorkerPool(WorkerRuntime):
         return {"accepted": True, "task_id": task_id, "worker_id": worker_id, "iterations": task.iterations,
                 "worker_type": entry["worker_type"], "context_size": entry["context_size"],
                 "source": source_task or ("resume_from" if task.resume_from else "integrated_candidate")}
+
+    def _schedule_explorer(self, task_id, worker_id, slot, task, options):
+        journal = self.workspaces.root / task_id
+        journal.mkdir(mode=0o700)
+        checkpoint(journal / "assignment.json", asdict(task))
+        slot["task_id"] = task_id
+        entry = {"worker_id": worker_id, "session": None, "result": None, "disposition": None,
+                 "future": None, "assignment": task, "merge_base": {},
+                 "cancel": BatchCancellation(self.cancel), "health_version": None,
+                 "worker_type": EXPLORER, "context_size": context_size_for(EXPLORER),
+                 "parent_message_count": 0}
+        self.tasks[task_id] = entry
+        self.progress.set(task_id, "queued", 0, task.iterations, worker_type=entry["worker_type"])
+        with self._supervision_lock:
+            self._watched_tasks[task_id] = entry
+        try:
+            entry["future"] = self.explorer_pool.submit(run_explorer, self.controller,
+                self.ctx, entry["cancel"], task_id, task, journal, slot["client"],
+                self.progress, self.config.explorers, options.get("shared_context", ""))
+        except BaseException:
+            with self._supervision_lock:
+                self._watched_tasks.pop(task_id, None)
+            self.tasks.pop(task_id)
+            slot["task_id"] = None
+            raise
+        entry["future"].add_done_callback(lambda future: self._notify("worker_done", task_id))
+        return {"accepted": True, "task_id": task_id, "worker_id": worker_id,
+                "worker_type": EXPLORER, "context_size": context_size_for(EXPLORER),
+                "iterations": task.iterations, "source": "read_only_retrieval"}
 
     def _finished(self, task_id):
         if not isinstance(task_id, str) or task_id not in self.tasks:
@@ -810,6 +892,22 @@ class WorkerPool(WorkerRuntime):
             raise ValueError("Unknown task_id")
         self._harvest()
         item = self.tasks[task_id]
+        if item.get("worker_type") == EXPLORER:
+            if arguments.get("path") is not None:
+                raise ValueError("Explorers have no workspace; inspect a journal instead")
+            if item.get("result") is None:
+                with self._supervision_lock:
+                    review = item.get("supervision")
+                    if review and review["pending"]:
+                        review["inspection_review_id"] = review["review_id"]
+            else:
+                item["status_seen"] = True
+            return {"task_id": task_id, "running": item.get("result") is None,
+                    "result": item.get("result"), "files": [],
+                    "assignment": asdict(item["assignment"]),
+                    "progress": self.progress.snapshot(task_id),
+                    "health": self._health(item, task_id),
+                    "supervision": self._supervision_view(item)}
         if item.get("result") is None:
             with self._supervision_lock:
                 review = item.get("supervision")
@@ -851,9 +949,13 @@ class WorkerPool(WorkerRuntime):
             raise ValueError("reason must be a string of at most 4000 characters")
         if action != "integrate" and not reason.strip():
             raise ValueError("Explain why this task is used as a reference or discarded")
+        explorer = item.get("worker_type") == EXPLORER
+        if explorer and action == "integrate":
+            raise ValueError("Explorers have no workspace changes; collect as reference or discard")
         if item.get("disposition") is not None:
-            return {"already_reviewed": True, "disposition": item["disposition"]}
-        value = {}
+            return {"already_reviewed": True, "disposition": item["disposition"],
+                    **({"report": item["result"]} if explorer and item["disposition"]["action"] == "reference" else {})}
+        value = {"report": item["result"]} if explorer and action == "reference" else {}
         if action == "integrate":
             if not item["result"].get("snapshot_complete"):
                 raise ValueError("Cannot integrate an incomplete snapshot")

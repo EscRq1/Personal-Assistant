@@ -88,6 +88,7 @@ Only the implemented Strata Nano capability adapter recognizes `nano_worker_ctx`
 | --- | --- | --- |
 | `standard` | Worker policy, explicit assignment and optional shared briefing; no parent transcript | 64K |
 | `forked` | Backend-validated snapshot of the main messages plus the worker task/policy | 128K |
+| `explorer` | Explicit research assignment, questions and optional briefing; no parent transcript | 32K (separate CPU pool) |
 
 The scheduler prefers the smallest adequate idle slot; a standard worker should not waste a scarce larger slot. Forked workers inherit the supplied conversation at dispatch, not live parent updates or another worker's messages. They have their own model rounds, completion contract and filesystem snapshot. This is transcript inheritance, not a cloned physical KV cache. The prototype DAG-specific fork modules are not wired into the current sequential DAG path.
 
@@ -101,7 +102,82 @@ The scheduler prefers the smallest adequate idle slot; a standard worker should 
 6. `finish_swarm` requires no unresolved/running tasks unless cancellation is requested. It publishes `/workspace/agent-results-<batch_id>/` with worker journals and candidate under `orchestrator/workspace`. The main original workspace is not silently replaced; inspect or explicitly adopt files.
 7. Resume using the returned `resume_from` (batch ID + agent ID), which restores persistent work/checkpoint data, not a native cached session. Finished/aborted slots are reused only after lease/drain rules are satisfied.
 
-Workers have their own convergence and health supervision; the planned main task's stage completion window is not the worker's iteration budget. Main `web_call` or `memory_call` drains/publishes an active swarm first in the current execution path. CPU recall itself no longer requires model swapping.
+Workers have their own convergence and health supervision; the planned main task's stage completion window is not the worker's iteration budget. Main `web_call` still drains/publishes an active swarm before Observer-based summarization. Main `memory_call` no longer drains it: explicit memory retrieval uses the CPU retrieval/reranking pipeline, without changing the GPU lease.
+
+## CPU explorer workers
+
+Explorers are an independent read-only worker class inside the same LiveSwarm board, not a second orchestrator or a new main-task DAG executor. Four logical slots (`explorer1`–`explorer4`) each have exactly 32,768 tokens; the CPU engine uses 131,072 total context with four independent sequences. Standard/forked capacity and main context reservations are unchanged. Explorer-only swarms do not acquire the shared GPU lease. A mixed swarm attaches GPU slots lazily at the first standard/forked dispatch. All tasks still contribute to the existing per-swarm task/time limits.
+
+### Setup
+
+Use a recent llama.cpp build supporting LFM3-1.7B, native tool calling with Jinja templates, independent context slots, and the /slots, /apply-template and /tokenize endpoints. The recommended starting quantization is Q4_K_M; download a compatible GGUF yourself:
+
+```bash
+hf download LiquidAI/LFM3-1.7B-GGUF LFM3-1.7B-Q4_K_M.gguf --local-dir /path/to/models/lfm3
+./setup.sh --configure-only \
+  --explorer-server /path/to/llama-server \
+  --explorer-model /path/to/models/lfm3/LFM3-1.7B-Q4_K_M.gguf
+./start.sh --strata --check
+./start.sh --strata  # or --llama / --basalt
+```
+
+The setup command saves paths in the per-user launcher.conf. Alternatively use environment overrides or set `explorers.server_binary` and `explorers.model_path` in agents.json. The managed child process prepends the server executable directory to its own LD_LIBRARY_PATH to resolve colocated llama.cpp shared libraries; the main engine environment is unchanged. The backend starts the local service on first use, keeps it resident between swarms, and terminates its owned process at backend shutdown. It does not download a model itself. For an externally managed process, clear both paths (`./setup.sh --configure-only --explorer-server none --explorer-model none --explorer-speculation off`) and run:
+
+```bash
+CUDA_VISIBLE_DEVICES="" llama-server -m /path/to/LFM3-1.7B-Q4_K_M.gguf \
+  --alias LFM3-1.7B --host 127.0.0.1 --port 8099 -ngl 0 \
+  -c 131072 -np 4 --no-kv-unified --no-context-shift --slots --jinja -t 8 -tb 12
+curl http://127.0.0.1:8099/slots
+curl http://127.0.0.1:8099/v1/models
+```
+
+The slot probe requires exactly IDs 0–3, each reporting `n_ctx=32768`, and the configured model alias. This port must belong exclusively to the explorer service; do not expose it publicly or point it at the main router. The externally managed process is not terminated on app closure. Set `explorers.enabled=false` to disable scheduling. Tune CPU threads in the explorers section (the defaults are 8 decode, 12 batch threads shared by the service). Four sequences share bandwidth; they are not four copies of the model. On a workstation offloading main-model experts to CPU RAM, measure contention before enabling four simultaneous researchers.
+
+### Launcher tuning and optional speculative decoding
+
+All explorer launcher settings can be configured without touching the main inference engine. For example:
+
+```bash
+./setup.sh --configure-only \
+  --explorer-threads 8 --explorer-threads-batch 12 \
+  --explorer-max-iterations 12 --explorer-max-tool-calls 8 \
+  --explorer-max-report-tokens 2048 --explorer-request-timeout 120 \
+  --explorer-startup-timeout 90
+```
+
+The fixed 4 × 32768 slot contract is enforced even if passed explicitly. `--explorer-enabled false` disables scheduling. Use `./start.sh --strata --check` to see the effective configuration; pass the same options to start.sh for one-run overrides. See the full [configuration table](Configuration.md#cpu-explorer-configuration).
+
+DFlash2 is experimental and disabled by default. With a compatible CPU llama-server build and a separately downloaded drafter:
+
+```bash
+./setup.sh --configure-only \
+  --explorer-draft-model /path/to/LFM3-1.7B-DFlash2-Q4_K_M.gguf \
+  --explorer-speculation dflash2 --explorer-draft-tokens 7
+```
+
+The app-managed server checks that its help output advertises DFlash2 before launching, passes CPU-only target and draft layer settings, and retains the four-slot probe. This is not proof of real multi-slot speculative correctness or speed; test concurrent slot isolation, tool calls and main-model contention on the actual engine. No automatic single-slot fallback or claim of physical speedup is made. Disable with `./setup.sh --configure-only --explorer-speculation off`; the saved draft path is retained for future experiments.
+
+### Dispatch and acceptance
+
+Grant the normal web or memory permission first. A typical tool submission:
+
+```json
+{
+  "worker_type": "explorer",
+  "assignments": [
+    {"task": "Research engine slot isolation", "iterations": 8, "research_questions": ["How are slots isolated?", "What are the documented limits?"]},
+    {"task": "Recall the previous benchmark", "iterations": 6, "research_questions": ["What throughput was observed?"]}
+  ]
+}
+```
+
+Each worker runs its own inference and retrieval loop; it can call only `web_call`, `memory_call` and `finish_exploration`. Retrieval reuses the existing web fetcher or layered memory controller, with permission and cancellation checks. It never invokes Observer for online summaries, nor swaps the main model. Web content and memory are untrusted evidence; do not send private memory to public queries. No sandbox, workspace fork, peer messages, recursive delegation, file integration or snapshot continuation is available to explorers.
+
+The default ceiling is 12 rounds, 8 retrieval calls, 2,048 output tokens per round. Duplicated queries and consecutive unsuccessful actions close retrieval and request final reporting. The same three schemas stay attached each round; actual rendered prompt tokens plus output reserve are checked before inference. The final round is reserved for submission, including at exact retrieval exhaustion. Invalid submissions get repair opportunities within the round budget.
+
+The report contract contains a concise summary, findings with question IDs, backend-issued evidence IDs and exact supporting quotes, and reasons for unanswered questions. Backend checks reject fabricated IDs/quotes, malformed entries, missing coverage and duplicates. Completed requires sourced findings for all requested questions. These checks establish receipt provenance and coverage, not independent truth or semantic entailment; the main assistant must assess substantive claims. Partial or blocked reports remain visible; no fabricated fallback is produced if reporting fails.
+
+Use `workers_status`, `inspect_worker` (including evidence, acceptance and transcript journals), and `collect_worker` or `collect_workers` with `action: "reference"` and a reason. Collection returns the actual summary and cited findings. `discard` is supported; `integrate` is rejected. Journals are published by normal `finish_swarm`, without explorer filesystem snapshots. Interruption is cooperative; an outstanding HTTP request is bounded by its timeout, and the physical slot must report idle before reuse. Existing LiveSwarm watchdog and health review apply to explorers.
 
 ## Batch dispatch
 
@@ -123,7 +199,7 @@ Batching saves assistant round trips. Worker prompts still require prefill, so k
 
 ## Worker communication
 
-Both dispatch tools accept an optional `shared_context` of up to 6,000 characters. Each new worker in that call receives the briefing once. Other workers see updates to the active task list, including a 320-character preview of each assignment. A worker can request a longer description using `peer_assignment(task_id)`. Keep private information out of task text and peer messages.
+Both dispatch tools accept an optional `shared_context` of up to 6,000 characters. Each new worker in that call receives the briefing once. Standard/forked workers see updates to the active task list, including a 320-character preview of each assignment. A worker can request a longer description using `peer_assignment(task_id)`. Keep private information out of task text and peer messages.
 
 Direct messages use task IDs like `agent2`. A replacement on the same slot gets a new ID and cannot inherit pending messages. For example, the API worker can call `ask_worker(task_id="agent2", question="Which field do the tests expect?")`. The recipient sees the question on its next model round and can call `reply_worker(question_id=1, answer="Use user_id.")`. Each tool call consumes one normal worker round. Workers continue independently and never block on an answer.
 
@@ -138,4 +214,4 @@ Direct messages use task IDs like `agent2`. A replacement on the same slot gets 
 - Test one worker on a toy file, then two disjoint assignments followed by batch collection and `swarm_exec`. Test interruption, continuation and a deliberately failing acceptance check separately.
 - Prefer small edit/test assignments, concise briefings, and independent work. If model generation bandwidth is saturated or the task is intrinsically sequential, use no workers.
 
-CPU regressions: `test_swarm_defaults`, `test_swarm_sessions`, `test_worker_types`, `test_worker_chat`, `test_dispatch_batch`, `test_prompt_contracts`; UI: `node tests/test_swarm_graph_ui.cjs`. These validate backend contracts and mock sessions, not live GPU throughput.
+CPU regressions: `test_explorer_workers`, `test_swarm_defaults`, `test_swarm_sessions`, `test_worker_types`, `test_worker_chat`, `test_dispatch_batch`, `test_prompt_contracts`; UI: `node tests/test_swarm_graph_ui.cjs`. These validate backend contracts and mock sessions, not live GPU throughput.

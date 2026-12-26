@@ -137,3 +137,9 @@ The active DAG path is sequential in this snapshot. The historical parallel DAG/
 ## Development principle
 
 Keep static configuration/schema declarations near imports or their small construction helpers, before the implementation. Keep each domain's execution, convergence, checkpoints and validation where state is owned; do not unify them through another IPC service merely for consistency. If creating a new tunable, choose a descriptive name and units, preserve existing defaults, and maintain tests for boundary behavior and schema agreement.
+
+
+### CPU explorer modules
+
+- `resources/explorer_service.py`: lazy resident CPU server, fixed four-slot capability probe, physical idle checks, rendered prompt token checks.
+- `swarm/explorer_runtime.py`: permission-checked retrieval, bounded inference and convergence, structured report validation, evidence journals. Scheduled and collected by the existing LiveSwarm coordinator.

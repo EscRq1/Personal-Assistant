@@ -6,7 +6,13 @@ launcher_settings() {
   SETTINGS_FILE="$SETTINGS_DIR/launcher.conf"
   SETTING_KEYS=(ASSISTANT_SANDBOX_DIR ASSISTANT_AGENT_CONFIG SANDBOX_WHEEL_CACHE
     ASSISTANT_ROUTER_PORT ASSISTANT_LOAD_TIMEOUT BASALT_PYTHON
-    LLAMA_CUDA_VISIBLE_DEVICES STRATA_CUDA_VISIBLE_DEVICES BASALT_CUDA_VISIBLE_DEVICES)
+    LLAMA_CUDA_VISIBLE_DEVICES STRATA_CUDA_VISIBLE_DEVICES BASALT_CUDA_VISIBLE_DEVICES
+    ASSISTANT_EXPLORER_ENABLED ASSISTANT_EXPLORER_SLOTS ASSISTANT_EXPLORER_CONTEXT_SIZE
+    ASSISTANT_EXPLORER_SERVER ASSISTANT_EXPLORER_MODEL ASSISTANT_EXPLORER_MODEL_ALIAS
+    ASSISTANT_EXPLORER_PORT ASSISTANT_EXPLORER_THREADS ASSISTANT_EXPLORER_THREADS_BATCH
+    ASSISTANT_EXPLORER_MAX_ITERATIONS ASSISTANT_EXPLORER_MAX_TOOL_CALLS ASSISTANT_EXPLORER_MAX_REPORT_TOKENS
+    ASSISTANT_EXPLORER_REQUEST_TIMEOUT ASSISTANT_EXPLORER_STARTUP_TIMEOUT
+    ASSISTANT_EXPLORER_SPECULATION ASSISTANT_EXPLORER_DRAFT_MODEL ASSISTANT_EXPLORER_DRAFT_TOKENS)
   declare -gA CHANGES=() SAVED=()
   [[ -e "$SETTINGS_FILE" ]] || return 0
   local line key
@@ -28,6 +34,8 @@ set_option() {
     --basalt-python) key=BASALT_PYTHON ;;
     --router-port) key=ASSISTANT_ROUTER_PORT ;;
     --load-timeout) key=ASSISTANT_LOAD_TIMEOUT ;;
+    --explorer-*)
+      key="ASSISTANT_${option#--}"; key="${key^^}"; key="${key//-/_}" ;;
     --*-cuda-visible-devices)
       key="${option#--}"; key="${key^^}"; key="${key//-/_}" ;;
   esac
@@ -55,6 +63,21 @@ apply_settings() {
           echo "Router port must be 1-65535" >&2; return 2; } ;;
       ASSISTANT_LOAD_TIMEOUT)
         [[ "$value" =~ ^[1-9][0-9]*$ ]] || { echo "Expected positive timeout in seconds" >&2; return 2; } ;;
+      ASSISTANT_EXPLORER_ENABLED)
+        [[ "$value" == true || "$value" == false ]] || { echo "Explorer enabled must be true or false" >&2; return 2; } ;;
+      ASSISTANT_EXPLORER_SPECULATION)
+        [[ "$value" == off || "$value" == dflash2 ]] || { echo "Explorer speculation must be off or dflash2" >&2; return 2; } ;;
+      ASSISTANT_EXPLORER_MODEL_ALIAS)
+        [[ -n "$value" && "$value" != *$'\n'* ]] || return 2 ;;
+      ASSISTANT_EXPLORER_SERVER|ASSISTANT_EXPLORER_MODEL|ASSISTANT_EXPLORER_DRAFT_MODEL)
+        if [[ "$value" != none ]]; then
+          if [[ "$value" == '~/'* ]]; then value="$HOME/${value:2}"; fi
+          # Defer existence checks to the complete config validator, so a
+          # disabled pool does not require model files to remain mounted.
+          value="$(realpath -m -- "$value")" || return 2
+        fi ;;
+      ASSISTANT_EXPLORER_*)
+        [[ "$value" =~ ^[1-9][0-9]{0,8}$ ]] || { echo "Expected positive integer for $key" >&2; return 2; } ;;
       *_CUDA_VISIBLE_DEVICES) ;; # Pass CUDA device lists and UUIDs through unchanged.
       *)
         [[ -n "$value" && "$value" != *$'\n'* ]] || { echo "Invalid path for $key" >&2; return 2; }
@@ -80,12 +103,34 @@ apply_settings() {
   done
 }
 
+check_agent_settings() {
+  local py="${PYTHON:-python3}"
+  if [[ -x .venv/bin/python ]]; then py=.venv/bin/python; fi
+  "$py" - "${1:-}" <<'PYTHON'
+import json
+import sys
+from dataclasses import asdict
+sys.path.insert(0, "assistant/src")
+from swarm.agent_config import AgentConfig
+try:
+    config = AgentConfig.load().explorers
+    config.validate_paths()
+    if sys.argv[1] == "--show":
+        print("[explorers] " + json.dumps(asdict(config)))
+except (ValueError, OSError, TypeError) as exc:
+    raise SystemExit(f"Invalid agent configuration: {exc}") from exc
+PYTHON
+}
+
 save_settings() {
-  local tmp key
-  if [[ -v CHANGES[ASSISTANT_AGENT_CONFIG] ]]; then
-    local py="${PYTHON:-python3}"
-    if [[ -x .venv/bin/python ]]; then py=.venv/bin/python; fi
-    "$py" -c 'import sys; sys.path.insert(0, "assistant/src"); from swarm.agent_config import AgentConfig; AgentConfig.load()' || return 1
+  local tmp key validate=0
+  for key in "${!CHANGES[@]}"; do
+    case "$key" in ASSISTANT_AGENT_CONFIG|ASSISTANT_ROUTER_PORT|ASSISTANT_EXPLORER_*) validate=1 ;; esac
+  done
+  if (( validate )); then
+    # Validate the complete effective configuration before saving any changes,
+    # including previously stored paths and the currently selected agents.json.
+    ( apply_settings start "${ASSISTANT_ENGINE:-llama}" && check_agent_settings ) || return 1
   fi
   if [[ -n "$ENGINE_SETTINGS" ]]; then save_engine || return 1; fi
   (( ${#CHANGES[@]} )) || return 0
@@ -125,7 +170,7 @@ parse_engine() {
         [[ $# -gt 0 && -n "$1" && "$1" != --* ]] || { echo "$option needs a path" >&2; return 2; }
         if [[ "$option" == --dir ]]; then root="$1"; else config="$1"; fi
         shift ;;
-      --sandbox-dir|--agent-config|--wheel-cache|--basalt-python|--router-port|--load-timeout|--llama-cuda-visible-devices|--strata-cuda-visible-devices|--basalt-cuda-visible-devices)
+      --sandbox-dir|--agent-config|--wheel-cache|--basalt-python|--router-port|--load-timeout|--llama-cuda-visible-devices|--strata-cuda-visible-devices|--basalt-cuda-visible-devices|--explorer-enabled|--explorer-slots|--explorer-context-size|--explorer-server|--explorer-model|--explorer-model-alias|--explorer-port|--explorer-threads|--explorer-threads-batch|--explorer-max-iterations|--explorer-max-tool-calls|--explorer-max-report-tokens|--explorer-request-timeout|--explorer-startup-timeout|--explorer-speculation|--explorer-draft-model|--explorer-draft-tokens)
         set_option "$option" "${1-}" || return 2
         shift ;;
       --check|--smoke)
@@ -140,6 +185,13 @@ parse_engine() {
         echo "Shared: --sandbox-dir DIR --agent-config FILE --wheel-cache DIR"
         echo "Runtime: --router-port PORT --load-timeout SECONDS --basalt-python FILE"
         echo "GPUs: --llama-cuda-visible-devices LIST --strata-cuda-visible-devices LIST --basalt-cuda-visible-devices LIST"
+        echo "CPU explorers: --explorer-server FILE --explorer-model GGUF --explorer-enabled true|false"
+        echo "  --explorer-model-alias NAME --explorer-port PORT --explorer-threads N --explorer-threads-batch N"
+        echo "  --explorer-slots 4 --explorer-context-size 32768 (fixed topology)"
+        echo "  --explorer-max-iterations N --explorer-max-tool-calls N --explorer-max-report-tokens N"
+        echo "  --explorer-request-timeout SECONDS --explorer-startup-timeout SECONDS"
+        echo "  --explorer-speculation off|dflash2 --explorer-draft-model GGUF --explorer-draft-tokens N"
+        echo "  Use none for a server/model/draft path to clear it. Both server and model must be set together."
         echo "Setup saves supplied settings. Start overrides them for one run. CLI > environment > saved > backend defaults."
         exit 0 ;;
       *) echo "Unknown argument: $option" >&2; return 2 ;;

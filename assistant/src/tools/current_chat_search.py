@@ -6,11 +6,12 @@ import sqlite3
 import threading
 from typing import Iterable
 from .estimate_tokens import estimate_tokens
+from .retrieval_limits import DEFAULT_RECALL_TOKENS, MAX_RECALL_TOKENS, valid_recall_budget, recall_budget_error
 
 # Module policy and limits (preserve defaults unless intentionally tuning).
 MIN_SEARCH_TERM_CHARS = 2
-DEFAULT_CHAT_SEARCH_TOKENS = 10000
-DEFAULT_TURN_TOKENS = 8000
+DEFAULT_CHAT_SEARCH_TOKENS = DEFAULT_RECALL_TOKENS
+DEFAULT_TURN_TOKENS = DEFAULT_RECALL_TOKENS
 
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_+.#-]*")
@@ -18,7 +19,7 @@ _TOKEN_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_+.#-]*")
 MAX_QUERY_TERMS = 24
 MAX_MATCHES = 12
 NEIGHBOR_RADIUS = 2
-MAX_CONTEXT_TOKENS = 16000
+MAX_CONTEXT_TOKENS = MAX_RECALL_TOKENS
 
 
 def _extract_terms(query: str) -> list[str]:
@@ -337,19 +338,14 @@ class CurrentChatIndex:
 
                     message_copy = dict(message)
 
-                    message_text = json.dumps(
-                        message_copy,
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                    )
-
-                    message_tokens = estimate_tokens(message_text)
-
-                    if partial_tokens + message_tokens > remaining_tokens:
+                    candidate = {"index": entry["index"], "turn": partial_turn["turn"] + [message_copy]}
+                    candidate_tokens = estimate_tokens(json.dumps(
+                        candidate, ensure_ascii=False, separators=(",", ":")))
+                    if candidate_tokens > remaining_tokens:
                         break
 
-                    partial_turn["turn"].append(message_copy)
-                    partial_tokens += message_tokens
+                    partial_turn = candidate
+                    partial_tokens = candidate_tokens
 
                 if partial_turn["turn"]:
                     selected_turns.append(partial_turn)
@@ -456,7 +452,6 @@ class CurrentChatIndex:
                 messages = entry["turn"]
                 if len(messages) == 1 and isinstance(messages[0], dict):
                     result["role"] = messages[0].get("role", "")
-                    result["content"] = messages[0].get("content", "")
 
                 return result
 
@@ -486,19 +481,26 @@ class CurrentChatIndex:
                         # --- Force-include the first valid message ---
                         # Clip content at character level so the model always
                         # receives at least partial information.
-                        char_budget = max_tokens * 4  # inverse of len//4 heuristic
                         content = message_copy.get("content", "")
-                        if isinstance(content, str) and len(content) > char_budget:
-                            message_copy["content"] = content[:char_budget] + "\n…[truncated]"
-                            note = (
-                                f"First message content clipped to {char_budget} "
-                                f"characters (original: {len(content)} chars). "
-                                f"Increase max_tokens for full content."
-                            )
-                        included_messages.append(message_copy)
-                        used_tokens = estimate_tokens(
-                            json.dumps(message_copy, ensure_ascii=False, separators=(",", ":")),
-                        )
+                        if isinstance(content, str):
+                            lo, hi = 0, len(content)
+                            clipped = None
+                            while lo <= hi:
+                                mid = (lo + hi) // 2
+                                candidate = dict(message_copy, content=content[:mid] + "\n…[truncated]")
+                                cost = estimate_tokens(json.dumps(candidate, ensure_ascii=False, separators=(",", ":")))
+                                if cost <= max_tokens:
+                                    clipped, used_tokens = candidate, cost
+                                    lo = mid + 1
+                                else:
+                                    hi = mid - 1
+                            if clipped is not None:
+                                included_messages.append(clipped)
+                                note = "First message clipped to the estimated token cap; increase max_tokens for more."
+                            else:
+                                skipped_messages += 1
+                        else:
+                            skipped_messages += 1
                         # Remaining messages after index i are all skipped.
                         skipped_messages += total_messages - i - 1
                     else:
@@ -524,7 +526,6 @@ class CurrentChatIndex:
             # Shortcut fields for single-message results.
             if len(included_messages) == 1 and isinstance(included_messages[0], dict):
                 result["role"] = included_messages[0].get("role", "")
-                result["content"] = included_messages[0].get("content", "")
 
             return result
 
@@ -555,6 +556,8 @@ def search_current_chat(request: str, tokens: int = DEFAULT_CHAT_SEARCH_TOKENS) 
     no long-term-memory writes are involved.
     """
 
+    if not valid_recall_budget(tokens):
+        return json.dumps(recall_budget_error("tokens"))
     result = current_chat_index.search(
         request,
         max_context_tokens=tokens,
@@ -580,6 +583,8 @@ def get_chat_turn(turn_index: int, max_tokens: int = DEFAULT_TURN_TOKENS) -> str
     are involved.
     """
 
+    if not valid_recall_budget(max_tokens):
+        return json.dumps(recall_budget_error("max_tokens"))
     result = current_chat_index.get_turn(
         turn_index=turn_index,
         max_tokens=max_tokens,

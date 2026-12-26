@@ -5,6 +5,7 @@ from common.user_approvals import ASK_DESKTOP_SCHEMA, ASK_WEB_SCHEMA, ASK_MEMORY
 from sandbox.package_requests import REQUEST_PACKAGE_SCHEMA
 from sandbox.tools import SANDBOX_EXEC_SCHEMA, SANDBOX_INSTALL_SCHEMA
 from tools.repo_tool import REPO_SCHEMA
+from tools.retrieval_limits import MIN_RECALL_TOKENS, MAX_RECALL_TOKENS, DEFAULT_RECALL_TOKENS
 
 SUMMARY_PROMPT = {
     "summary": {"type": "string", "description": "UI label, e.g. Checking parser tests."}
@@ -63,14 +64,14 @@ TOOLS = [
                     "max_memory_tokens": {
                         "type": "integer",
                         "description": (
-                            "Return budget. Use less for one fact, more for code or multiple turns."
+                            "Estimated evidence cap. Choose 500–2000 for a focused fact, 4000–8000 for several turns, up to 24000 for large evidence. No Observer summarization."
                         ),
-                        "minimum": 500,
-                        "maximum": 30000,
-                        "default": 10000
+                        "minimum": MIN_RECALL_TOKENS,
+                        "maximum": MAX_RECALL_TOKENS,
+                        "default": DEFAULT_RECALL_TOKENS
                     }
                 },
-                "required": ["request"],
+                "required": ["request", "max_memory_tokens"],
                 "additionalProperties": False
             }
         }
@@ -121,12 +122,12 @@ TOOLS = [
                         "description": (
                             "Total return budget in tokens."
                         ),
-                        "minimum": 500,
-                        "maximum": 30000,
-                        "default": 10000,
+                        "minimum": MIN_RECALL_TOKENS,
+                        "maximum": MAX_RECALL_TOKENS,
+                        "default": DEFAULT_RECALL_TOKENS,
                     }
                 },
-                "required": ["request"],
+                "required": ["request", "tokens"],
             }
         }
     },
@@ -143,7 +144,7 @@ TOOLS = [
                     "turn_index": {
                         "type": "integer",
                         "description": (
-                            "Zero-based index from matched_turns or skipped_turns."
+                            "Semantic turn index from matched_turns or skipped_turns, not list position."
                         )
                     },
                     "max_tokens": {
@@ -151,12 +152,12 @@ TOOLS = [
                         "description": (
                             "Truncate the turn to this token budget."
                         ),
-                        "minimum": 500,
-                        "maximum": 30000,
-                        "default": 8000
+                        "minimum": MIN_RECALL_TOKENS,
+                        "maximum": MAX_RECALL_TOKENS,
+                        "default": DEFAULT_RECALL_TOKENS
                     }
                 },
-                "required": ["turn_index"]
+                "required": ["turn_index", "max_tokens"]
             }
         }
     },
