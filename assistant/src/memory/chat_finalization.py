@@ -1,5 +1,6 @@
 """Recover metadata for already durable conversations."""
 import json
+import hashlib
 import logging
 from datetime import datetime
 
@@ -15,19 +16,26 @@ def finalize_saved_chat(assistant, saved_id, extract_turns, build_summary_transc
             return
         document = stored["documents"][0]
         turns = extract_turns(json.loads(document))
-        generated = assistant.make_chat_summary(build_summary_transcript(turns))
+        revision = hashlib.sha256(document.encode("utf-8")).hexdigest()
+        # Individual completed phases are durable. A graph failure must not
+        # repeat expensive title/profile calls or lose the saved conversation.
+        if metadata.get("observer_summary_revision") != revision:
+            generated = assistant.make_chat_summary(build_summary_transcript(turns))
+            if not metadata.get("manual_title"):
+                metadata["title"] = generated["title"]
+            metadata["snippet"] = generated["snippet"]
+            metadata["observer_summary_revision"] = revision
+            assistant.memory.history.update(ids=[saved_id], metadatas=[metadata])
         inputs = json.loads(metadata.get("pending_profile_inputs", "[]"))
         if inputs:
             assistant.auto_update_profile("\n\n".join(inputs))
-        # Update only metadata: no transcript rewrite or re-embedding.
-        # Keep the original timestamp and any user-supplied title.
-        if not metadata.get("manual_title"):
-            metadata["title"] = generated["title"]
-        metadata["snippet"] = generated["snippet"]
+            metadata["pending_profile_inputs"] = "[]"
+            assistant.memory.history.update(ids=[saved_id], metadatas=[metadata])
+        assistant.finalize_knowledge(saved_id, turns, metadata)
         metadata["notSaved"] = 0
-        metadata["pending_profile_inputs"] = "[]"
         assistant.memory.update_turn_metadata(saved_id, metadata)
         assistant.memory.history.update(ids=[saved_id], metadatas=[metadata])
+
 
 
 def process_pending_chats(assistant, extract_turns, build_summary_transcript, *, release_observer=False):
@@ -47,6 +55,25 @@ def process_pending_chats(assistant, extract_turns, build_summary_transcript, *,
         if entries and release_observer:
             assistant.llm.resources.acquire("none")
     return failed
+
+
+def process_pending_graphs(assistant, *, embed_factory=None):
+    """Separate shutdown maintenance; never called from chat finalization/startup."""
+    from memory.graph_maintenance import resolve_pending_graphs
+    with assistant.finalize_lock:
+        try:
+            if embed_factory is None:
+                from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
+                # Same model/cache as Chroma's default embedding function,
+                # with one resident CPU instance for this maintenance pass.
+                embed_factory = lambda: ONNXMiniLM_L6_V2(preferred_providers=["CPUExecutionProvider"])
+            embedding = embed_factory()
+            embed = lambda texts: embedding(input=texts)
+        except Exception:
+            logging.exception("Graph maintenance embedder unavailable; lexical fallback")
+            embed = None
+        return resolve_pending_graphs(assistant.memory.graph, assistant.memory.profile_cache,
+                                      assistant.llm.graph_observer_completion, embed)
 
 
 def persist_session(assistant, chat_id, get_current_chat_turns, serialize_turns, normalize_pin_value, bind_saved_chat):

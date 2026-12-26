@@ -121,9 +121,9 @@
                         <p class="hm-card-desc">On: adaptive routing and stage quotas, no manual tool-round cap. Off: ordinary tool execution with your chosen limit.</p>
                         <div class="hm-field">
                             <label class="switch tool-toggle">
-                                <input type="checkbox" id="hm-memory" aria-label="Memory retrieval">
+                                <input type="checkbox" id="hm-memory" aria-label="Memory retrieval tool">
                                 <span class="slider round"></span>
-                                <span class="switch-text">Memory retrieval</span>
+                                <span class="switch-text">Memory retrieval tool</span>
                             </label>
                         </div>
                         <div class="hm-field">
@@ -143,7 +143,7 @@
                                 <span class="switch-text">Extended RAG</span>
                             </label>
                         </div>
-                        <p class="hm-card-desc">Off: profile, notebook and current chat only; no historical retrieval or reranking.</p>
+                        <p class="hm-card-desc">Automatically search graph/history when relevant, before generation. Off skips automatic recall; the explicit Memory retrieval tool is controlled separately.</p>
                         <div class="hm-field">
                             <label class="switch tool-toggle">
                                 <input type="checkbox" id="hm-defer-observer" aria-label="Defer Observer until shutdown">
@@ -151,7 +151,10 @@
                                 <span class="switch-text">Defer Observer until shutdown</span>
                             </label>
                         </div>
-                        <p class="hm-card-desc">Save chats immediately. Generate titles, summaries and profile facts together at shutdown.</p>
+                        <p class="hm-card-desc">Save chats immediately. Generate titles, summaries, profile facts and knowledge graph updates together at shutdown.</p>
+                        <button id="memory-graph-open" class="kg-open" type="button">
+                            <span>Browse knowledge graph</span><span aria-hidden="true">↗</span>
+                        </button>
                     </div>
                 </div>
 
@@ -216,7 +219,40 @@
         </section>
     </div>
 <script src="../javascript/swarm-graph.js"></script>
+<dialog id="memory-graph-dialog" class="kg-dialog" aria-labelledby="kg-title">
+    <div class="kg-shell">
+        <header class="kg-header">
+            <div><h2 id="kg-title">Knowledge graph</h2><p>Browse entities, their relationships, and the conversations that support them.</p></div>
+            <button id="kg-close" type="button" class="kg-icon" aria-label="Close knowledge graph">×</button>
+        </header>
+        <div id="kg-stats" class="kg-stats" aria-live="polite"></div>
+        <div class="kg-body">
+            <section class="kg-directory" aria-label="Entity directory">
+                <div class="kg-directory-tools">
+                    <label for="kg-query" class="kg-label">Find knowledge</label>
+                    <input type="search" id="kg-query" placeholder="Search names, aliases or facts…" maxlength="500" autocomplete="off">
+                    <div class="kg-filter-row">
+                        <select id="kg-type" aria-label="Filter by entity type"><option value="">All types</option></select>
+                        <button id="kg-refresh" type="button">Refresh</button>
+                    </div>
+                    <p id="kg-list-status" class="kg-status" role="status">Loading…</p>
+                </div>
+                <div id="kg-entities" class="kg-entities" role="group" aria-label="Entities"></div>
+                <div class="kg-pagination">
+                    <button id="kg-prev" type="button" disabled>Previous</button>
+                    <span id="kg-page" aria-live="polite"></span>
+                    <button id="kg-next" type="button" disabled>Next</button>
+                </div>
+            </section>
+            <section class="kg-detail" aria-label="Entity details">
+                <div class="kg-detail-nav"><button id="kg-back" type="button" hidden>← Back</button></div>
+                <div id="kg-detail" aria-live="polite"><p class="kg-empty">Select an entity to review its knowledge.</p></div>
+            </section>
+        </div>
+    </div>
+</dialog>
 <script src="../javascript/index.js"></script>
+<script src="../javascript/memory-graph.js"></script>
 
 </body>
 </html>

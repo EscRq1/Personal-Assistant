@@ -32,6 +32,9 @@ from tools.estimate_tokens import estimate_tokens
 from pathlib import Path
 from common.run_settings import settings
 import memory.chat_finalization as chat_finalization
+from memory.preparation import prepare_turn, recall_skip_reason
+from memory.observer_graph import finalize_graph
+from resources.background_model_manager import background_models
 from adaptive_routing.agent_control import rebind_task_context, delete_task_context
 from sandbox.uploads import (
     AskBodyLimitMiddleware,
@@ -82,7 +85,10 @@ async def lifespan(app: FastAPI):
         try:
             await asyncio.to_thread(assistant.llm.desktop.close)
         finally:
-            await asyncio.to_thread(assistant.llm.router.terminate)
+            try:
+                await asyncio.to_thread(assistant.llm.router.terminate)
+            finally:
+                await asyncio.to_thread(background_models.close)
 
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(AskBodyLimitMiddleware)
@@ -816,6 +822,12 @@ class Main:
             )
 
     # ============================================================
+    def finalize_knowledge(self, chat_id, turns, metadata):
+        finalize_graph(self.memory.graph, chat_id, turns,
+                       str(metadata.get("updated_at") or metadata.get("timestamp") or ""),
+                       self.llm.graph_observer_completion)
+
+    # ============================================================
     # Chat restore
     # ============================================================
 
@@ -996,43 +1008,52 @@ class Main:
         if ctx.cancel_event.is_set():
             return
 
-        t2 = 0.0
-
-        # --------------------------------------------------------
-        # 2. Retrieve context
-        # --------------------------------------------------------
-
-        if ctx.extended_rag and ctx.memory_access and estimate_tokens(user_input) <= 2000:
-            context_data = self.memory.get_raw_context(
-                user_input,
-                k=20,
-                top_n=8,
-                exclude_chat_id=self.current_chat_id,
-                ctx = ctx
-            )
-
-            t2 = time.perf_counter()
-
-            print(
-                f"[TIMING] memory retrieval: "
-                f"{t2 - t1:.3f}s"
-            )
-
+        # Start only after a real prompt has arrived. CPU recall and model
+        # loading overlap; the initial prompt is assembled only after both join.
+        ctx.backend_stage = "Loading assistant and preparing memory"
+        def load():
             if ctx.cancel_event.is_set():
                 return
+            with self.llm.resources.lock:
+                if ctx.cancel_event.is_set():
+                    return
+                self.llm.resources.select_model(ctx.model or self.llm.assistant_model)
+                self.llm.resources.acquire("assistant", cancel=ctx.cancel_event)
 
-            recent_history = "\n".join(
-                context_data["history"][-6:]
-            )
+        def recall():
+            reason = recall_skip_reason(ctx)
+            if reason is None:
+                started = time.perf_counter()
+                print("[RAG AUTO] allowed; evaluating gate during model load", flush=True)
+                try:
+                    result = self.memory.get_raw_context(
+                        user_input, k=20, top_n=8,
+                        exclude_chat_id=self.current_chat_id, ctx=ctx)
+                    print(f"[RAG AUTO] completed route={result.get('route', 'unknown')} "
+                          f"elapsed={time.perf_counter()-started:.3f}s", flush=True)
+                    return result
+                except Exception:
+                    logging.exception("Memory retrieval failed; using personal memory only")
+                    reason = "retrieval_failed"
+            print(f"[RAG AUTO] skipped reason={reason} extended_rag={ctx.extended_rag} "
+                  f"explicit_memory_access={ctx.memory_access} gate_evaluated={'unknown' if reason == 'retrieval_failed' else 'false'} "
+                  "profile/notebook retained", flush=True)
+            return {"history": [], "profile_summary": self.memory.get_profile_summary(), "route": reason}
 
-            user_profile = (
-                context_data.get("profile_summary")
-                or ""
-            )
+        context_data = await prepare_turn(ctx, load, recall)
+        if context_data is None or ctx.cancel_event.is_set():
+            return
+        t2 = time.perf_counter()
+        print(f"[TIMING] parallel memory preparation/model load: {t2-t1:.3f}s")
+        recent_history = "\n".join(context_data.get("history", [])[:6])
+        user_profile = context_data.get("profile_summary") or ""
+        knowledge = context_data.get("knowledge", "")
+        procedural = context_data.get("procedural", "")
 
-        else:
-            user_profile = self.memory.get_profile_summary()
-            recent_history = None
+        print(f"[RAG INJECT] route={context_data.get('route', 'unknown')} "
+              f"history_records={len(context_data.get('history', [])[:6])} "
+              f"knowledge_chars={len(knowledge)} procedure_chars={len(procedural)} "
+              f"profile_chars={len(user_profile)} joined_before_generation=true", flush=True)
 
         current_chat_context = self.form_short_term_memory()
 
@@ -1047,7 +1068,8 @@ class Main:
         )
 
         system_prompt = model_prompts.assistant_context(
-            tashkent_now, user_profile, self.memory.get_notebook(), recent_history, current_chat_context
+            tashkent_now, user_profile, self.memory.get_notebook(), recent_history, current_chat_context,
+            knowledge=knowledge, procedural=procedural
         )
 
         full_response = ""
@@ -1544,7 +1566,7 @@ async def _ask_reserved(request: Request, ctx):
         return value is True or (isinstance(value, str) and value.lower() == "true")
     ctx.web_access = enabled(raw_search)
     ctx.extended_rag = run_options["extended_rag"]
-    ctx.memory_access = ctx.extended_rag and enabled(options.get("memory_access", False))
+    ctx.memory_access = enabled(options.get("memory_access", False))
     ctx.desktop_access = enabled(options.get("desktop_access", False))
 
     if not isinstance(query, str) or (chat_id is not None and not isinstance(chat_id, str)):
@@ -1855,6 +1877,43 @@ def trusted_settings_request(request):
     # Privileged Electron main-process loopback IPC, not arbitrary web pages.
     return (request.client is None or request.client.host in {"127.0.0.1", "::1"}) and (
         request.headers.get("origin") is None and request.headers.get("sec-fetch-site") is None)
+
+
+@app.get("/memory/graph")
+async def inspect_memory_graph(request: Request, query: str = ""):
+    if not trusted_settings_request(request):
+        return JSONResponse({"error": "Untrusted memory request"}, status_code=403)
+    if not query.strip() or len(query) > 500:
+        return JSONResponse({"error": "Enter a search query (1–500 characters)"}, status_code=400)
+    def lookup():
+        graph = assistant.memory.graph
+        return {"entities": graph.lookup(query), "assertions": graph.search(query, history=True)}
+    return await asyncio.to_thread(lookup)
+
+
+@app.get("/memory/graph/entities")
+async def browse_memory_entities(request: Request, query: str = "", entity_type: str = "",
+                                 offset: int = 0, limit: int = 30):
+    if not trusted_settings_request(request):
+        return JSONResponse({"error": "Untrusted memory request"}, status_code=403)
+    try:
+        return await asyncio.to_thread(assistant.memory.graph.browse_entities,
+                                       query, entity_type, offset, limit)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+@app.get("/memory/graph/entity")
+async def inspect_memory_entity(request: Request, entity_id: str):
+    if not trusted_settings_request(request):
+        return JSONResponse({"error": "Untrusted memory request"}, status_code=403)
+    try:
+        result = await asyncio.to_thread(assistant.memory.graph.entity_details, entity_id)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    if result is None:
+        return JSONResponse({"error": "Entity no longer exists"}, status_code=404)
+    return result
 
 
 @app.get("/settings")
@@ -2168,7 +2227,8 @@ async def shutdown_session(
       3) generate the final summary once
       4) update the profile once
       5) prune memory
-      6) terminate llama-router
+      6) resolve pending graph redundancy (independent of defer toggle)
+      7) terminate active inference router
     """
 
     if not await stop_active_generation(timeout=8.0):
@@ -2205,24 +2265,20 @@ async def shutdown_session(
 
     failed = await asyncio.to_thread(process_pending_chats)
 
+    prune_error = None
     try:
-        await asyncio.to_thread(
-            assistant.memory.prune_memories
-        )
+        await asyncio.to_thread(assistant.memory.prune_memories)
     except Exception as exc:
-        print(
-            f"[Shutdown]: "
-            f"Memory pruning failed: {exc}"
-        )
+        prune_error = str(exc)
+        logging.exception("Shutdown memory pruning failed")
 
-        return JSONResponse(
-            content={
-                "status": "partial",
-                "save": payload,
-                "prune_error": str(exc),
-            },
-            status_code=500,
-        )
+    # Separate shutdown-only maintenance. It runs regardless of defer_observer.
+    # Do not prevent the user from quitting if review/embedding fails.
+    maintenance = {"pending": None}
+    try:
+        maintenance = await asyncio.to_thread(chat_finalization.process_pending_graphs, assistant)
+    except Exception:
+        logging.exception("Shutdown graph maintenance remains pending")
 
     print(
         f"{Fore.CYAN}"
@@ -2237,11 +2293,13 @@ async def shutdown_session(
 
     return JSONResponse(
         content={
-            "status": "partial" if failed else "success",
+            "status": "partial" if failed or prune_error else "success",
             "save": payload,
             "observer_pending": failed,
+            "prune_error": prune_error,
+            "graph_maintenance": maintenance,
         },
-        status_code=500 if failed else status_code,
+        status_code=500 if failed or prune_error else status_code,
     )
 
 

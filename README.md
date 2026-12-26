@@ -4,7 +4,7 @@ A Linux desktop assistant that runs language models locally. The Electron interf
 
 - **Local inference** — Choose an engine at startup and switch models from the sidebar.
 - **Shared workers** — Delegate tasks to independent conversations that share the assistant's model weights.
-- **Memory** — Search previous conversations and retrieve relevant context using Chroma, SQLite FTS5 and a Jina reranker.
+- **Memory** — Layered recall using Chroma, SQLite FTS5, a source-backed knowledge graph and a CPU-resident Ettin 32M INT8 (ONNX) reranker.
 - **Tools** — Search the web, inspect the desktop and run code in isolated Docker workspaces.
 - **Adaptive harness** — [Phase-dependent thinking limits, task routing, convergence signals, verification and checkpoints](docs/Adaptive_Harness.md).
 - **Streaming** — Follow reasoning and tool calls, stop a response or add instructions while the assistant is working.
@@ -265,7 +265,7 @@ The router owns slot discovery, request routing and drain checks. The [engine gu
 | Event | Runtime behaviour |
 | --- | --- |
 | Change the assistant model | Load the selected alias on the next request after workers drain. |
-| Run a Jina rerank | Release the inference model before loading the reranker. |
+| Run a Ettin rerank | Run independently on CPU; preserve the resident inference model and its cache. |
 | Stop during decoding | Close the request socket and keep the model resident when the request drains. |
 | Stop during prefill | Stop the managed process group, restart the engine and restore the active alias. |
 | Interrupt a worker | Close its connection. Strata and Basalt wait for the full pool to drain before reusing the worker because the engines assign physical slots. |
@@ -309,17 +309,19 @@ The cache publisher refuses to overwrite an existing directory. To refresh the c
 
 ### Memory and chat-saving policies
 
-- **Extended RAG** is a master switch above the per-turn Memory retrieval permission.
-  Off skips automatic hybrid/RRF search and Jina reranking and hides historical memory
-  tools (including their approval requests). Profile, notebook and current-chat context
-  stay available.
+See [Layered memory architecture](docs/Layered_Memory.md) for adaptive memory packing, Observer graph extraction and shutdown-only redundancy maintenance, and the CPU model service.
+
+- **Extended RAG** controls automatic prompt-time graph/hybrid/RRF search and CPU Ettin INT8 reranking. See [model setup and tuning](docs/Layered_Memory.md#cpu-resident-models).
+  **Memory retrieval tool** separately grants per-turn explicit `memory_call` access
+  (or the model can request approval). Profile, notebook and current-chat context
+  stay available even with both switches off. Terminal RAG logs explain all automatic decisions.
 - **Defer Observer until shutdown** checkpoints completed turns immediately under
   `New Chat N` (or the chat's existing title). In standard mode, leaving a chat
   finalizes it immediately; in deferred mode, leaving only checkpoints it. Explicit
   Save checkpoints in both modes. Normal close processes all pending chats sequentially
   with the same resident Observer.
-- Each checkpoint retains `notSaved=1` and unprocessed user input until summary and
-  profile processing succeed. On startup, pending records are retried before the API
+- Each checkpoint retains `notSaved=1` and unprocessed user input until summary, profile and graph
+  processing succeed. Completed metadata phases are checkpointed independently. On startup, pending records are retried before the API
   opens; failures remain flagged for retry. An interrupted, unfinished generation is
   not a committed turn. Current-chat memory compaction remains independent.
 - Startup waits for recovery (set `ASSISTANT_STARTUP_TIMEOUT` in seconds to bound

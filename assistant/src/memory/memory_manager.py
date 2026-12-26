@@ -5,9 +5,13 @@ import time
 import sqlite3
 import hashlib
 import re
+import threading
+from pathlib import Path
 
 
-from resources.resource_manager import resource_manager
+from resources.background_model_manager import background_models
+from memory.knowledge_graph import KnowledgeGraph
+from memory.layered_retrieval import MemoryRetrievalController
 from colorama import Fore, init
 import chromadb
 
@@ -97,11 +101,11 @@ class MemoryManager:
         self.profile_cache = self._load_profile()
         self.last_profile_update_ts = 0
 
-        self.resource_manager = resource_manager
         self.rag_gate = RAGGate()
-
-        # Jina is lazy-loaded through ResourceManager.
-        self.reranker = None
+        self.graph = KnowledgeGraph(os.path.join(self.persist_directory, "knowledge_graph.sqlite3"))
+        self.retrieval = MemoryRetrievalController(self, background_models)
+        self._graph_embed_lock = threading.Lock()
+        self._graph_embedder = None
 
         # Ensure semantic intent anchors exist.
         self._ensure_intent_anchors()
@@ -109,6 +113,21 @@ class MemoryManager:
         # One-time migration of the existing whole-chat archive into the
         # retrieval-optimized turn index.
         self._ensure_turn_index()
+        # Repair source deletion after an interrupted archive operation.
+        self.graph.reconcile(self.history.get(include=[]).get("ids") or [])
+
+    def graph_query_embedding(self, query):
+        """Reuse locally cached CPU MiniLM weights; never download on recall."""
+        from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
+        model_path = Path(ONNXMiniLM_L6_V2.DOWNLOAD_PATH) / "onnx"
+        required = ("model.onnx", "config.json", "tokenizer.json", "tokenizer_config.json",
+                    "special_tokens_map.json", "vocab.txt")
+        if not all((model_path / name).is_file() for name in required):
+            return None
+        with self._graph_embed_lock:
+            if self._graph_embedder is None:
+                self._graph_embedder = ONNXMiniLM_L6_V2(preferred_providers=["CPUExecutionProvider"])
+            return self._graph_embedder(input=[query])[0]
 
     def write_to_notebook(self, notes: str):
         token_count = len(notes) / 4
@@ -641,17 +660,8 @@ class MemoryManager:
         )[:fusion_limit]
 
     # ============================================================
-    # Jina
+    # Ettin
     # ============================================================
-
-    def _get_reranker(self):
-        if self.resource_manager is None:
-            raise RuntimeError(
-                "MemoryManager requires a ResourceManager"
-            )
-
-        self.resource_manager.acquire("jina")
-        return self.resource_manager.get_jina()
 
     # ============================================================
     # RAG semantic intent
@@ -778,7 +788,7 @@ class MemoryManager:
 
         Chroma always returns nearest neighbours. A neighbour is not
         automatically a relevant memory, so this stage is deliberately
-        conservative before we spend VRAM on Jina.
+        conservative before we run CPU reranking.
         """
         if not distances:
             return False, 0.0, "weak"
@@ -1019,6 +1029,7 @@ class MemoryManager:
             if not data.get("ids"):
                 return False
 
+            self.graph.delete_chat(chat_id)
             self.history.delete(
                 ids=[chat_id]
             )
@@ -1146,6 +1157,8 @@ class MemoryManager:
         if not ids_to_delete:
             return
 
+        for chat_id in ids_to_delete:
+            self.graph.delete_chat(chat_id)
         self.history.delete(
             ids=ids_to_delete
         )
@@ -1404,204 +1417,11 @@ class MemoryManager:
     # Context retrieval
     # ============================================================
 
-    def get_raw_context(
-        self,
-        query: str,
-        k: int = 20,
-        top_n: int = 8,
-        max_chars: int = 12000,
-        exclude_chat_id: str | None = None,
-        ctx = None
-    ):
-        """
-        Automatic long-term retrieval.
-
-        Routing:
-          1. RAGGate decides whether retrieval is appropriate.
-          2. Hybrid turn retrieval maximizes recall.
-          3. Jina reranks for precision.
-          4. Hybrid candidates remain as a safe fallback if reranking
-             fails or is overly aggressive.
-        """
-        t0 = time.perf_counter()
-
-        basic = self.rag_gate.evaluate_basic(query)
-
-        print(
-            f"[RAG GATE] route={basic.get('route', 'none')} "
-            f"reason={basic.get('reason', '')} "
-            f"memory={basic.get('memory', 0.0):.3f} "
-            f"social={basic.get('social', 0.0):.3f} "
-            f"followup={basic.get('followup', 0.0):.3f}"
-        )
-
-        empty = {
-            "history": [],
-            "profile_summary": self.get_profile_summary(
-                include_alternatives=False
-            ),
-        }
-
-        if not basic.get("use_rag", False):
-            return empty
-
-        if ctx is not None:
-            ctx.backend_stage = "Extracting relevant data from long-term memory"
-
-        candidates = self._hybrid_candidates(
-            query=query,
-            vector_limit=max(30, k),
-            lexical_limit=30,
-            fusion_limit=50,
-            exclude_chat_id=exclude_chat_id,
-        )
-
-        t1 = time.perf_counter()
-
-        print(
-            f"[TIMING] hybrid retrieval {t1 - t0:.3f}s "
-            f"({len(candidates)} candidates)"
-        )
-
-        if not candidates:
-            return empty
-
-        relevant_turns = []
-
-        try:
-            MAX_JINA_CANDIDATES = 50
-            MIN_RELEVANCE = 0.20
-            RELATIVE_THRESHOLD = 0.75
-
-            candidates = candidates[:MAX_JINA_CANDIDATES]
-
-            rerank_documents = []
-
-            for index, candidate in enumerate(candidates):
-                text = candidate["text"]
-
-                if len(text) <= 7000:
-                    excerpt = text
-                else:
-                    excerpt = (
-                        text[:3500]
-                        + "\n...[middle omitted for reranking]...\n"
-                        + text[-3500:]
-                    )
-
-                rerank_documents.append(
-                    f"[CANDIDATE {index}]\n{excerpt}"
-                )
-
-            reranker = self._get_reranker()
-
-            results = reranker.rerank(
-                query,
-                rerank_documents,
-                top_n=min(top_n, len(rerank_documents)),
-            )
-
-            if results:
-                top_score = float(
-                    results[0].get(
-                        "relevance_score",
-                        0.0,
-                    )
-                )
-
-                for result in results:
-                    score = float(
-                        result.get(
-                            "relevance_score",
-                            0.0,
-                        )
-                    )
-
-                    if score < MIN_RELEVANCE:
-                        continue
-
-                    if (
-                        top_score > 0.0
-                        and score < top_score * RELATIVE_THRESHOLD
-                    ):
-                        break
-
-                    text = result.get(
-                        "document",
-                        "",
-                    )
-
-                    try:
-                        index = int(
-                            text.split("\n", 1)[0]
-                            .removeprefix("[CANDIDATE ")
-                            .removesuffix("]")
-                        )
-
-                        relevant_turns.append(
-                            candidates[index]["text"]
-                        )
-
-                    except (
-                        ValueError,
-                        IndexError,
-                    ):
-                        continue
-
-                    if len(relevant_turns) >= top_n:
-                        break
-
-        except Exception as exc:
-            print(
-                f"{Fore.RED}"
-                f"Jina reranking failed: "
-                f"{type(exc).__name__}: {exc}"
-            )
-
-        # Reranking is a precision layer, not a hard database-existence
-        # gate. Preserve recall when Jina fails or rejects everything.
-        if not relevant_turns:
-            relevant_turns = [
-                candidate["text"]
-                for candidate in candidates[:top_n]
-            ]
-
-            print(
-                f"{Fore.YELLOW}"
-                "[RAG] Using hybrid candidates as reranker fallback "
-                f"({len(relevant_turns)} turns)"
-            )
-
-        t2 = time.perf_counter()
-
-        print(
-            f"[TIMING] reranking {t2 - t1:.3f}s "
-            f"selected={len(relevant_turns)}"
-        )
-
-        if not relevant_turns:
-            return empty
-
-        selected = []
-        current_chars = 0
-
-        for turn in relevant_turns:
-            remaining = max_chars - current_chars
-
-            if remaining <= 0:
-                break
-
-            clipped = turn[:remaining]
-
-            selected.append(clipped)
-            current_chars += len(clipped)
-
-        return {
-            "history": selected,
-            "profile_summary": self.get_profile_summary(
-                include_alternatives=False
-            ),
-        }
+    def get_raw_context(self, query, k=20, top_n=8, max_chars=12000,
+                        exclude_chat_id=None, ctx=None):
+        """Compatibility entry point for the unified layered controller."""
+        return self.retrieval.automatic(query, top_n=top_n, max_chars=max_chars,
+                                        exclude_chat_id=exclude_chat_id, ctx=ctx)
 
     def get_memory_candidates_detailed(
         self,

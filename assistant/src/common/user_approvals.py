@@ -20,8 +20,6 @@ TOOL_ACCESS = {
 
 
 def has_tool_access(ctx, kind):
-    if kind == "memory" and not getattr(ctx, "extended_rag", True):
-        return False
     return bool(ctx is not None and getattr(ctx, kind + "_access", False)
                 and not ctx.cancel_event.is_set())
 
@@ -29,8 +27,6 @@ def has_tool_access(ctx, kind):
 def access_state(ctx, kind):
     """Live authorization, independent of whether a schema is advertised."""
     if ctx is None or ctx.cancel_event.is_set():
-        return "disabled"
-    if kind == "memory" and not getattr(ctx, "extended_rag", True):
         return "disabled"
     return "granted" if has_tool_access(ctx, kind) else "approval_required"
 
@@ -174,8 +170,6 @@ ASK_MEMORY_SCHEMA = access_schema("memory")
 def ask_tool_access(ctx, kind, reason):
     if kind not in TOOL_ACCESS or not isinstance(reason, str) or not reason.strip() or len(reason) > 1000:
         return {"error": "invalid_arguments", "message": "Provide a reason of 1–1000 characters."}
-    if kind == "memory" and not getattr(ctx, "extended_rag", True):
-        return {"status": "disabled", "message": "Extended RAG is disabled in Run settings."}
     if has_tool_access(ctx, kind):
         return {"status": "approved", "scope": "current_turn"}
     status = approvals.request(ctx, kind, {"reason": reason, "scope": "current_turn"})

@@ -44,7 +44,7 @@ class Tests(unittest.TestCase):
             finalize_lock=threading.RLock(), memory=SimpleNamespace(
                 history=self.history, update_turn_metadata=Mock()),
             make_chat_summary=Mock(return_value={"title": "Final label", "snippet": "Summary"}),
-            auto_update_profile=Mock(), llm=SimpleNamespace(resources=self.resources))
+            auto_update_profile=Mock(), finalize_knowledge=Mock(), llm=SimpleNamespace(resources=self.resources))
         self.extract = lambda turns: turns
         self.transcript = lambda turns: str(turns)
 
@@ -81,6 +81,20 @@ class Tests(unittest.TestCase):
         finalize_saved_chat(self.assistant, "1", self.extract, self.transcript)
         self.assertEqual(self.history.rows["1"][1]["notSaved"], 0)
 
+    def test_graph_failure_does_not_repeat_completed_metadata_phases(self):
+        self.add_chat("1", "2026-12-20")
+        self.assistant.finalize_knowledge.side_effect = RuntimeError("graph failed")
+        with self.assertLogs(level="ERROR"):
+            self.assertEqual(process_pending_chats(self.assistant, self.extract, self.transcript), ["1"])
+        self.assertEqual(self.history.rows["1"][1]["notSaved"], 1)
+        self.assertEqual(json.loads(self.history.rows["1"][1]["pending_profile_inputs"]), [])
+        self.assistant.finalize_knowledge.side_effect = None
+        finalize_saved_chat(self.assistant, "1", self.extract, self.transcript)
+        self.assertEqual(self.history.rows["1"][1]["notSaved"], 0)
+        self.assistant.make_chat_summary.assert_called_once()
+        self.assistant.auto_update_profile.assert_called_once()
+        self.assertEqual(self.assistant.finalize_knowledge.call_count, 2)
+
     def test_checkpoint_is_durable_and_preserves_pending_inputs(self):
         assistant = self.assistant
         assistant.memory.add_history = self.history.add_history
@@ -114,14 +128,16 @@ class Tests(unittest.TestCase):
         self.assertEqual(save()[0]["chat_id"], key)
         self.assertEqual(self.history.rows[key][1]["notSaved"], 0)
 
-    def test_rag_master_switch(self):
-        ctx = SimpleNamespace(extended_rag=False, memory_access=True, cancel_event=threading.Event())
-        tools = [{"function": {"name": name}} for name in ("memory_call", "ask_memory_access", "write_notebook")]
-        self.assertFalse(has_tool_access(ctx, "memory"))
-        self.assertEqual([t["function"]["name"] for t in filter_desktop_tools(tools, ctx)], ["write_notebook"])
-        self.assertEqual(ask_tool_access(ctx, "memory", "find old conversation")["status"], "disabled")
-        ctx.extended_rag = True
-        self.assertTrue(has_tool_access(ctx, "memory"))
+    def test_rag_switch_independent_of_explicit_tool(self):
+        from memory.preparation import recall_skip_reason
+        for auto in (False, True):
+            for explicit in (False, True):
+                ctx = SimpleNamespace(extended_rag=auto, memory_access=explicit, cancel_event=threading.Event())
+                tools = [{"function": {"name": name}} for name in ("memory_call", "ask_memory_access", "write_notebook")]
+                self.assertEqual(recall_skip_reason(ctx), None if auto else "extended_rag_disabled")
+                self.assertEqual(has_tool_access(ctx, "memory"), explicit)
+                self.assertEqual([t["function"]["name"] for t in filter_desktop_tools(tools, ctx)],
+                                 ["memory_call" if explicit else "ask_memory_access", "write_notebook"])
 
 
 if __name__ == "__main__":

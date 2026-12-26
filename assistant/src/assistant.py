@@ -1594,239 +1594,33 @@ class Controller:
             ensure_ascii=False,
         )
     
-    def memory_call(
-        self,
-        request: str,
-        max_memory_tokens: int = 10000
-    ) -> str:
-        """
-        Explicit long-term memory retrieval.
-
-        Pipeline:
-            hybrid Chroma + FTS recall
-                -> Observer relevance filtering
-                -> bounded structured result
-
-        Observer is a relevance layer, not a database-existence gate.
-        """
-
+    def memory_call(self, request: str, max_memory_tokens: int = 10000) -> str:
+        """Explicit recall uses the same layered CPU retrieval controller."""
         ctx = _execution_context.get()
         if not has_tool_access(ctx, "memory"):
             return json.dumps({"error": "memory_access_required"})
-
-
+        if not isinstance(request, str) or not request.strip():
+            return json.dumps({"error": "Empty memory request."})
         if ctx and ctx.cancel_event.is_set():
-            return json.dumps({
-                "error": "Request cancelled."
-            })
-
+            return json.dumps({"error": "Request cancelled."})
         if self.memmgr is None:
-            return json.dumps({
-                "error": "Memory system is unavailable."
-            })
+            return json.dumps({"error": "Memory system is unavailable"})
+        return json.dumps(self.memmgr.retrieval.explicit(
+            request, max_memory_tokens=max_memory_tokens,
+            ctx=ctx, exclude_chat_id=None), ensure_ascii=False)
 
-        request = (request or "").strip()
-
-        if not request:
-            return json.dumps({
-                "error": "Empty memory request."
-            })
-
-        print(
-            f"{Fore.MAGENTA}"
-            f"[MEMORY TOOL] request: {request}"
-        )
-
-        # ========================================================
-        # 1. Hybrid candidate generation
-        # ========================================================
-
-        candidates = self.memmgr.get_memory_candidates_detailed(
-            query=request,
-            conversation_limit=5,
-            turns_per_conversation=6,
-            exclude_chat_id=None,
-        )
-
-        if not candidates:
-            return json.dumps(
-                {
-                    "query": request,
-                    "found": False,
-                    "message": (
-                        "No historical memory candidates were found."
-                    ),
-                },
-                ensure_ascii=False,
-            )
-
-        # ========================================================
-        # 2. Observer semantic filtering
-        # ========================================================
-
-        candidate_text = "\n\n".join(
-            (
-                f"[MEMORY {index}]\n"
-                f"chat_id={candidate.get('chat_id', '')}\n"
-                f"turn_index={candidate.get('turn_index', '')}\n"
-                f"title={candidate.get('title', '')}\n"
-                f"timestamp={candidate.get('timestamp', '')}\n"
-                f"text={candidate.get('text', '')}"
-            )
-            for index, candidate in enumerate(candidates)
-        )
-
-        observer_prompt = (
-            f"Memory request:\n{request}\n\nCandidate memories:\n{candidate_text}"
-        )
-
-        raw_selection = self._callObserver_sync(
-            prompt=observer_prompt,
-            ctx=ctx,
-            system_prompt=model_prompts.SELECT_MEMORY,
-        )
-        print(f"{Fore.LIGHTRED_EX}[DEBUG]Raw selection: {raw_selection}")
-        if ctx and ctx.cancel_event.is_set():
-            return json.dumps({
-                "error": "Request cancelled."
-            })
-
-        # ========================================================
-        # 3. Parse Observer selection
-        # ========================================================
-
-        selected_indices = []
-
-        try:
-            cleaned = (raw_selection or "").strip()
-
-            start = cleaned.find("{")
-            end = cleaned.rfind("}")
-
-            if start != -1 and end != -1 and end > start:
-                cleaned = cleaned[start:end + 1]
-
-            selection = json.loads(cleaned)
-
-            selected_indices = selection.get(
-                "selected",
-                [],
-            )
-
-            if not isinstance(
-                selected_indices,
-                list,
-            ):
-                raise ValueError(
-                    "'selected' must be a list"
-                )
-
-        except Exception as exc:
-            print(
-                f"{Fore.YELLOW}"
-                f"[MEMORY TOOL] Observer returned invalid "
-                f"selection: {exc}"
-            )
-
-            # Retrieval already succeeded. Do not turn an Observer
-            # formatting failure into "no memories exist".
-            selected_indices = []
-
-        # ========================================================
-        # 4. Validate indices
-        # ========================================================
-
-        selected = []
-
-        for index in selected_indices:
-            if not isinstance(index, int):
-                continue
-
-            if index < 0 or index >= len(candidates):
-                continue
-
-            selected.append(candidates[index])
-
-            if len(selected) >= 8:
-                break
-
-        selection_mode = "observer"
-
-        # Observer selecting nothing is not equivalent to retrieval
-        # finding nothing. Return a small fallback set.
-        if not selected:
-            selected = candidates[:3]
-            selection_mode = "retrieval_fallback"
-
-        if not selected:
-            return json.dumps(
-                {
-                    "query": request,
-                    "found": False,
-                    "message": (
-                        "No historical memory candidates were found."
-                    ),
-                },
-                ensure_ascii=False,
-            )
-
-        # ========================================================
-        # 5. Final context budget
-        # ========================================================
-
-
-        output = []
-        total_tokens = 0
-        truncated = False
-
-        for candidate in selected:
-            remaining_tokens = max_memory_tokens - total_tokens
-
-            if remaining_tokens <= 0:
-                truncated = True
-                break
-
-            text = str(candidate.get("text") or "")
-            text_tokens = estimate_tokens(text)
-
-            was_clipped = False
-
-            if text_tokens <= remaining_tokens:
-                clipped = text
-            else:
-                ratio = remaining_tokens / max(text_tokens, 1)
-                clipped = text[:max(1, int(len(text) * ratio))]
-                was_clipped = True
-                truncated = True
-
-            used_tokens = estimate_tokens(clipped)
-            total_tokens += used_tokens
-
-            output.append({
-                "chat_id": candidate.get("chat_id", ""),
-                "turn_index": candidate.get("turn_index"),
-                "title": candidate.get("title", ""),
-                "timestamp": candidate.get("timestamp", ""),
-                "text": clipped,
-                "truncated": was_clipped,
-            })
-
-            # The clipped candidate consumed the remaining budget,
-            # so nothing useful can be added after it.
-            if was_clipped:
-                break
-
-        return json.dumps(
-            {
-                "query": request,
-                "found": bool(output),
-                "selection_mode": selection_mode,
-                "memories": output,
-                "estimated_tokens": total_tokens,
-                "truncated": truncated,
-            },
-            ensure_ascii=False,
-        )   
+    def graph_observer_completion(self, messages, tools):
+        """Dedicated finalization toolkit, never exposed to main or workers."""
+        with self.resources.lock:
+            self.resources.acquire("observer")
+            payload = {"model": self.support_model, "messages": messages,
+                       "tools": tools, "tool_choice": "auto", "temperature": 0.0,
+                       "max_tokens": 4096, "stream": False, "cache_prompt": True,
+                       "chat_template_kwargs": {"enable_thinking": False}}
+            with requests.post(self.chat_endpoint, json=self.router.payload(payload),
+                               timeout=self.request_timeout) as response:
+                response.raise_for_status()
+                return response.json()["choices"][0]["message"]
 
     def ask_web_access(self, reason):
         return ask_tool_access(_execution_context.get(), "web", reason)

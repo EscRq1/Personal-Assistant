@@ -59,7 +59,7 @@ class StageDispatchTests(unittest.TestCase):
         self.assertIn("changed_fields=tools", lines[2])
         self.assertNotIn("private", output.getvalue())
 
-    def test_permission_grant_revocation_and_disabled_memory_keep_catalog(self):
+    def test_permission_grant_revocation_and_independent_memory_keep_catalog(self):
         async def run():
             controller = Controller.__new__(Controller)
             controller.desktop = MagicMock(enabled=False)
@@ -80,9 +80,9 @@ class StageDispatchTests(unittest.TestCase):
                 ("ask_web_access",),  # Already granted, no duplicate approval.
                 ("web_call",),
                 ("web_call",),  # Revoke while streaming this call.
-                ("ask_memory_access",),  # Extended RAG disabled.
+                ("memory_call",),  # Explicit tool still needs approval with automatic RAG off.
                 ("memory_call",),
-                ("ask_memory_access",),  # Re-enable extended RAG.
+                ("ask_memory_access",),  # Explicit approval independent of automatic RAG.
                 ("memory_call",),
                 ("ask_desktop_access",),
                 ("desktop_observe",),
@@ -98,8 +98,6 @@ class StageDispatchTests(unittest.TestCase):
                 if round_no == 6:
                     ctx.web_access = False
                     ctx.extended_rag = False
-                if round_no == 9:
-                    ctx.extended_rag = True
                 if round_no == 13:
                     ctx.desktop_access = False
                 for i, name in enumerate(actions[round_no-1]):
@@ -145,7 +143,7 @@ class StageDispatchTests(unittest.TestCase):
             self.assertEqual(state(payloads[0])["web"]["state"], "approval_required")
             self.assertEqual(state(payloads[3])["web"]["state"], "granted")
             self.assertEqual(state(payloads[6])["web"]["state"], "approval_required")
-            self.assertEqual(state(payloads[6])["memory"]["state"], "disabled")
+            self.assertEqual(state(payloads[6])["memory"]["state"], "approval_required")
             self.assertEqual(state(payloads[9])["memory"]["state"], "granted")
             self.assertEqual(state(payloads[11])["desktop"]["state"], "granted")
             self.assertEqual(state(payloads[13])["desktop"]["state"], "approval_required")
@@ -510,9 +508,15 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(pid != router.process.pid, name == "strata")
                 self.assertTrue(resources._is_loaded("observer"))
                 self.assertFalse(resources._is_loaded("assistant"))
-                with patch.object(resources, "_create_jina", return_value="jina"):
-                    self.assertEqual(resources.acquire("jina"), "jina")
-                    self.assertFalse(resources._is_loaded("observer"))
+                from resources.background_model_manager import BackgroundModelManager
+                model = Mock()
+                model.rerank.return_value = []
+                cpu = BackgroundModelManager(factory=lambda **kwargs: model)
+                cpu.rerank("q", ["doc"])
+                self.assertTrue(resources._is_loaded("observer"))
+                cpu.close()
+                with self.assertRaises(ValueError):
+                    resources.acquire("jina")
                 router.terminate()
                 self.assertIsNone(router.process_group_id)
 

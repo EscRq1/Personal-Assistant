@@ -73,9 +73,9 @@ class PromptContracts(unittest.TestCase):
                 for name in actual:
                     self.assertEqual(tool_access_error(ctx, name) is None, allowed)
         ctx.extended_rag = False
-        self.assertEqual(permission_snapshot(TOOLS, ctx)["memory"], {"state": "disabled", "allowed": []})
+        self.assertEqual(permission_snapshot(TOOLS, ctx)["memory"], {"state": "granted", "allowed": ["memory_call"]})
         self.assertIsNotNone(tool_access_error(ctx, "ask_memory_access"))
-        self.assertIsNotNone(tool_access_error(ctx, "memory_call"))
+        self.assertIsNone(tool_access_error(ctx, "memory_call"))
         ctx.cancel_event.set()
         self.assertTrue(all(item["state"] == "disabled" for item in permission_snapshot(TOOLS, ctx).values()))
 
