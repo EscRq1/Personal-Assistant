@@ -788,7 +788,7 @@ class Controller:
                       f"task_declared={control.task_declared}")
             transition = control.enforce_stage_limit()
             if transition:
-                messages.append({"role": "user", "content": "Backend forced stage advancement: " + json.dumps(transition, ensure_ascii=False)})
+                messages.append({"role": "user", "content": "Backend execution state update: " + json.dumps(transition, ensure_ascii=False)})
             if control.task_status in {"completed", "partial", "cancelled", "paused"}:
                 if ctx.swarm is not None:
                     result = await close_swarm(ctx)
@@ -1170,7 +1170,9 @@ class Controller:
                 if control.active_stage() and not final_only:
                     control.reject_stage_attempt("Model returned no task action")
                     iteration += 1
-                    messages.append({"role": "user", "content": "Task still active. Continue current stage or call marked_current_stage_done/stop_task. Do not output final answer yet."})
+                    messages.append({"role": "user", "content": (
+                        control.stage_notice() if control.pending_recovery() or control.completion_window() is not None else
+                        "Task still active. Continue current stage or call marked_current_stage_done/stop_task. Do not output final answer yet.")})
                     continue
                 if ctx.swarm is not None:
                     if content_parts:

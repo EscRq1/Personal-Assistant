@@ -63,7 +63,9 @@ flowchart TD
     W --> I
     S -->|20 points| P2[Require begin_task; apply late penalty if warned]
     P2 --> I
-    S -->|Stage limit reached| A[Checkpoint forced_partial and advance]
+    S -->|Stage limit reached| CV[Completion validation: no ordinary tools]
+    CV -->|Valid completion| B
+    CV -->|Explicit partial or validation exhausted| A[Checkpoint forced_partial and advance]
     D -->|marked_current_stage_done| B[Checkpoint done and advance]
     A --> C
     B --> C
@@ -131,13 +133,36 @@ allowed; subsequent stages have at most three ancillary inspection calls. Detect
 semantics. Repair work can occur in the current implementation or verification stage,
 within its original quota. Backward stage transitions and quota resets are not supported.
 
-The backend warns when five calls remain (or four for a five-call stage) and as they
-decrease. After the last admitted call's observation, the stage is automatically flagged
-`forced_partial`, checkpointed and advanced. Five rejected/non-progressing rounds also
-force advancement. An explicit `marked_current_stage_done` before exhaustion advances
-with status `done`. Forced advancement never means success. If any stage was forced,
-final task status is partial. Successful final advancement closes the task without asking
-permission; it is deliberately distinct from cancellation.
+For sequential tasks, the backend warns when five calls remain (or four for a five-call stage) and as they
+decrease. At exact exhaustion, both sequential stages and DAG node attempts enter
+**completion validation**, not automatic partial completion. The advertised toolkit
+and tool choice remain static for the turn; dispatcher admission allows only
+`marked_current_stage_done`, `marked_current_stage_partial`, pause and approved cancellation.
+No further ordinary calls, retries or inspection allowance are granted in this window.
+
+The backend reports the eligible observed evidence IDs, whether the latest
+admitted receipt succeeded, and the remaining submission attempts. Three rejected
+or non-progressing completion rounds are allowed; repeatedly checking the state
+does not consume attempts. Failed submissions consume no execution budget.
+If the model explicitly reports partial, or all three validation submissions fail,
+a sequential stage advances as `forced_partial`; a DAG node follows its
+importance-based partial recovery policy (retry/decomposition choices if available).
+Five rejected/non-progressing rounds during ordinary execution still trigger the
+existing forced recovery policy. The validation window and admitted evidence
+receipts are persisted and restored without refilling budgets or attempts.
+
+A done report for work with admitted calls must cite successful receipts belonging
+to the current stage or DAG attempt. The backend rejects missing, fabricated,
+cross-stage/attempt, failed, cancelled, denied or rejected evidence, and requires
+the latest admitted execution to have a successful receipt. Retry attempts cannot
+reuse old-attempt evidence. No-tool stages can be marked done as
+`no_execution_evidence` (for example when no additional work was needed), not as
+verified execution. Successful receipt validation is recorded as
+`receipts_verified`; it does not prove semantic correctness. The existing optional
+task-level acceptance checks still verify concrete file/command criteria at final
+completion. Forced advancement never means success; if any stage was forced,
+final task status is partial. Successful final advancement closes the task without
+asking permission; it is deliberately distinct from cancellation.
 
 #### DAG budget pools
 
@@ -163,13 +188,52 @@ per DAG remain allowed. Retry attempts do not consume the stage's ordinary quota
 so an otherwise exhausted stage can still recover its current node without
 starving its siblings. Non-exploration retries may perform up to three ancillary
 inspection calls per attempt, separately from ordinary stage inspection quotas.
-When retry capacity is exhausted, the existing importance/dependency recovery
-policy applies; high-importance partial predecessors are not implicitly approved.
+The two protected recovery pools provide up to 45 calls in total, not a
+fungible 45-call retry allowance. A decomposition is available once even after
+the 25-call retry reserve is exhausted.
+
+#### Model-selected mandatory DAG recovery
+
+Low-importance partial nodes may still advance under the existing dependency
+policy. Exhausted medium/high-importance nodes enter mandatory recovery and
+block further ordinary execution; the backend does not automatically choose
+between retry and decomposition. The model receives the available options and
+their effective allowances in the stage notice and `dag_recovery` task state:
+
+- `retry_node(node_id, stage_id?, summary?)`: continue the same node from its
+  checkpoint, with the normal reduced allowance. The two-retry limit still applies.
+- `decompose_node(node_id, children, stage_id?, summary?)`: spend the one
+  decomposition opportunity on 2–3 children. Each child inherits the parent's
+  prerequisites and at least its importance; parent requirements are preserved
+  collectively. All former successors wait for the children, including successors
+  in the same ordinary stage. The recovery substage runs immediately, then the
+  suspended ordinary stage resumes with its original counters and allocations.
+
+If only one option remains the backend admits only that option (and pause or
+approved cancellation). If neither remains, it pauses rather than falsely
+advancing an unresolved important node. A recovery substage cannot be decomposed
+again. Recovery choices, topology, stage counters and retry/decomposition usage
+are persistent; a user resuming an invalid recovery attempt can choose again
+without any quota reset.
+
+The public DAG schema requires an explicit `predecessors` list on every node,
+including empty lists for roots. Accepted edges are exposed in `dag.edges`
+and the task log; an edgeless multi-node graph is flagged rather than having
+dependencies invented by the backend. Recovery control arguments report exact
+missing and unknown keys; optional stage metadata is validated against the
+active stage.
 
 The task state exposes aggregate usage, `retry_budget`, `retry_used`,
 `retry_remaining`, `stage_retry_used`, and each node's cumulative retry usage.
-Controller stages retain ordinary `calls` and track `retry_calls` separately;
-logs and backend notices identify the active pool. Failed admitted calls are
+Controller stages project `calls` from the DAG's `stage_used` ledger
+(initial ordinary or decomposition attempts only) and `retry_calls` from
+`stage_retry_used` (retry attempts only). They do not maintain a second mutable
+budget ledger. In particular, retries of decomposition children consume only
+the retry reserve, not the decomposition allowance. `stage_specs` contains
+detached planning metadata and no execution counters. Checkpoint restoration
+rebuilds controller counters from the verified DAG ledger and rejects per-stage
+ledger totals inconsistent with node receipts. Logs and backend notices identify
+the active pool and show its remaining allowance. Failed admitted calls are
 charged, and checkpoint/resume preserves both pools without refilling them.
 Existing checkpoints without a retry reserve retain their old shared-budget
 semantics and original aggregate ceiling; start a new DAG to use the new pools.

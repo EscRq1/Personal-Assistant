@@ -112,14 +112,12 @@ def node_budget(flags, complexity="medium", importance="medium", *, stage_budget
 
 
 def partial_result_policy(importance, *, decompositions=0):
-    """Low advances, medium retries, high decomposes or retries."""
+    """Low may advance; medium/high require recovery, not a forced strategy."""
     if importance not in IMPORTANCE_WEIGHT:
         raise ValueError("Invalid node importance")
     if importance == "low":
         return "advance"
-    if importance == "medium":
-        return "retry"
-    return "decompose" if not decompositions else "retry"
+    return "recover"
 
 
 def default_stage_budgets():
@@ -271,6 +269,7 @@ class DAGPlan:
     retry_budget: int | None = None
 
     def __post_init__(self):
+        self.set_stage_specs(self.stage_specs)
         if type(self.global_tool_budget) is not int or not 1 <= self.global_tool_budget <= DAG_GLOBAL_TOOL_BUDGET:
             raise ValueError(f"global_tool_budget must be between 1 and {DAG_GLOBAL_TOOL_BUDGET}")
         if self.routing_points != ROUTING_POINTS:
@@ -311,19 +310,35 @@ class DAGPlan:
             raise ValueError("Invalid persisted DAG tool usage")
         if sum(n.result.get("used_tools", 0) for n in self.nodes) != self.used_tools:
             raise ValueError("Persisted node and global tool usage do not match")
-        if not self.stage_used:
-            self.stage_used = {stage: 0 for stage in self._stages()}
-            for node in self.nodes:
-                self.stage_used[node.stage] = self.stage_used.get(node.stage, 0) + node.result.get("used_tools", 0) - node.result.get("retry_used", 0)
-        if any(type(value) is not int or value < 0 for value in self.stage_used.values()):
-            raise ValueError("Invalid persisted stage tool usage")
+        # Node receipts determine the ordinary/decomposition usage of each
+        # stage. Verify the persisted ledger by stage, not merely in aggregate.
+        expected = {stage: 0 for stage in self._stages()}
         for node in self.nodes:
             total = node.result.get("used_tools", 0)
             retry = node.result.get("retry_used", 0)
-            if type(retry) is not int or not 0 <= retry <= total:
-                raise ValueError("Invalid persisted node retry usage")
+            if type(total) is not int or total < 0 or type(retry) is not int or not 0 <= retry <= total:
+                raise ValueError("Invalid persisted node tool usage")
+            expected[node.stage] += total - retry
+        if self.stage_used:
+            if any(type(value) is not int or value < 0 for value in self.stage_used.values()):
+                raise ValueError("Invalid persisted stage tool usage")
+            if any(value != expected.get(stage, 0) for stage, value in self.stage_used.items()) or any(
+                    value != self.stage_used.get(stage, 0) for stage, value in expected.items()):
+                raise ValueError("Persisted DAG stage usage does not match node receipts")
+        self.stage_used = expected
         if self.retry_used > self.retry_budget or sum(self.stage_used.values()) + self.retry_used != self.used_tools:
             raise ValueError("Persisted DAG budget pools do not match total usage")
+
+    def set_stage_specs(self, specs):
+        """Detached planning metadata, never a second runtime counter source."""
+        fields = ("id", "title", "phase", "priority", "budget", "parent_stage")
+        self.stage_specs = [{key: spec[key] for key in fields if key in spec}
+                            for spec in specs]
+
+    def stage_usage(self, stage):
+        """Authoritative initial-attempt and retry charges for this stage."""
+        return (self.stage_used.get(stage, 0),
+                sum(n.result.get("retry_used", 0) for n in self.nodes if n.stage == stage))
 
     def _normalize_edges(self):
         by_id = {node.id: node for node in self.nodes}
@@ -337,6 +352,12 @@ class DAGPlan:
 
     def _stages(self):
         return tuple(self.stage_order) if self.stage_order else STAGES
+
+    def _logical_stage(self, node):
+        # Decomposition is a recovery substage of its parent, not a later
+        # ordinary stage. A child can therefore depend on completed siblings
+        # and can be a prerequisite of a remaining sibling in that stage.
+        return self.node(node.parent_id).stage if node.stage == DECOMPOSITION_STAGE and node.parent_id else node.stage
 
     def validate(self):
         stages = self._stages()
@@ -362,7 +383,7 @@ class DAGPlan:
                     if ident == node.id:
                         raise ValueError(f"{node.id} cannot reference itself")
             for predecessor in node.predecessors:
-                if stages.index(by_id[predecessor].stage) > stages.index(node.stage):
+                if stages.index(self._logical_stage(by_id[predecessor])) > stages.index(self._logical_stage(node)):
                     raise ValueError("Dependency cannot point backwards across stages")
                 if node.id not in by_id[predecessor].successors:
                     raise ValueError(f"Edge {predecessor}->{node.id} must be present in both directions")
@@ -415,13 +436,22 @@ class DAGPlan:
         raise KeyError(ident)
 
     def ready(self, allow_partial=False):
+        # An unresolved mandatory recovery must not be bypassed by scheduling
+        # an independent sibling or a later ordinary stage.
+        if any(n.status in {"partial", "failed", "blocked"} and n.importance != "low"
+               for n in self.nodes):
+            return []
         unfinished = [n for n in self.nodes if n.status in {"pending", "running"}]
         if not unfinished:
             return []
         stages = self._stages()
-        stage = min(stages.index(n.stage) for n in unfinished)
-        return [node for node in unfinished if node.status == "pending" and
-                stages.index(node.stage) == stage and
+        stage = min(stages.index(self._logical_stage(n)) for n in unfinished)
+        in_stage = [n for n in unfinished if stages.index(self._logical_stage(n)) == stage]
+        if any(n.stage == DECOMPOSITION_STAGE for n in in_stage):
+            in_stage = [n for n in in_stage if n.stage == DECOMPOSITION_STAGE]
+        # Retry the chosen mandatory recovery node before other ready siblings.
+        in_stage.sort(key=lambda n: not bool(n.retries))
+        return [node for node in in_stage if node.status == "pending" and
                 all(self.node(p).status in {"completed", "decomposed"} or
                     (allow_partial and p not in node.dependencies and self.node(p).status == "partial"
                      and self.node(p).importance == "low"
@@ -510,6 +540,27 @@ class DAGPlan:
             node.result["attempt_reads"] = attempt_reads
         return node
 
+    def retry_allowance(self, node_id, *, refactor=False, reduce_budget=True):
+        node = self.node(node_id)
+        if node.retries >= MAX_RETRIES:
+            return 0
+        reduction = 2 if reduce_budget and not refactor else 0
+        stage_available = max(0, self._stage_budget(node.stage) - self.stage_used.get(node.stage, 0))
+        pool_available = self.retry_remaining() if self.retry_budget else stage_available
+        return max(0, min(node.tool_budget - reduction, pool_available, self.remaining()))
+
+    def recovery_options(self, node_id):
+        node = self.node(node_id)
+        if node.status not in {"partial", "failed", "blocked"}:
+            return {}
+        options = {}
+        allowance = self.retry_allowance(node_id)
+        if allowance:
+            options["retry"] = allowance
+        if not self.decomposition_used and node.stage != DECOMPOSITION_STAGE and self.remaining() >= 2:
+            options["decompose"] = min(DECOMPOSITION_TOOL_BUDGET, self.remaining())
+        return options
+
     def retry(self, node_id, *, refactor=False, reduce_budget=True):
         """Continue from a checkpoint with the same or a smaller allowance."""
         node = self.node(node_id)
@@ -518,12 +569,7 @@ class DAGPlan:
         if node.retries >= MAX_RETRIES:
             raise ValueError("Retry limit reached")
         used = node.result.get("used_tools", 0)
-        previous = max(1, node.tool_budget)
-        reduction = 2 if reduce_budget and not refactor else 0
-        stage_available = max(0, self._stage_budget(node.stage) - self.stage_used.get(node.stage, 0))
-        global_available = self.global_tool_budget - self.used_tools
-        pool_available = self.retry_remaining() if self.retry_budget else stage_available
-        allowance = min(previous - reduction, pool_available, global_available)
+        allowance = self.retry_allowance(node_id, refactor=refactor, reduce_budget=reduce_budget)
         if allowance < 1:
             raise ValueError("Insufficient budget for retry")
         node.checkpoint = dict(node.result)
@@ -538,37 +584,32 @@ class DAGPlan:
         node.result.pop("decision", None)
         node.result.pop("partial_advanced", None)
         node.result.pop("completion_grace", None)
+        node.result.pop("completion_validation_open", None)
+        node.result.pop("completion_rejections", None)
         self.revision += 1
         return node
 
     def recover_partial(self, node_id, *, children=None):
-        """Apply importance-based advance/retry/decompose policy."""
+        """Enforce recovery; strategy selection belongs to the model."""
         node = self.node(node_id)
         if node.status not in {"partial", "failed", "blocked"}:
             raise ValueError("Node is not unfinished")
-        policy = partial_result_policy(node.importance, decompositions=int(self.decomposition_used))
-        if policy == "advance" and node.status == "partial":
+        if node.importance == "low" and node.status == "partial":
             node.result["partial_advanced"] = True
             node.result["decision"] = "advance"
             self.revision += 1
             return {"decision": "advance", "node": node.to_dict(),
                     "ready": [n.id for n in self.ready(allow_partial=True)]}
-        if policy == "decompose" and children is None:
-            node.result["decision"] = "decompose"
-            self.revision += 1
-            return {"decision": "decompose", "node": node.to_dict(), "ready": []}
-        if policy == "decompose" and children is not None:
+        options = self.recovery_options(node_id)
+        if children is not None:
+            if "decompose" not in options:
+                raise ValueError("Decomposition is unavailable")
             return {"decision": "decompose", "children": [n.to_dict() for n in self.decompose(node_id, children)]}
-        try:
-            retried = self.retry(node_id)
-        except ValueError:
-            decision = "decompose" if not self.decomposition_used and node.importance != "low" else "hold"
-            node.result["decision"] = decision
-            node.result.pop("partial_advanced", None)
-            self.revision += 1
-            return {"decision": decision, "node": node.to_dict(),
-                    "ready": [], "reason": "retry budget exhausted"}
-        return {"decision": "retry", "node": retried.to_dict(), "ready": [n.id for n in self.ready()]}
+        decision = "recover" if options else "hold"
+        node.result["decision"] = decision
+        node.result.pop("partial_advanced", None)
+        self.revision += 1
+        return {"decision": decision, "options": options, "node": node.to_dict(), "ready": []}
 
     def decompose(self, node_id, children):
         """Perform the DAG's only decomposition in a dedicated 20-call stage."""
@@ -583,15 +624,6 @@ class DAGPlan:
         by_id = {node.id: node for node in working}
         parent = by_id[node_id]
         old_successors = list(parent.successors)
-        for successor in old_successors:
-            succ = by_id[successor]
-            succ.predecessors = [p for p in succ.predecessors if p != node_id]
-            if node_id in succ.dependencies:
-                succ.dependencies.remove(node_id)
-                succ.dependencies.extend(raw["id"] for raw in children)
-        parent.successors = []
-        parent.status = "decomposed"
-        parent.decompositions += 1
         new_nodes = []
         for raw in children:
             if not isinstance(raw, dict) or set(raw) - {"id", "stage", "task", "flags", "complexity", "importance", "requirements", "predecessors", "successors"}:
@@ -601,33 +633,39 @@ class DAGPlan:
                 item["importance"] = parent.importance
             item["parent_id"] = node_id
             item["stage"] = DECOMPOSITION_STAGE
-            item["predecessors"] = []
+            item["predecessors"] = list(parent.predecessors)
             item["successors"] = []
-            item["dependencies"] = []
+            item["dependencies"] = list(parent.dependencies)
             child = DAGNode.from_dict(item)
             if child.id in by_id or any(child.id == n.id for n in new_nodes):
                 raise ValueError(f"Duplicate child node ID: {child.id}")
             new_nodes.append(child)
             by_id[child.id] = child
+        # Preserve the parent's requirements collectively across its children.
+        covered = {req for child in new_nodes for req in child.requirements}
+        new_nodes[0].requirements.extend(req for req in parent.requirements if req not in covered)
+        parent.status = "decomposed"
+        parent.decompositions += 1
+        parent.result["decision"] = "decompose"
+        parent.successors = []
         for successor in old_successors:
             succ = by_id[successor]
+            succ.predecessors = [p for p in succ.predecessors if p != node_id]
+            if node_id in succ.dependencies:
+                succ.dependencies.remove(node_id)
+                succ.dependencies.extend(child.id for child in new_nodes)
             for child in new_nodes:
                 if child.id not in succ.predecessors:
                     succ.predecessors.append(child.id)
                 if successor not in child.successors:
                     child.successors.append(successor)
-        # The parent is terminal provenance, not a dependency of the new stage.
-        parent.predecessors = []
-        parent.successors = []
-        for node in working:
-            if node is not parent:
-                node.predecessors = [p for p in node.predecessors if p != parent.id]
-                node.successors = [x for x in node.successors if x != parent.id]
+        # Keep incoming edges to the terminal provenance parent; children also
+        # inherit them. DAGPlan._normalize_edges supplies reverse edges.
         old_budgets = dict(self.stage_budgets)
         old_budgets[DECOMPOSITION_STAGE] = DECOMPOSITION_TOOL_BUDGET
         order = list(self._stages())
         if DECOMPOSITION_STAGE not in order:
-            order.insert(order.index(parent.stage) + 1, DECOMPOSITION_STAGE)
+            order.insert(order.index(parent.stage), DECOMPOSITION_STAGE)
         specs = copy.deepcopy(self.stage_specs)
         specs.append({"id": DECOMPOSITION_STAGE, "title": "Decomposition",
                       "phase": PHASE_FOR_STAGE.get(parent.stage, "implement"), "priority": 0,
@@ -669,10 +707,10 @@ class DAGPlan:
                 "remaining_tools": self.remaining(), "routing_points": self.routing_points,
                 "retry_budget": self.retry_budget, "retry_used": self.retry_used,
                 "retry_remaining": self.retry_remaining(),
-                "stage_retry_used": {stage: sum(n.result.get("retry_used", 0) for n in self.nodes if n.stage == stage)
-                                     for stage in self._stages()},
+                "stage_retry_used": {stage: self.stage_usage(stage)[1] for stage in self._stages()},
                 "max_nodes_per_stage": MAX_NODES_PER_STAGE,
-                "nodes": [n.to_dict() for n in self.nodes], "revision": self.revision}
+                "nodes": [n.to_dict() for n in self.nodes], "revision": self.revision,
+                "edges": [{"from": p, "to": n.id} for n in self.nodes for p in n.predecessors]}
 
     @classmethod
     def from_dict(cls, raw):
@@ -681,7 +719,7 @@ class DAGPlan:
         allowed = {"nodes", "global_tool_budget", "used_tools", "revision", "routing_points",
                    "stages", "remaining_tools", "max_nodes_per_stage","stage_budgets", 
                    "decomposition_used", "stage_order", "stage_specs", "stage_used",
-                   "retry_budget", "retry_used", "retry_remaining", "stage_retry_used"}
+                   "retry_budget", "retry_used", "retry_remaining", "stage_retry_used", "edges"}
         if set(raw) - allowed:
             raise ValueError("Invalid persisted DAG fields: " + ", ".join(sorted(set(raw) - allowed)))
         nodes = [DAGNode.from_dict(item) for item in raw.get("nodes", [])]
@@ -691,12 +729,15 @@ class DAGPlan:
             raise ValueError("Persisted DAG stages do not match the canonical stages")
         if raw.get("routing_points", ROUTING_POINTS) != ROUTING_POINTS:
             raise ValueError("The existing 20-point routing budget is immutable")
-        return cls(nodes=nodes, global_tool_budget=raw.get("global_tool_budget", GLOBAL_TOOL_BUDGET),
+        plan = cls(nodes=nodes, global_tool_budget=raw.get("global_tool_budget", GLOBAL_TOOL_BUDGET),
                    used_tools=raw.get("used_tools", 0), revision=raw.get("revision", 0),
                    routing_points=raw.get("routing_points", ROUTING_POINTS), restore=True,
                    stage_budgets=raw.get("stage_budgets", {}), decomposition_used=decomposition,
                    stage_order=raw.get("stage_order", []), stage_specs=raw.get("stage_specs", []),
                    stage_used=raw.get("stage_used", {}), retry_budget=raw.get("retry_budget", 0))
+        if "edges" in raw and raw["edges"] != plan.to_dict()["edges"]:
+            raise ValueError("Persisted explicit edges do not match restored DAG nodes")
+        return plan
 
 
 def build_dag(raw, *, global_tool_budget=DAG_GLOBAL_TOOL_BUDGET, stage_budgets=None, stage_order=None, stage_specs=None):
@@ -716,6 +757,8 @@ def build_dag(raw, *, global_tool_budget=DAG_GLOBAL_TOOL_BUDGET, stage_budgets=N
             raise ValueError("Each DAG node must be an object")
         if explicit_stages and set(item) - allowed_node_fields:
             raise ValueError("Model DAG nodes may only use canonical fields")
+        if explicit_stages and ("predecessors" not in item or not isinstance(item["predecessors"], list)):
+            raise ValueError("Every DAG node must explicitly declare predecessors ([] for roots)")
         if set(item) & {"status", "attempts", "retries", "decompositions", "result", "parent_id", "remaining_budget", "stage_budget", "checkpoint", "score"}:
             raise ValueError("Runtime DAG fields are backend-owned")
     if explicit_stages:
@@ -773,7 +816,7 @@ DAG_SCHEMA = {
                 "importance": {"type": "string", "enum": sorted(IMPORTANCE)},
                 "requirements": {"type": "array", "items": {"type": "string"}},
             },
-            "required": ["id", "stage", "task", "flags"],
+            "required": ["id", "stage", "task", "flags", "predecessors"],
         }},
     },
     "required": ["stages", "nodes"], "additionalProperties": False,

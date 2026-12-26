@@ -30,7 +30,13 @@ def charge(c, calls):
 
 
 def done(c):
-    return c.control("marked_current_stage_done", {"stage_id": c.active_stage()["id"], "summary": "Finished"})
+    stage = c.active_stage()
+    # Fixtures simulating successful admitted executions, except where a
+    # specific failed outcome was recorded by the test.
+    for ident in stage["call_ids"]:
+        c.outcomes.setdefault(ident, {"tool": "sandbox_exec", "failed": False})
+    return c.control("marked_current_stage_done", {"stage_id": stage["id"], "summary": "Finished",
+                      "evidence_ids": stage["call_ids"][-1:]})
 
 
 class StageTests(unittest.TestCase):
@@ -43,7 +49,10 @@ class StageTests(unittest.TestCase):
             charge(c, [call(str(i), "inspect") for i in range(13, 19)])
         self.assertEqual(c.active_stage()["calls"], 13)
         charge(c, [call(str(i), "inspect") for i in range(13, 18)])
-        self.assertEqual(c.enforce_stage_limit()["active_stage"]["id"], "edit")
+        self.assertIsNone(c.enforce_stage_limit())
+        self.assertEqual(c.active_stage()["id"], "inspect")
+        c.control("marked_current_stage_partial", {"stage_id": "inspect", "summary": "unfinished"})
+        self.assertEqual(c.active_stage()["id"], "edit")
         self.assertEqual(c.stages[0]["status"], "forced_partial")
         self.assertTrue(c.milestones[0]["automatic"])
         with self.assertRaises(ValueError):
@@ -147,6 +156,7 @@ class StageTests(unittest.TestCase):
             done(c)
         charge(c, [call(str(i), "deliver") for i in range(5)])
         c.enforce_stage_limit()
+        c.control("marked_current_stage_partial", {"stage_id": "deliver", "summary": "unfinished"})
         self.assertEqual(c.task_status, "partial")
         self.assertEqual(c.stages[-1]["status"], "forced_partial")
         c = start()

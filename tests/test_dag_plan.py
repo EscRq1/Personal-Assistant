@@ -96,8 +96,8 @@ class DAGTests(unittest.TestCase):
     def test_partial_policy_and_single_decomposition(self):
         from adaptive_routing.dag_plan import DECOMPOSITION_STAGE, partial_result_policy
         self.assertEqual(partial_result_policy('low'), 'advance')
-        self.assertEqual(partial_result_policy('medium'), 'retry')
-        self.assertEqual(partial_result_policy('high'), 'decompose')
+        self.assertEqual(partial_result_policy('medium'), 'recover')
+        self.assertEqual(partial_result_policy('high'), 'recover')
         plan = build_dag([node('a'), node('b', 'delivery', ['delivery'], ['a'])])
         plan.start('a')
         plan.finish('a', 'partial')
