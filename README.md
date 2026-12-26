@@ -1,23 +1,36 @@
 # Personal Assistant
 
-A Linux desktop assistant that runs language models locally. The Electron interface connects to a FastAPI backend that manages inference, conversation memory, tool access and background workers.
+A local-first Linux desktop assistant built with Electron, FastAPI, and interchangeable inference engines. It combines ordinary chat with a controlled tool-execution harness, an isolated code workspace, shared-model workers, and persistent layered memory. Models and their weights are managed by the selected inference engine; the application provides the orchestration, tools, user interface and memory.
 
-- **Local inference** — Choose an engine at startup and switch models from the sidebar.
-- **Shared workers** — Delegate tasks to independent conversations that share the assistant's model weights.
-- **Memory** — Layered recall using Chroma, SQLite FTS5, a source-backed knowledge graph and a CPU-resident Ettin 32M INT8 (ONNX) reranker.
-- **Tools** — Search the web, inspect the desktop and run code in isolated Docker workspaces.
-- **Adaptive harness** — [Phase-dependent thinking limits, task routing, convergence signals, verification and checkpoints](docs/Adaptive_Harness.md).
-- **Streaming** — Follow reasoning and tool calls, stop a response or add instructions while the assistant is working.
+## What it supports
 
-Keep `setup.sh` and `start.sh` together in the repository root. The scripts support the original llama.cpp backend. Strata, Basalt and `--smoke` require the multi-engine backend in `assistant/src/resources/inference_router.py`.
+- **Local inference:** llama.cpp, Strata or Basalt; streaming, mid-turn append, cancellation and model switching.
+- **Adaptive execution:** direct conversation, lightweight tool calls, sequential plans and stage-constrained DAGs with separate retry/decomposition allowances.
+- **Live swarm:** the original assistant coordinates independent worker conversations on the same resident model. Workers can be delegated, inspected, interrupted, checked, resumed and batch-collected.
+- **Memory:** current-chat search, profile/notebook, Chroma vector recall, FTS5, RRF, CPU Ettin INT8 reranking, graph retrieval and Observer-managed source-backed knowledge.
+- **Tools:** web research, repository navigation, persistent Docker workspaces, approved package installation and optional desktop observation/control.
 
-## Quick start
+No cloud inference API is required. Web research, installation and the initial model downloads still need network access. Keep the backend and inference endpoints on loopback: they are intended for a trusted local desktop, not an authenticated multi-user service.
 
-Use Linux, Bash, Git, Python 3.12 with `venv`, and a running Docker daemon accessible to your regular user. Install at least one inference engine and its model files separately. The setup script creates the Python environment and installs Node.js through nvm and the Electron dependencies through npm.
+## Installation
 
-Run from the repository root. Replace the two example paths with your llama.cpp checkout and existing preset. This installs the app dependencies and saves the paths for subsequent launches.
+### Prerequisites
+
+- Linux, Bash, Git, curl or wget, Python **3.12** with venv/pip, and standard build/runtime dependencies for your chosen engine.
+- An installed inference engine, compatible model weights, and sufficient RAM/VRAM for the *weights plus context/KV cache and runtime scratch space*. The application does not compile the engines or download the assistant model for you.
+- Docker with a working daemon accessible to your non-root account for sandbox/worker file operations. Do not run the whole assistant as root.
+- A graphical Linux session for Electron; optional X11 dependencies for desktop tools. See [Desktop Control](docs/Desktop_Control.md).
+- Internet access for initial Python/npm dependencies and cached embedding/reranker models; subsequent inference and sandbox execution can be local.
+
+On Debian/Ubuntu-family systems, install the OS packages appropriate to your release (for example `git`, `curl`, `python3.12`, `python3.12-venv`, and Docker). Verify `docker info` and `python3.12 --version`. Docker group access is effectively privileged host access; only grant it to trusted users.
+
+### Quick start (llama.cpp)
+
+From a local checkout of this repository:
 
 ```bash
+git clone https://github.com/EscRq1/Personal-Assistant.git
+cd Personal-Assistant
 chmod +x setup.sh start.sh
 PYTHON=python3.12 ./setup.sh --llama \
   --dir "$HOME/llama.cpp" \
@@ -28,9 +41,18 @@ docker build -t assistant-sandbox:latest -f assistant/images/sandbox.Dockerfile 
 ./start.sh --llama
 ```
 
-For an existing installation, add `--configure-only` to skip dependency installation. The sandbox image includes TeX Live and requires several GB of disk space.
+Replace the paths with your actual engine checkout and model catalog. Setup creates `.venv`, installs `requirements.txt`, prepares the cached CPU INT8 Ettin reranker, and installs Node through nvm and Electron dependencies through npm. The Docker image is a separate build (including TeX and OCR tooling; allow several GB of disk space).
 
-For Strata or Basalt, use the corresponding setup instructions below. The app starts its own inference server. Leave `127.0.0.1:8080` free for inference and `127.0.0.1:5000` free for FastAPI.
+Use the root wrappers; the implementation lives in `bash/`. For Strata or Basalt use the matching engine flag and paths below during the initial install (omit `--configure-only` until dependencies are installed). Leave FastAPI at port 5000 and the inference router at 8080 unless you intentionally configure all corresponding clients. Do not start a competing inference server.
+
+`--configure-only` updates launcher paths/settings without reinstalling. If Python dependency resolution fails, use a clean Python 3.12 environment and inspect the first real dependency conflict; do not let pip silently backtrack to an ancient Chroma release. The project does not ship a fully locked Python dependency graph. For an already working environment, install only missing dependencies instead of repeatedly reinstalling everything. Check Ettin separately:
+
+```bash
+.venv/bin/python assistant/src/resources/ettin_reranker.py --download
+.venv/bin/python assistant/src/resources/ettin_reranker.py
+```
+
+If the reranker is unavailable, bounded RRF fallback remains available. The default ONNX artifact targets AVX512 VNNI; select a supported CPU variant before downloading, as described in [Layered Memory](docs/Layered_Memory.md#cpu-resident-models).
 
 ## Choose an inference engine
 
@@ -187,125 +209,40 @@ With the multi-engine backend installed, use any engine flag with the following 
 
 The integration includes additional configuration examples under `config/examples/` and a lifecycle guide in `docs/Inference_Engines.md`.
 
-## Repository inspection
+## Configure live swarms before delegating
 
-Rebuild the sandbox image using the Docker command in setup, restart the backend and start a fresh sandbox session. Extract uploaded archives before searching. The main assistant explores its original workspace. Use `swarm_exec` for the combined worker candidate. Workers retain their shell tools.
+The default [agents.json](assistant/src/swarm/agents.json) allows eight workers plus the main assistant. That is a **logical upper limit**, not a recommendation to configure every model for nine parallel slots. The engine must actually advertise idle slots, and the selected model must support the required concurrent context.
 
-- Use `sandbox_exec` for discovery, regex searches, targeted text reads and history. For example, run `rg --files assistant/src | head -60` or `rg -n 'cancel_event|stop_active_generation' assistant/src/main.py`. Ripgrep respects ignore files by default. Limit output before returning it to the model.
-- Use `repo_inspect` for syntax queries. Keep reading on the main conversation and give workers focused implementation or test assignments with relevant findings.
+For first use, start with two native slots and one worker. A three-slot model can run the assistant and two workers; choose that only if you have enough context capacity and it improves your workload. A single-slot profile supports ordinary conversation and sequential or DAG planning without a swarm. The active model alias overrides the worker file's default alias for a live session. Never configure one model per worker in agents.json.
 
-| Operation | Result |
+See the [Live Swarm guide](docs/Live_Swarm.md) for a complete two-worker config, per-engine requirements, context sizing, standard versus forked workers, workspace merge/review and troubleshooting. The native engine owns physical session/KV allocation; the worker context fields do not magically create more KV memory.
+
+## Module setup and tuning
+
+| Module | Start here |
 | --- | --- |
-| `outline`, `imports` | Declarations with ranges or import statements |
-| `definition`, `references` | Candidate definitions or identifier occurrences for a bare name |
-| `callers`, `callees` | Call sites with scope and target. Callees default to focused filtering and report how many calls were hidden |
-| `read` | Numbered lines from a file. Use offset 40 and limit 10 for lines 41–50 |
-| `tree`, `search` | File paths or literal matches with line numbers |
-| `batch` | One to six independent operations in one sandbox invocation, returned in order |
+| Inference and resource management | [Engine lifecycle](docs/Inference_Engines.md) |
+| Main assistant and application runtime | [Runtime](docs/Application_Runtime.md) |
+| Adaptive inference, routing and planned execution | [Adaptive Harness](docs/Adaptive_Harness.md) |
+| Live swarms and workers | [Live Swarm](docs/Live_Swarm.md) |
+| Docker workspace, uploads and package cache | [Sandbox](docs/Sandbox.md) |
+| Tool registry, web, repository and convergence ownership | [Tools](docs/Tools.md) |
+| Memory, Observer, graph extraction and retrieval | [Layered Memory](docs/Layered_Memory.md) |
+| Desktop worker and approvals | [Desktop Control](docs/Desktop_Control.md) |
+| Electron UI, streaming and settings | [Frontend](docs/Frontend.md) |
+| Tunable settings, limits and source map | [Configuration](docs/Configuration.md) · [Module index](docs/Module_Index.md) |
 
-For example, this retrieves a definition, filters its calls and reads two ranges.
+### Recommended first run
 
-```json
-{
-  "operation": "batch",
-  "operations": [
-    {"operation": "definition", "path": "assistant/src/main.py", "query": "process_query", "include_source": true},
-    {"operation": "callees", "path": "assistant/src/main.py", "query": "process_query", "exclude_calls": ["append", "json.loads"]},
-    {"operation": "read", "path": "assistant/src/main.py", "offset": 40, "limit": 10},
-    {"operation": "read", "path": "assistant/src/assistant.py", "offset": 120, "limit": 8}
-  ]
-}
-```
+1. Check the model catalog and run `--smoke` with a small model. Verify normal conversation, model switching and Stop before enabling workers.
+2. Keep adaptive routing enabled. The manual tool-round input is disabled in that mode. Simple questions and research do not need a task plan. Set the thinking effort ceiling conservatively for slow models. Plans have their own bounded budgets; see the harness document.
+3. Build the sandbox and try one harmless `sandbox_exec` with a distinct uploaded test file. Then test worker dispatch, result review and collection using disjoint paths.
+4. Keep **Extended RAG** on for automatic retrieval; **Memory retrieval tool** controls explicit recall independently. Choose whether Observer performs chat finalization on departure or shutdown.
+5. Leave web/desktop permissions off unless needed. A persistent tool setting or explicit turn approval controls access. Close normally and wait for Observer and graph maintenance, especially after changing memory settings.
 
-Use `operation: "batch"` with an `operations` array. Set `path`, `query`, `offset` or `limit` on the batch to supply defaults. Each item can override them. Paths always start at the workspace root, including overrides. For compatibility the backend accepts `action` or `op` for `operation`, infers batch from `operations`, and accepts a single operation object or a JSON-encoded array. Conflicting aliases and nested batches are rejected.
+### Data and shutdown
 
-For `callees`, the default `callee_filter: "focused"` hides common calls such as Python `print`, `len`, `json.loads` and collection methods such as `items.append`. Filtering uses names and can hide user-defined calls. Use `callee_filter: "all"` to disable automatic filtering. Optional `exclude_calls` applies in either mode and accepts exact targets or bare names. The `filtered` count reflects matches skipped during the scan, including any traversal before the requested page.
-
-Use workspace-relative paths. Pages default to 50 rows and accept 1–100. Use `next_offset` to continue the same query. With `include_source`, definition rows append an object with `source` and `read_offset`. If the latter is non-null, use it as the offset of a new `read` on that file. Source previews contain whole lines. Use a targeted shell command for very long lines.
-
-Single queries return up to 8,000 bytes, or 12,000 with source. A batch shares 24,000 bytes and passes unused space to later queries. Inspection JSON gets first use of the sandbox output allowance. Regular shell commands retain the even split between stdout and stderr. Adjacent lookups of the same file reuse its contents and syntax tree within the call. Invalid arguments reject the batch before execution. A missing file produces an error for that item only. Narrow the path or retry separately if `scan_limit` is true. A call can visit 10,000 files and read 64 MiB. Recursive scans skip links and common generated directories. Content queries skip binary files and files over 2 MiB.
-
-Tree-sitter supports Python, JavaScript/JSX, TypeScript/TSX, C and C++. Verify dynamic calls, aliases and overloaded names in source. The inspection helper runs inside the sandbox without importing project code.
-
-## Batch dispatch
-
-For read-heavy analysis, the main assistant traces the repository first. For independent writing or testing, it can submit several tasks in one `delegate_workers` call.
-
-```json
-{
-  "shared_context": "Use Python 3.12. The public parser API is parse(text) and raises ValueError for invalid input.",
-  "assignments": [
-    {"task": "Write parser edge-case tests in tests/test_parser.py.", "iterations": 8},
-    {"task": "Document the parser input format in docs/parser.md.", "iterations": 5}
-  ]
-}
-```
-
-Each item also accepts `worker_id`, `source_task`, `acceptance`, `preflight` and `resume_from`. Omit worker IDs for automatic placement. The scheduler validates assignments, available slots and task limits and acquires all leases before launching work. Ordinary assignments share one frozen candidate snapshot and manifest. Each gets its own writable workspace. A startup failure after some launches returns accepted IDs and zero-based `unstarted_indices`. Retry only unstarted work. Single-task `delegate_worker` still works.
-
-Batching saves assistant round trips. Worker prompts still require prefill, so keep assignments short and avoid simultaneous large reads.
-
-## Worker communication
-
-Both dispatch tools accept an optional `shared_context` of up to 6,000 characters. Each new worker in that call receives the briefing once. Other workers see updates to the active task list, including a 320-character preview of each assignment. A worker can request a longer description using `peer_assignment(task_id)`. Keep private information out of task text and peer messages.
-
-Direct messages use task IDs like `agent2`. A replacement on the same slot gets a new ID and cannot inherit pending messages. For example, the API worker can call `ask_worker(task_id="agent2", question="Which field do the tests expect?")`. The recipient sees the question on its next model round and can call `reply_worker(question_id=1, answer="Use user_id.")`. Each tool call consumes one normal worker round. Workers continue independently and never block on an answer.
-
-- Each task can send eight questions and replies combined. Each message allows 640 characters. A recipient can have four queued messages. Only the intended recipient may reply to a question, once.
-- Only the recipient gets message text automatically. The main assistant sees recent IDs, endpoints and delivery state on the board. It can call `worker_messages` with optional `task_id` and `after` filters, following `next_after` for six-message pages.
-- A message marked `presented` was included in the recipient's round preparation. This does not guarantee a model response. A task that finishes or is interrupted before another round leaves queued messages marked `undelivered`. Messages never restart a task.
-- The published swarm folder includes `orchestrator/peer_messages.json` if messages were sent. The log contains explicit exchanges. No extra inference calls, shared writable workspaces or cross-worker transcript access are introduced.
-
-## Workers, memory and cancellation
-
-Logical slot 0 belongs to the main conversation. The default `agents.json` allows up to eight workers. A four-slot model can run three of those workers without changing the file. One-slot models can still chat. Set `max_agents` to lower the worker limit and keep each worker ID unique and below `shared_model.slots`. The `workers_status` board lists the engine capacity and leased worker IDs under `sessions`.
-
-The router owns slot discovery, request routing and drain checks. The [engine guide](docs/Inference_Engines.md) explains when dynamic context allocation is available.
-
-| Event | Runtime behaviour |
-| --- | --- |
-| Change the assistant model | Load the selected alias on the next request after workers drain. |
-| Run a Ettin rerank | Run independently on CPU; preserve the resident inference model and its cache. |
-| Stop during decoding | Close the request socket and keep the model resident when the request drains. |
-| Stop during prefill | Stop the managed process group, restart the engine and restore the active alias. |
-| Interrupt a worker | Close its connection. Strata and Basalt wait for the full pool to drain before reusing the worker because the engines assign physical slots. |
-| Exit the app | Stop the managed server and clean up remaining processes in its Linux session. |
-
-Conversation history and retrieval indexes are stored under `assistant/memory_db/`. Desktop access and package downloads can require an **Allow** or **Decline** decision in the composer. Desktop access granted for a turn expires with that turn.
-
-## Optional sandbox wheel cache
-
-The sandbox runs without network access. To prepare the approved wheel cache from [catalog.json](catalog.json), use the app's Python 3.12 environment on a compatible Linux x86-64 host. The command checks the downloaded packages against the catalog's SHA-256 hashes and publishes a new cache for the sandbox image.
-
-```bash
-(
-  set -euo pipefail
-  source .venv/bin/activate
-  work="$(mktemp -d)"
-  trap 'rm -rf -- "$work"' EXIT
-
-  python - <<'PY' > "$work/requirements.txt"
-import json
-from pathlib import Path
-
-catalog = json.loads(Path("catalog.json").read_text())
-for wheel in catalog["wheels"]:
-    print(f"{wheel['name']}=={wheel['version']} --hash=sha256:{wheel['sha256']}")
-PY
-
-  python -m pip download --only-binary=:all: --no-deps --require-hashes \
-    --index-url https://pypi.org/simple \
-    --requirement "$work/requirements.txt" --dest "$work/wheels"
-
-  PYTHONPATH=assistant/src python -m sandbox.package_cache \
-    --wheel-dir "$work/wheels" \
-    --cache "${SANDBOX_WHEEL_CACHE:-$HOME/.assistant/sandbox-wheels}" \
-    --image assistant-sandbox:latest
-)
-```
-
-The cache publisher refuses to overwrite an existing directory. To refresh the cache, export `SANDBOX_WHEEL_CACHE` with a new directory path before publishing and launching the app.
-
+Back up `assistant/memory_db/`, `assistant/memory_images/`, the configured sandbox directory and `${XDG_CONFIG_HOME:-$HOME/.config}/personal-assistant/` while the app is stopped. Include `${XDG_STATE_HOME:-$HOME/.local/state}/personal-assistant/tasks/` for planned-task checkpoints. Keep weights, native engine catalogs and custom agents config separately. Do not delete the memory database to change reranker or graph settings; the persisted sources and derived indexes are different layers. See [memory persistence and recovery](docs/Layered_Memory.md#graph-storage-and-finalization).
 
 ### Memory and chat-saving policies
 
@@ -336,3 +273,22 @@ The saved working model is restored if the active engine exposes the alias;
 otherwise the current engine's default is used. Tool permissions selected
 in Run settings persist; one-turn approvals do not. Edits are written on
 field changes, not on app exit.
+
+## Troubleshooting and contribution
+
+- **Startup waits for Observer:** pending durable chat metadata is recovered before the API accepts prompts. Set `ASSISTANT_STARTUP_TIMEOUT` only if you need a launcher deadline; killing recovery can leave work pending.
+- **No worker slots:** first confirm the native model supports slots and advertises capacity. Compare `workers_status` to your agents file; lower worker count or choose a compatible profile. Do not raise context sizes blindly.
+- **Slow first prompt:** distinguish weight loading, prefill, CPU retrieval and decode in terminal timing logs. Prompt-time recall overlaps model loading; the model starts generation only after both have joined.
+- **Docker execution unavailable:** run `docker info`, validate the image tag and storage permissions. Rebuild the image after changing sandbox helpers.
+- **RAG relevance/latency:** start with the existing threshold and inspect `[RAG GATE]`, `[RAG RRF]`, `[RAG RERANK]`, traversal and packing logs. Use the CPU-only smoke command above.
+- **Configuration edits:** change the environment/JSON settings where offered. Source-owned constants are at the top of their respective modules or in a configuration dataclass; restart the backend after changing them. Respect schema/runtime limits and rebuild the image when changing its embedded repository-inspection helper.
+
+Run syntax checks and CPU regression tests before opening a PR. From the root, with dependencies installed:
+
+```bash
+.venv/bin/python -m compileall -q assistant
+.venv/bin/python -m unittest discover -s tests -v
+node tests/test_swarm_graph_ui.cjs
+```
+
+Some historical fork/engine tests target earlier experimental runtime paths; see the module index and focused verification commands in the relevant guides. The CPU suite does not substitute for real model, GPU, Docker and desktop integration tests. Include the actual test results and any skipped live checks when publishing changes.

@@ -113,3 +113,7 @@ The config check reads the catalog and checks launcher paths. The smoke test sta
 The CPU suite runs with `python3 -m unittest discover -s tests -v`. It exercises process ownership, startup cleanup, CLI selection, model switching, a simulated independent CPU reranker, shared workers and cancellation. Both upstream Python servers were also exercised with scripted engines. Basalt's mock normally treats every model as loaded, so the lifecycle smoke test supplied simulated residency transitions. The Basalt sample passed upstream JSON Schema validation.
 
 Hardware validation remains open. On the workstation, check the GPU process list during an Observer switch and a Ettin rerank (reranking must not switch GPU ownership). Interrupt a long prompt, then stop a response mid-decode. Verify recovery, inspect a screenshot, run a tool call, delegate eight workers, interrupt one and close the app. Confirm that no managed inference worker remains. The CPU results establish neither model quality nor throughput, VRAM fit or actual CUDA release.
+
+## Related configuration
+
+See [Live Swarm](Live_Swarm.md) for a working agents.json example, actual slot admission, worker context sizes and logical versus native allocation. [Configuration](Configuration.md) lists source-owned limits and launcher overrides; [Application Runtime](Application_Runtime.md) traces startup and per-turn loading.

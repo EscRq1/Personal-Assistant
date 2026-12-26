@@ -378,7 +378,7 @@ enter the window. An attempted failed inspection still counts as routing evidenc
 but cannot justify the stronger late-initialization penalty.
 
 Advisory threshold: **10**; mandatory threshold: **20**. Five successive inspections
-reach 8 (5 base + 3 bonus); seven reach the advisory at 10. Pure inspection reaches at most 15 with
+reach 10 (5 base + 5 bonus), triggering the advisory. Pure inspection reaches at most 17 with
 the 12-call window, so it receives a suggestion but never forces a task by
 itself. Seven modifications, ten compile/test calls,
 or six modifications plus one inspection cross or reach the threshold. Compilation
@@ -398,8 +398,8 @@ Before task initialization, the next model inference receives a compact backend
 receipt for each tool result (batched in observation order): the detected intent,
 base points, any expired window points or bonus change, current score and
 remaining routing points. No global manual cap applies in this mode.
-For instance, `sandbox_exec: modify file +3; mixed bonus +3; score: 7/20;
-remaining routing budget: 13 points` after an inspection and an edit. Remaining
+For instance, `sandbox_exec: modify file +3; mixed bonus +5; score: 9/20;
+remaining routing budget: 11 points` after an inspection and an edit. Remaining
 routing points are not a fixed number of tool calls; old calls can leave the window.
 Receipts do not change tool responses, scoring, or task-stage quotas. Workers,
 declared tasks and manual routing do not receive pre-task receipts. Manual mode
@@ -478,7 +478,7 @@ The health score is an operational heuristic, not a calibrated probability that 
 - Preserve all submitted messages and tool-call/result pairs. Tool outputs retain their original per-call limits; the controller never retroactively projects or archives them.
 - KV and prefix caching belong exclusively to the selected engine. Native cache hints and engine-reported usage remain intact.
 - The main inference catalog and `tool_choice: "auto"` stay stable during task initialization, stage changes, pause/completion and final reporting. Stage metadata is described statically; the latest backend stage notice supplies the actual ID. The dispatcher checks the current admission set, exact stage ID and quotas independently of the advertised schemas. Final reporting admits no tools; unexpected calls are rejected without side effects, with at most two retries.
-- The main catalog is frozen at the beginning of the logical turn, including registered permission-gated tools and their approval requests. Granting or revoking access changes live backend admission and appends a compact access-state notice; it never changes schemas. A disabled extended-RAG setting blocks both memory calls and memory approval requests. The backend rechecks permissions after streaming before dispatching any call, and operational handlers retain their access checks.
+- The main catalog is frozen at the beginning of the logical turn, including registered permission-gated tools and their approval requests. Granting or revoking access changes live backend admission and appends a compact access-state notice; it never changes schemas. Extended RAG gates automatic memory retrieval only; explicit memory_call and memory approval requests are governed independently by memory access. The backend rechecks permissions after streaming before dispatching any call, and operational handlers retain their access checks.
 - Reasoning templates, image retirement and model switches can still invalidate an engine prefix. `[message-audit]` reports which request settings changed, without showing private prompt text.
 - The main assistant relies on engine context limits. Workers stop explicitly when the estimated input and response reserve exceed their configured context hint; the full transcript remains available for a focused follow-up. Token estimates are not exact model tokenization.
 

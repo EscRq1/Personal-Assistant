@@ -1,0 +1,141 @@
+# Live swarm and worker execution
+
+[README](../README.md) · [Engine sessions](Inference_Engines.md#session-allocation) · [Sandbox](Sandbox.md) · [Harness](Adaptive_Harness.md)
+
+## What the live swarm is
+
+The existing main assistant **is** the orchestrator. There is no extra coordinator model or separate GPU weight copy per worker. A swarm is request-scoped; its scheduler/board own a set of leased worker conversations. Each worker executes an assignment in an isolated snapshot and reports evidence. This is distinct from DAG planning: the main DAG runtime activates one node at a time. Ordinary live delegation can be used where task admission allows; workers are not automatically spawned for each DAG node.
+
+```mermaid
+flowchart TD
+  M[Main assistant - slot 0] --> Q[LiveSwarm command queue]
+  Q --> P[WorkerPool: validate, reserve and freeze snapshot]
+  P --> W1[Worker slot 1]
+  P --> W2[Worker slot 2]
+  P --> WN[Other eligible slots]
+  W1 --> B[Status, progress, checks, workspace]
+  W2 --> B
+  WN --> B
+  B --> M
+  M --> R[Review / collect]
+  R --> C[Separate combined candidate]
+  C --> F[finish_swarm: publish artifacts]
+```
+
+`live_swarm.py` serializes commands and supervises the board without inference of its own. `agent_orchestrator.py` owns worker admission, assignment validation, leases, timeouts, candidate integration and review. `agent_runtime.py` executes worker rounds, preflight, acceptance, progress, adaptive inference and final reporting. `shared_model_client.py` sends completions; `swarm_sessions.py` maps logical to engine slots. `agent_workspace.py` handles immutable snapshots, writable clones, safe collection and checkpoints. Telemetry is emitted through the active request; the graph in Electron renders it.
+
+## Configuration: two layers must agree
+
+### 1. Application agent configuration
+
+Choose a file with `ASSISTANT_AGENT_CONFIG` or persist it using `./setup.sh --configure-only --agent-config /absolute/path/agents.json`. Default is `assistant/src/swarm/agents.json`. The code validates known keys and unique slots; slot 0 is reserved.
+
+Example for **one main plus two workers**, one standard-capable and one forked-capable slot:
+
+```json
+{
+  "shared_model": {"alias": "assistant", "slots": 3, "drain_timeout": 30},
+  "max_agents": 2,
+  "max_iterations": 64,
+  "default_iterations": 16,
+  "heartbeat_interval": 5,
+  "max_tokens": -1,
+  "enable_thinking": true,
+  "reasoning_effort": "low",
+  "request_timeout": 300,
+  "batch_timeout": 3600,
+  "max_transcript_bytes": 16000000,
+  "workers": [
+    {"slot": 1, "context_size": 65536},
+    {"slot": 2, "context_size": 131072}
+  ],
+  "orchestrator": {
+    "slot": 0, "max_iterations": 128, "max_tasks": 24,
+    "status_wait_seconds": 180, "supervision_interval": 5,
+    "slow_task_seconds": 300, "no_progress_seconds": 180,
+    "interrupt_timeout": 30
+  }
+}
+```
+
+- `shared_model.alias` is a default config value. A live session replaces it with the alias selected by the main assistant. The engine catalog must expose that actual alias.
+- `shared_model.slots` bounds declared IDs; the runtime also discovers the actual engine capacity and selects eligible IDs. `max_agents` is a concurrency ceiling. For one worker use slots=2, max_agents=1 and only worker slot 1.
+- `context_size` is a logical worker capacity used in admission/history trimming; it does not alter the physical engine allocation.
+- `max_iterations` bounds individual worker assignments; `default_iterations` applies to default/legacy assignment forms. These are worker model rounds, not weighted task routing points.
+- `max_tokens=-1` preserves the configured unbounded generation setting subject to engine/context controls. `reasoning_effort` and `enable_thinking` constrain worker inference independently of main reasoning.
+- `request_timeout`, `batch_timeout` and `drain_timeout` are seconds. The shipped JSON uses batch_timeout=3600; the dataclass fallback when omitted is 1800. Heartbeat and supervision intervals control reporting/checks. `max_transcript_bytes` bounds persistent worker transcript size.
+- The orchestrator fields govern board supervision, task count and interruption. There is no model/GPU/MTP field per worker. Compatibility fields for the removed separate coordinator are ignored.
+
+The shipped file has slots=9, max_agents=8, slots 1–4 at 65,536 and 5–8 at 131,072. It is not necessary to use all eight workers. On bandwidth-limited systems try one or two workers first; compare total time, total generated tokens, decode speed per worker, aggregate throughput, prefill and actual artifact quality. More logical concurrency may mean less throughput per conversation.
+
+### 2. Native engine model profile
+
+| Engine | Where to configure | Session behavior |
+| --- | --- | --- |
+| llama.cpp | Selected alias in native `models.ini`: `parallel`, `slots=true`, context, KV and GPU placement | Explicit `id_slot`; model must expose /props and /slots |
+| Strata | Selected native profile, not its alias catalog: `parallel` and profile-specific context/memory | Server schedules physical slots; optional Nano extension reports a worker context pool |
+| Basalt | Selected model in native v2 JSON: `max-running` and engine-specific context/placement | Server schedules physical slots and checks full-pool drain |
+
+For the sample agents file, configure at least three actual slots. The code validates `/props.total_slots` and `/slots` and ensures they are idle at open. The effective eligible count can be lower than the operator file's max_agents if the engine has fewer slots. A one-slot model cannot open a swarm. Keep the `observer` alias separate; it does not need the main model's swarm capacity.
+
+**Context sizing:** for a concrete first test, target one main context appropriate to your workload, plus a usable 64K standard worker or 128K forked worker window. For an engine that partitions a fixed total context across slots, configure the total with those per-slot requirements in mind; do not assume a 128K total context means 128K per slot. For engines that reserve separate contexts or allocate dynamically, follow the native profile's semantics instead. Some model formats/speculative modes cannot supply multiple slots or may disable vision/MTP; verify with the actual engine build. Slot count, KV precision and max context affect memory usage even with idle workers.
+
+Only the implemented Strata Nano capability adapter recognizes `nano_worker_ctx`, `max_context` and `nano_main_used` and checks worker reservations against main usage + 4096 tokens. It supplies `nano_worker` / `nano_reserved` metadata to supported builds. Other engines retain native context allocation semantics. No native cache cloning or generic physical resize is promised.
+
+## Worker types
+
+| Type | Initial context | Logical minimum |
+| --- | --- | --- |
+| `standard` | Worker policy, explicit assignment and optional shared briefing; no parent transcript | 64K |
+| `forked` | Backend-validated snapshot of the main messages plus the worker task/policy | 128K |
+
+The scheduler prefers the smallest adequate idle slot; a standard worker should not waste a scarce larger slot. Forked workers inherit the supplied conversation at dispatch, not live parent updates or another worker's messages. They have their own model rounds, completion contract and filesystem snapshot. This is transcript inheritance, not a cloned physical KV cache. The prototype DAG-specific fork modules are not wired into the current sequential DAG path.
+
+## Assignment and artifact lifecycle
+
+1. Main uses `delegate_worker` or `delegate_workers` with independent objectives, iterations, checks and optional shared context. A batch validates the entire submission before opening leases. One frozen candidate/manifest is the base for a batch.
+2. Worker preflight checks use structured command/file checks in its own Docker workspace. The worker executes local tools; no recursive delegation/web/memory access.
+3. Iterations are bounded; progress events and adaptive controller signals guide the worker. Acceptance failures get bounded repair opportunities, malformed tool/completion calls have recovery limits; timeout, cancellation and unsuccessful finish produce honest partial/blocked reports rather than invented success.
+4. Main can continue work while workers run. Inspect journals or files at safe boundaries; use the board for status, slow/no-progress alerts and cancellation. Explicitly review/collect finished tasks. Concurrent writes to common paths can conflict; do not blindly accept overlapping changes.
+5. `collect_worker` or `collect_workers` integrates selected output into the **candidate** workspace with manifest/conflict checks. `swarm_exec` tests the candidate, not the original parent. `refresh_candidate` merges later parent changes with conflict checks, without changing running snapshots.
+6. `finish_swarm` requires no unresolved/running tasks unless cancellation is requested. It publishes `/workspace/agent-results-<batch_id>/` with worker journals and candidate under `orchestrator/workspace`. The main original workspace is not silently replaced; inspect or explicitly adopt files.
+7. Resume using the returned `resume_from` (batch ID + agent ID), which restores persistent work/checkpoint data, not a native cached session. Finished/aborted slots are reused only after lease/drain rules are satisfied.
+
+Workers have their own convergence and health supervision; the planned main task's stage completion window is not the worker's iteration budget. Main `web_call` or `memory_call` drains/publishes an active swarm first in the current execution path. CPU recall itself no longer requires model swapping.
+
+## Batch dispatch
+
+For read-heavy analysis, the main assistant traces the repository first. For independent writing or testing, it can submit several tasks in one `delegate_workers` call.
+
+```json
+{
+  "shared_context": "Use Python 3.12. The public parser API is parse(text) and raises ValueError for invalid input.",
+  "assignments": [
+    {"task": "Write parser edge-case tests in tests/test_parser.py.", "iterations": 8},
+    {"task": "Document the parser input format in docs/parser.md.", "iterations": 5}
+  ]
+}
+```
+
+Each item also accepts `worker_id`, `source_task`, `acceptance`, `preflight` and `resume_from`. Omit worker IDs for automatic placement. The scheduler validates assignments, available slots and task limits and acquires all leases before launching work. Ordinary assignments share one frozen candidate snapshot and manifest. Each gets its own writable workspace. A startup failure after some launches returns accepted IDs and zero-based `unstarted_indices`. Retry only unstarted work. Single-task `delegate_worker` still works.
+
+Batching saves assistant round trips. Worker prompts still require prefill, so keep assignments short and avoid simultaneous large reads.
+
+## Worker communication
+
+Both dispatch tools accept an optional `shared_context` of up to 6,000 characters. Each new worker in that call receives the briefing once. Other workers see updates to the active task list, including a 320-character preview of each assignment. A worker can request a longer description using `peer_assignment(task_id)`. Keep private information out of task text and peer messages.
+
+Direct messages use task IDs like `agent2`. A replacement on the same slot gets a new ID and cannot inherit pending messages. For example, the API worker can call `ask_worker(task_id="agent2", question="Which field do the tests expect?")`. The recipient sees the question on its next model round and can call `reply_worker(question_id=1, answer="Use user_id.")`. Each tool call consumes one normal worker round. Workers continue independently and never block on an answer.
+
+- Each task can send eight questions and replies combined. Each message allows 640 characters. A recipient can have four queued messages. Only the intended recipient may reply to a question, once.
+- Only the recipient gets message text automatically. The main assistant sees recent IDs, endpoints and delivery state on the board. It can call `worker_messages` with optional `task_id` and `after` filters, following `next_after` for six-message pages.
+- A message marked `presented` was included in the recipient's round preparation. This does not guarantee a model response. A task that finishes or is interrupted before another round leaves queued messages marked `undelivered`. Messages never restart a task.
+- The published swarm folder includes `orchestrator/peer_messages.json` if messages were sent. The log contains explicit exchanges. No extra inference calls, shared writable workspaces or cross-worker transcript access are introduced.
+## Troubleshooting and verification
+
+- Check `./start.sh --<engine> --check` (configuration) and `--smoke` (actual engine calls). Check native model logs for reported slot count and drain failures.
+- Use `workers_status` to inspect capacity, leased worker slots, task IDs and pending reviews. A worker allocation rejection can be configuration, capacity, context size, or existing lease; increasing max_agents alone cannot fix it.
+- Test one worker on a toy file, then two disjoint assignments followed by batch collection and `swarm_exec`. Test interruption, continuation and a deliberately failing acceptance check separately.
+- Prefer small edit/test assignments, concise briefings, and independent work. If model generation bandwidth is saturated or the task is intrinsically sequential, use no workers.
+
+CPU regressions: `test_swarm_defaults`, `test_swarm_sessions`, `test_worker_types`, `test_worker_chat`, `test_dispatch_batch`, `test_prompt_contracts`; UI: `node tests/test_swarm_graph_ui.cjs`. These validate backend contracts and mock sessions, not live GPU throughput.

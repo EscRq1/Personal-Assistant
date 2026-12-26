@@ -458,3 +458,7 @@ a large assistant is cold, compare loader and [CPU MEMORY] logs, and confirm
 the first generation starts after both tasks finish. Finalize a chat, inspect
 the entity and its source; repeat with deferred mode, a correction, and chat
 deletion. Test explicit memory_call while the large model stays loaded.
+
+## Related configuration and modules
+
+See [Configuration](Configuration.md) for the source-owned retrieval, candidate, graph-maintenance and traversal limits. [Application Runtime](Application_Runtime.md) describes startup recovery, chat checkpoints and shutdown ordering. The [module index](Module_Index.md#memory--layered-memory) maps each memory source file to its responsibility.
