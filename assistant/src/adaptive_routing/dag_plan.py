@@ -585,6 +585,7 @@ class DAGPlan:
         node.result.pop("partial_advanced", None)
         node.result.pop("completion_grace", None)
         node.result.pop("completion_validation_open", None)
+        node.result.pop("completion_validation_reason", None)
         node.result.pop("completion_rejections", None)
         self.revision += 1
         return node

@@ -130,6 +130,8 @@ class Thresholds:
     stop_no_progress: int = 8
     distinct_paths: int = 6
     elapsed: int = 180
+    planned_failure_warning: int = 3
+    planned_failure_limit: int = 5
 
 
 def bounded_text(value, size=2000):
@@ -477,6 +479,10 @@ class AgentControl:
                                 (self.calls > 0 and time.monotonic()-self.started >= t.elapsed, "elapsed_threshold")):
             if condition:
                 self.flag(flag)
+        if self.active_stage() and self.consecutive_failures >= t.planned_failure_warning:
+            self.flag("planned_convergence_warning")
+        else:
+            self.active_flags.discard("planned_convergence_warning")
         # Generic latency/volume/failure signals remain available for diagnostics and
         # convergence, but are not evidence of an implementation task by themselves.
         routing = self.routing_snapshot()
@@ -645,14 +651,31 @@ class AgentControl:
             used.add(call["id"])
         return calls
 
+    def _reset_convergence(self):
+        """Health is local to a stage/node attempt; lifetime telemetry is not."""
+        self.consecutive_failures = 0
+        self.last_progress_round = self.rounds
+        self.call_counts.clear()
+        self.result_counts.clear()
+        self.active_flags.difference_update({
+            "tool_failed", "sandbox_exec_failed", "repo_inspect_failed", "tool_timeout",
+            "consecutive_failures", "repeated_action", "repeated_observation", "stagnation",
+            "convergence_stop", "planned_convergence_warning", "planned_convergence",
+        })
+        self.last_notice = None
+
+    def _stalled(self):
+        return (self.calls and self.rounds - self.last_progress_round >= self.thresholds.stop_no_progress
+                and bool(self.active_flags & {"repeated_observation", "consecutive_failures"}))
+
     def should_stop(self):
-        # Recovery/validation have independent bounded rejection counters.
-        if self.active_stage() and (self.completion_window() is not None or self.pending_recovery()):
+        # The planned-task gate owns convergence, including recovery/validation.
+        # Ordinary turns and workers retain their existing turn-wide stop.
+        if self.active_stage() or (not self.worker and self.task_status != "inactive"):
             return False
         if not self.routing_enabled and not self.worker:
             return False
-        if (self.calls and self.rounds - self.last_progress_round >= self.thresholds.stop_no_progress
-                and self.active_flags & {"repeated_observation", "consecutive_failures"}):
+        if self._stalled():
             self.flag("convergence_stop")
             return True
         return False
@@ -748,12 +771,15 @@ class AgentControl:
 
     def notice(self):
         actionable = sorted(self.active_flags & {"auto_escalated", "consecutive_failures", "stagnation",
-                                                "repeated_observation", "tool_timeout", "user_update"})
+                                                "repeated_observation", "tool_timeout", "user_update",
+                                                "planned_convergence_warning"})
         if not actionable:
             self.last_notice = None
             return None
         signature = (tuple(actionable), self.revision)
-        if signature == self.last_notice or self.rounds-self.last_signal_round < 2:
+        new_warning = ("planned_convergence_warning" in actionable and
+                       (self.last_notice is None or "planned_convergence_warning" not in self.last_notice[0]))
+        if signature == self.last_notice or (self.rounds-self.last_signal_round < 2 and not new_warning):
             return None
         self.last_notice = signature
         self.last_signal_round = self.rounds
@@ -762,6 +788,11 @@ class AgentControl:
             text += f"Weighted routing score {self.routing_snapshot()['score']}/{self.thresholds.routing_score}; the backend requires initialization before further work. "
         if set(actionable) & {"consecutive_failures", "stagnation", "repeated_observation", "tool_timeout"}:
             text += "Avoid repeating unchanged failed actions. Inspect concrete error evidence, narrow scope or report a blocker. "
+        if "planned_convergence_warning" in actionable:
+            text += (f"Current attempt has {self.consecutive_failures} consecutive failures; "
+                     f"at {self.thresholds.planned_failure_limit} the backend will require completion or partial reporting "
+                     "(outside an active swarm). "
+                     "Change approach now; do not repeat failing actions. ")
         if "user_update" in actionable:
             text += "Reassess plan and success criteria against the latest request."
         return text
@@ -828,19 +859,22 @@ class AgentControl:
         window = self.completion_window()
         if window is not None:
             state["completion_validation"] = {"remaining_attempts": max(0, COMPLETION_VALIDATION_ATTEMPTS - window.get("completion_rejections", 0)),
+                                              "reason": window.get("completion_validation_reason", "quota_exhausted"),
                                               "stage_id": self.active_stage()["id"],
                                               "node_id": self.active_dag_node().id if self.active_dag_node() else None}
         return state
 
     def completion_window(self):
-        """Return the persisted per-attempt validation state at exact exhaustion."""
+        """Return validation state at quota exhaustion or a planned convergence gate."""
         stage = self.active_stage()
         if not stage:
             return None
         if self.dag is not None:
             node = self.active_dag_node()
-            return node.result if node and not self.dag_node_available(node, stage) else None
-        return stage if stage["calls"] >= stage["budget"] else None
+            return node.result if node and (not self.dag_node_available(node, stage) or
+                node.result.get("completion_validation_reason") == "convergence") else None
+        return stage if (stage["calls"] >= stage["budget"] or
+                         stage.get("completion_validation_reason") == "convergence") else None
 
     def _completion_receipts(self, stage, node=None):
         ids = list(node.result.get("call_ids", [])) if node else list(stage["call_ids"])
@@ -942,6 +976,7 @@ class AgentControl:
             return [n.to_dict() for n in self.dag.ready(allow_partial=allow_partial)]
         if action == "start":
             node = self.dag.start(node_id, allow_partial=allow_partial)
+            self._reset_convergence()
             self._dag_event("node_started", "running", node,
                             f"Node {node.id} started in stage {node.stage}; budget {node.tool_budget} calls")
             self.checkpoint()
@@ -1026,6 +1061,7 @@ class AgentControl:
             # Initial attempts use their stage envelope; retries use the
             # independent task-wide reserve, even at the ordinary stage cap.
             self.dag.start(node.id, allow_partial=True)
+            self._reset_convergence()
             self._dag_event("node_started", "running", node,
                             f"Node {node.id} started in stage {stage['id']}; "
                             f"{stage_remaining} ordinary stage calls, {self.dag.retry_remaining()} retry calls "
@@ -1066,6 +1102,8 @@ class AgentControl:
         stage = self.active_stage()
         if not stage:
             return
+        if self.completion_window() is not None or self.pending_recovery():
+            raise ValueError("Completion validation or mandatory recovery: no execution calls permitted")
         reads = 0
         node = self.active_dag_node() if self.dag is not None else None
         if self.dag is not None and node is None:
@@ -1133,9 +1171,11 @@ class AgentControl:
         window = self.completion_window()
         if window is not None:
             own, successful = self._completion_receipts(stage, node)
+            reason = ("stagnation detected; remaining attempt allowance is closed"
+                      if window.get("completion_validation_reason") == "convergence" else "quota exhausted")
             return (f"Backend completion validation: stage {stage['id']}" +
                     (f", node {node.id}" if node else "") +
-                    f"; quota exhausted, {max(0, COMPLETION_VALIDATION_ATTEMPTS - window.get('completion_rejections', 0))} submission attempts remain. "
+                    f"; {reason}, {max(0, COMPLETION_VALIDATION_ATTEMPTS - window.get('completion_rejections', 0))} submission attempts remain. "
                     "No ordinary tools are permitted. Submit marked_current_stage_done with successful evidence IDs, "
                     "or marked_current_stage_partial if unfinished (DAG recovery will then expose retry/decomposition choices). "
                     f"Eligible evidence IDs: {canonical(successful)}. Latest admitted receipt: "
@@ -1255,9 +1295,8 @@ class AgentControl:
         else:
             self.flag("stage_forced_partial")
         self.stage_index += 1
-        self.last_progress_round = self.rounds
-        self.active_flags.difference_update({"stage_budget_warning", "stage_inspection_limit",
-                                              "stagnation", "repeated_action", "repeated_observation"})
+        self._reset_convergence()
+        self.active_flags.difference_update({"stage_budget_warning", "stage_inspection_limit"})
         if self.dag is not None:
             self._sync_dag_stages()
         if self.stage_index == len(self.stages):
@@ -1320,7 +1359,7 @@ class AgentControl:
             transition = self.schedule_dag()
         return self.task_state()
 
-    def enforce_stage_limit(self):
+    def enforce_stage_limit(self, *, allow_convergence=True):
         stage = self.active_stage()
         if not stage:
             return None
@@ -1350,6 +1389,21 @@ class AgentControl:
                 return self._recover_node(node, reason)
             if self.dag is None:
                 return self.advance_stage("forced_partial", reason, source="backend")
+        # Check exhaustion/rejection gates first. A last admitted successful
+        # operation must still get its normal evidence-validation opportunity.
+        if (allow_convergence and self.routing_enabled and (node or self.dag is None)
+                and (self.consecutive_failures >= self.thresholds.planned_failure_limit or self._stalled())):
+            target = node.result if node else stage
+            target["completion_validation_reason"] = "convergence"
+            target["completion_validation_open"] = True
+            self.flag("planned_convergence")
+            detail = f"Stage {stage['id']}" + (f", node {node.id}" if node else "")
+            self.milestone(f"{detail}: convergence detected; attempt closed for completion validation",
+                           "Submit completion evidence or report partial", automatic=True, persist=False)
+            self.emit_task_event("planned_convergence", "waiting",
+                                 f"{detail}: stopped ordinary calls; resolve completion or partial before recovery")
+            self.checkpoint()
+            return self.task_state()
         if self.dag is not None:
             transition = self.schedule_dag()
             while transition and self.active_stage() and not self.active_dag_node():
@@ -1440,6 +1494,7 @@ class AgentControl:
             self.mode, self.task_status, self.task_origin, self.task_declared = "structured", "active", "model", True
             self.phase, self.current_step = stages[0]["phase"], stages[0]["id"]
             self.completion, self.verified = None, False
+            self._reset_convergence()
             if self.dag is not None:
                 self.dag.set_stage_specs(stages)
                 self._sync_dag_usage()
@@ -1476,6 +1531,7 @@ class AgentControl:
                 self.stage_tool_counts(stage, previous.get("outcomes", {}))
             self.mode, self.task_status, self.task_origin, self.task_declared = "structured", "active", "resumed", True
             self.plan_update_allowed = True
+            self._reset_convergence()
             if previous["task_status"] == "checking":
                 self.close_task("checking", "Resuming unfinished acceptance verification")
             else:

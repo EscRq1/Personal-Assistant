@@ -63,7 +63,7 @@ flowchart TD
     W --> I
     S -->|20 points| P2[Require begin_task; apply late penalty if warned]
     P2 --> I
-    S -->|Stage limit reached| CV[Completion validation: no ordinary tools]
+    S -->|Stage limit or planned convergence| CV[Completion validation: no ordinary tools]
     CV -->|Valid completion| B
     CV -->|Explicit partial or validation exhausted| A[Checkpoint forced_partial and advance]
     D -->|marked_current_stage_done| B[Checkpoint done and advance]
@@ -74,7 +74,7 @@ flowchart TD
     V -->|Pass| F
     V -->|Failure| R[Partial final response]
     C -->|Final stage forced or earlier partial| R
-    S -->|Convergence stop| H[Pause and persist]
+    S -->|Unplanned convergence stop| H[Pause and persist]
     D -->|stop_task| H
     D -->|cancel_task| Q{User approval}
     Q -->|Decline| I
@@ -150,6 +150,33 @@ importance-based partial recovery policy (retry/decomposition choices if availab
 Five rejected/non-progressing rounds during ordinary execution still trigger the
 existing forced recovery policy. The validation window and admitted evidence
 receipts are persisted and restored without refilling budgets or attempts.
+
+### Planned convergence coordination
+
+Convergence is scoped to the current sequential stage or DAG node attempt.
+Three consecutive tool failures produce a warning; five close the attempt for
+completion validation, even if unused calls remain. The existing eight-round
+no-progress test (repeated observations or consecutive failures) can also close
+an attempt. Gates are evaluated between tool batches; they do not interrupt an
+already admitted batch. Exact quota exhaustion takes precedence and receives
+the usual three completion submissions. Successful new evidence clears the
+failure streak; new stages, nodes, retries and explicit resume reset local
+convergence signals without losing lifetime call totals, evidence or history.
+
+A convergence window has `completion_validation.reason = "convergence"`.
+Ordinary tools are blocked, but successful current-attempt evidence can still
+complete work. A partial report or three invalid submissions uses existing
+recovery: sequential stages advance partial; low-importance DAG nodes advance
+partial; medium/high nodes require a model-selected retry or decomposition.
+Only exhausted recovery options, repeatedly rejected recovery requests, manual
+limits or explicit pause can halt the planned task. Unused allowance on a
+closed attempt is not artificially charged or refunded. A paused validation
+window remains closed to execution on resume, preserving its remaining
+submissions. The model-visible tool catalog and tool choice are unchanged.
+
+Unplanned turns and workers keep the original convergence stop. While an
+ordinary swarm is active, the planned convergence gate is deferred until the
+swarm drains (existing stage budget and rejection limits still apply).
 
 A done report for work with admitted calls must cite successful receipts belonging
 to the current stage or DAG attempt. The backend rejects missing, fabricated,
@@ -248,7 +275,7 @@ remain in `assistant/src/adaptive_routing/task_plan.py`.
   (up to three explicit milestones per stage); automatic checkpoints also record stage transitions.
 - `update_task`: only authorized once per applied user append or resumed new turn. Can
   change future pending stages, objective and criteria, but never reset current/previous budgets.
-- `stop_task`: pause and preserve state. A convergence stop also pauses.
+- `stop_task`: pause and preserve state. Planned convergence opens completion validation; mandatory DAG recovery may pause if no option remains.
 - `resume_task`: explicit same-chat continuation on a new turn. Restores quotas, stage position
   and milestones, not previous tool permissions or verification claims.
 - `cancel_task`: early termination requires direct user's approval via the existing
@@ -434,7 +461,9 @@ mode and task declaration status. The same breakdown is stored in the task check
 | stagnation | 4 rounds without a new successful observation |
 | elapsed_threshold | 180 seconds on a tool-based turn |
 | path_threshold | 6 distinct explicit path arguments (not verified modified files) |
-| convergence_stop | 8 rounds without new successful evidence AND repeated observations or consecutive failures |
+| convergence_stop | Unplanned turns/workers: 8 rounds without new successful evidence AND repeated observations or consecutive failures |
+| planned_convergence_warning | 3 consecutive failures in the current stage/node attempt |
+| planned_convergence | 5 consecutive failures or the existing 8-round no-progress condition; completion validation, not turn-wide stop |
 | context_pressure | estimated prompt and response reserve exceed supplied context size |
 | context_capacity_stop | worker estimated input and response reserve exceed per-worker context hint |
 

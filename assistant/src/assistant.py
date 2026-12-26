@@ -786,7 +786,7 @@ class Controller:
                       f"intents={routing['recent_intent_counts']} "
                       f"lifetime_base={routing['lifetime_base']} counts={routing['tool_counts']} "
                       f"task_declared={control.task_declared}")
-            transition = control.enforce_stage_limit()
+            transition = control.enforce_stage_limit(allow_convergence=ctx.swarm is None)
             if transition:
                 messages.append({"role": "user", "content": "Backend execution state update: " + json.dumps(transition, ensure_ascii=False)})
             if control.task_status in {"completed", "partial", "cancelled", "paused"}:
