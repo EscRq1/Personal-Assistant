@@ -249,6 +249,13 @@ else
   echo "WARNING: requirements.txt not found at repo root; skipping pip install." >&2
 fi
 
+# Cache only the selected ONNX INT8 reranker and its scoring modules. Failure
+# leaves the existing bounded RRF fallback available (e.g. offline install).
+echo "==> Preparing CPU Ettin INT8 reranker"
+if ! python assistant/src/resources/ettin_reranker.py --download; then
+  echo "WARNING: Ettin preparation failed; rerun the command when online. RRF fallback remains available." >&2
+fi
+
 # ---------------------------------------------------------------- Node
 NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
 if [ ! -s "$NVM_DIR/nvm.sh" ]; then

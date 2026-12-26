@@ -1,4 +1,4 @@
-"""Opt-in real engine test. No Electron, sandbox, chat history or Jina needed."""
+"""Opt-in real engine test. No Electron, sandbox, chat history or Ettin needed."""
 import json
 import sys
 from pathlib import Path

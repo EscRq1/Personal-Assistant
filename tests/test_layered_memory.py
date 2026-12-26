@@ -7,7 +7,7 @@ import sqlite3
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "assistant/src"))
 from memory.knowledge_graph import KnowledgeGraph, validate_batch
@@ -331,7 +331,7 @@ class RetrievalTests(unittest.TestCase):
                 {"turn_id": "one", "chat_id": "past", "text": "old project decisions", "rrf": .1}]))
         manager.rag_gate.evaluate_basic.return_value = {"use_rag": True, "route": "memory"}
         bg = Mock()
-        bg.rerank.return_value = [{"document": "[CANDIDATE 0]\nold project decisions", "relevance_score": .9}]
+        bg.rerank.return_value = [{"index": 0, "relevance_score": 9.0}]
         return manager, bg, MemoryRetrievalController(manager, bg)
 
     def test_direct_and_working_skip_heavy_recall(self):
@@ -357,9 +357,30 @@ class RetrievalTests(unittest.TestCase):
         self.assertTrue(c.automatic("recall old decisions")["history"])
         self.assertTrue(c.explicit("recall old decisions")["memories"])
         self.assertEqual(bg.rerank.call_count, 2)
-        bg.rerank.return_value = [{"document":"[CANDIDATE 0]\ntext", "relevance_score": .01}]
+        bg.rerank.return_value = [{"index": 0, "relevance_score": 1.0}]
         self.assertFalse(c.automatic("recall old decisions")["history"])
         bg.rerank.side_effect = RuntimeError("offline weights unavailable")
+        self.assertEqual(c.explicit("recall old decisions")["selection_mode"], "rrf_fallback")
+
+    def test_ettin_cutoff_and_index_mapping(self):
+        m, bg, c = self.make()
+        m.get_memory_candidates_detailed.return_value = [
+            {"turn_id": "a", "chat_id": "past", "text": "duplicate", "rrf": .1},
+            {"turn_id": "b", "chat_id": "past", "text": "duplicate", "rrf": .09},
+        ]
+        bg.rerank.return_value = [
+            {"index": 1, "relevance_score": 8.0},
+            {"index": 0, "relevance_score": 4.0},
+        ]
+        with patch.dict("os.environ", ASSISTANT_RERANK_THRESHOLD="8"):
+            result = c.explicit("recall old decisions")
+            self.assertEqual([r["turn_id"] for r in result["memories"]], ["b"])
+            self.assertEqual(result["selection_mode"], "cpu_reranked")
+        with patch.dict("os.environ", ASSISTANT_RERANK_THRESHOLD="9"):
+            result = c.explicit("recall old decisions")
+            self.assertFalse(result["memories"])
+            self.assertEqual(result["selection_mode"], "cpu_reranked")
+        bg.rerank.return_value = [{"index": 1, "relevance_score": float("nan")}]
         self.assertEqual(c.explicit("recall old decisions")["selection_mode"], "rrf_fallback")
 
     def test_real_gate_conservative_and_personal(self):
@@ -392,7 +413,7 @@ class RetrievalTests(unittest.TestCase):
         self.assertTrue(r["history"])
         log = out.getvalue()
         for field in ("[RAG GATE]", "memory=", "social=", "followup=", "reason=", "best_entity_score=",
-                      "[RAG RRF]", "[RAG RERANK]", "threshold=0.20", "[RAG PACK]"):
+                      "[RAG RRF]", "[RAG RERANK]", "threshold=5.00", "[RAG PACK]"):
             self.assertIn(field, log)
         self.assertNotIn("PRIVATE_QUERY", log)
         self.assertNotIn("old project decisions", log)

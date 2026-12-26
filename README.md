@@ -4,7 +4,7 @@ A Linux desktop assistant that runs language models locally. The Electron interf
 
 - **Local inference** — Choose an engine at startup and switch models from the sidebar.
 - **Shared workers** — Delegate tasks to independent conversations that share the assistant's model weights.
-- **Memory** — Layered recall using Chroma, SQLite FTS5, a source-backed knowledge graph and a CPU-resident Jina reranker.
+- **Memory** — Layered recall using Chroma, SQLite FTS5, a source-backed knowledge graph and a CPU-resident Ettin 32M INT8 (ONNX) reranker.
 - **Tools** — Search the web, inspect the desktop and run code in isolated Docker workspaces.
 - **Adaptive harness** — [Phase-dependent thinking limits, task routing, convergence signals, verification and checkpoints](docs/Adaptive_Harness.md).
 - **Streaming** — Follow reasoning and tool calls, stop a response or add instructions while the assistant is working.
@@ -265,7 +265,7 @@ The router owns slot discovery, request routing and drain checks. The [engine gu
 | Event | Runtime behaviour |
 | --- | --- |
 | Change the assistant model | Load the selected alias on the next request after workers drain. |
-| Run a Jina rerank | Run independently on CPU; preserve the resident inference model and its cache. |
+| Run a Ettin rerank | Run independently on CPU; preserve the resident inference model and its cache. |
 | Stop during decoding | Close the request socket and keep the model resident when the request drains. |
 | Stop during prefill | Stop the managed process group, restart the engine and restore the active alias. |
 | Interrupt a worker | Close its connection. Strata and Basalt wait for the full pool to drain before reusing the worker because the engines assign physical slots. |
@@ -311,7 +311,7 @@ The cache publisher refuses to overwrite an existing directory. To refresh the c
 
 See [Layered memory architecture](docs/Layered_Memory.md) for the retrieval controller, Observer graph tools and CPU model service.
 
-- **Extended RAG** controls automatic prompt-time graph/hybrid/RRF search and CPU Jina reranking.
+- **Extended RAG** controls automatic prompt-time graph/hybrid/RRF search and CPU Ettin INT8 reranking. See [model setup and tuning](docs/Layered_Memory.md#cpu-resident-models).
   **Memory retrieval tool** separately grants per-turn explicit `memory_call` access
   (or the model can request approval). Profile, notebook and current-chat context
   stay available even with both switches off. Terminal RAG logs explain all automatic decisions.

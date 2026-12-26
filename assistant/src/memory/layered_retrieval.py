@@ -1,10 +1,12 @@
 """One bounded retrieval policy for prompt-time and explicit memory recall."""
 import json
+import math
 import re
 import time
 from dataclasses import dataclass
 
 from tools.estimate_tokens import estimate_tokens
+from resources.ettin_reranker import relevance_threshold
 
 HISTORICAL = re.compile(r"\b(previous(?:ly)?|earlier|past|histor(?:y|ical)|last (?:time|week|month|year)|used to|changed|before|remember|recall|we discussed|we talked about|what did we|how did we|what have we)\b", re.I)
 PROCEDURAL = re.compile(r"\b(how (?:to|did|do we|can we)|fix|solve|solution|workflow|patch|debug|implement|configure|setup|procedure)\b", re.I)
@@ -89,12 +91,13 @@ class MemoryRetrievalController:
         if not candidates or cancelled(ctx):
             return [], "cancelled" if cancelled(ctx) else "empty"
         docs = []
-        for i, candidate in enumerate(candidates):
+        for candidate in candidates:
             value = candidate["text"]
             if len(value) > 4000:
                 value = value[:2000] + "\n[...omitted...]\n" + value[-2000:]
-            docs.append(f"[CANDIDATE {i}]\n{value}")
+            docs.append(value)
         try:
+            threshold = relevance_threshold()
             rerank_start = time.perf_counter()
             results = self.background.rerank(query, docs, min(top_n, len(docs)),
                 cancel=ctx.cancel_event if ctx is not None else None)
@@ -102,21 +105,24 @@ class MemoryRetrievalController:
                 return [], "cancelled"
             selected, seen, scores = [], set(), []
             for result in results or []:
-                score = float(result.get("relevance_score", 0))
+                score = float(result["relevance_score"])
+                if not math.isfinite(score):
+                    raise ValueError("Non-finite reranking score")
                 scores.append(score)
-                if score < 0.20:
+                if score < threshold:
                     continue
-                match = re.match(r"^\[CANDIDATE (\d+)\]", str(result.get("document", "")))
-                index = int(match.group(1)) if match else result.get("index")
+                index = result.get("index")
                 if type(index) is int and 0 <= index < len(candidates) and index not in seen:
                     seen.add(index)
                     selected.append(dict(candidates[index], relevance_score=score))
             # A successful negative rerank is not a model failure.
-            print(f"[RAG RERANK] device=cpu returned={len(scores)} scores={','.join(f'{x:.3f}' for x in scores) or '-'} "
-                  f"threshold=0.20 below_threshold={sum(x < .20 for x in scores)} selected={len(selected[:top_n])} "
+            print(f"[RAG RERANK] model=ettin-32m-int8 device=cpu score_type=raw returned={len(scores)} scores={','.join(f'{x:.3f}' for x in scores) or '-'} "
+                  f"threshold={threshold:.2f} below_threshold={sum(x < threshold for x in scores)} selected={len(selected[:top_n])} "
                   f"elapsed={time.perf_counter()-rerank_start:.3f}s", flush=True)
             return selected[:top_n], "cpu_reranked"
         except Exception as exc:
+            if cancelled(ctx):
+                return [], "cancelled"
             print(f"[MEMORY] CPU reranker unavailable; using bounded RRF fallback: {exc}")
             return candidates[:min(3, top_n)], "rrf_fallback"
 

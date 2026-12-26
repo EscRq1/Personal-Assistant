@@ -32,17 +32,43 @@ automatic recall is for the original input, not a new recall for every append.
 ## CPU resident models
 
 `resources.background_model_manager.BackgroundModelManager` lazily loads the
-cached Jina reranker on the first hybrid recall, serializes CPU requests,
-retains it in RAM across assistant/Observer model switches and releases it at
-backend shutdown. It intentionally has no GPU resource dependency.
-Jina uses CPU float32 and a default four intra-op PyTorch threads. Set
-`ASSISTANT_RERANK_THREADS=6` (or another positive thread count) before launch
-to tune CPU contention. This is process-wide for PyTorch, not a CPU affinity
-or hard reservation for LLM expert threads. Model files must already be cached;
-no new model download is initiated. If loading/reranking fails, recall falls
-back to at most three RRF candidates. A successful low-relevance result is not
-treated as an error and does not trigger irrelevant fallback injection.
-CPU throughput and cached Jina v3 CPU compatibility need workstation testing.
+cached Ettin 32M INT8 reranker on the first hybrid recall, serializes CPU
+requests, retains it in RAM across assistant/Observer model switches and
+releases it at backend shutdown. It intentionally has no GPU resource
+dependency. The published quantized ONNX backbone is approximately 32 MB,
+excluding the tokenizer, scoring head and runtime buffers. ONNX Runtime runs the published INT8 backbone directly; NumPy applies the
+original CLS pooling, dense/GELU, LayerNorm and final dense scoring layers
+from the published safetensors files. No Sentence Transformers or Optimum
+installation is required, and no sigmoid is applied to raw scores.
+
+The full setup installs the ONNX dependency and attempts to cache the model.
+To upgrade an existing venv without rerunning full setup:
+
+```bash
+.venv/bin/python -m pip install onnxruntime safetensors
+.venv/bin/python assistant/src/resources/ettin_reranker.py --download
+```
+
+This explicit download also checks that the model scores a simple relevant
+passage highest and reports three warmed 24-pair timings. Omitting
+`--download` repeats the smoke benchmark offline. The existing Transformers and Hugging Face Hub packages handle tokenization
+and downloading. Do not reinstall all requirements just to update the reranker.
+Runtime recall always uses cached files, never exports an FP32 model or downloads weights.
+
+| Environment variable | Default | Role |
+|---|---|---|
+| `ASSISTANT_RERANK_VARIANT` | `avx512_vnni` | Published INT8 ONNX artifact; use `avx2`, `avx512` or `arm64` for other CPUs and rerun the download. |
+| `ASSISTANT_RERANK_THREADS` | 4 | ONNX intra-op threads, bounded by CPU count; no global PyTorch thread change. |
+| `ASSISTANT_RERANK_BATCH_SIZE` | 8 | Documents per batch (1–24); cancellation checked between batches. |
+| `ASSISTANT_RERANK_MAX_LENGTH` | 512 | Combined query/document token cap (64–7999); longer pairs are truncated. |
+| `ASSISTANT_RERANK_THRESHOLD` | 5.0 | Provisional **raw** score cutoff; not a probability or calibrated relevance measure. |
+
+ONNX thread spinning is disabled and inference uses the CPU provider.
+Missing weights or failed inference fall back to at most three RRF candidates.
+Successful low-relevance results do not trigger irrelevant fallback injection.
+Ettin is trained for English; verify quality on other languages and long
+technical records. No database or vector index migration is required.
+Real CPU latency, accuracy and local score cutoff require workstation testing.
 
 ## Layered retrieval
 
@@ -58,7 +84,7 @@ The deterministic `MemoryRetrievalController` routes direct/social,
 current-context, personal/structured, layered and deep/explicit recall.
 Exact personal fact recall can skip neural reranking. When episodic retrieval
 is needed, the existing hybrid candidate generator runs, with at most 24
-candidates passed to CPU Jina. Explicit `memory_call` uses this same
+candidates passed to CPU Ettin. Explicit `memory_call` uses this same
 controller instead of switching to Observer. Long prompts use a bounded
 query excerpt rather than disabling RAG. Memory injection is bounded by
 separate token budgets (semantic 1800, procedure 900, episodic 3000 maximum;
@@ -84,7 +110,7 @@ matches can start cheap structured recall even when the old long-term gate
 would skip it. Personal fact queries try graph recall first; a miss falls back
 to episodic recall when the basic gate requested memory. Historical/procedural
 memory intent uses layered recall. Simple generic questions and greetings
-avoid the heavy pipeline. The RRF and Jina acceptance thresholds are unchanged.
+avoid the heavy pipeline. The RRF candidate policy is unchanged; the raw Ettin score uses its own configurable cutoff.
 
 Each allowed automatic or explicit recall prints the following diagnostics
 without the raw prompt or recalled text:
@@ -96,7 +122,7 @@ without the raw prompt or recalled text:
 - `[MEMORY ROUTER]`: chosen layer, exact entity score, graph/history decision.
 - `[RAG PLAN]`: graph result count and episodic fallback reason.
 - `[RAG RRF]`, `[RAG RERANK]`: candidate counts, numeric scores, elapsed times
-  and Jina's unchanged 0.20 cutoff. Missing CPU weights use existing bounded RRF fallback.
+  and the configured raw Ettin cutoff (initially 5.0). Missing CPU weights use existing bounded RRF fallback.
 - `[RAG RESULT]`, `[RAG PACK]`: selected records, approximate packed tokens and time.
 - `[RAG INJECT]`: actual history record count (maximum six in the main prompt),
   graph/procedural/profile character counts; this runs after both CPU recall
@@ -208,7 +234,7 @@ chats, invalid sources, atomic retry, no-extraction chats, retrieval routing,
 negative reranking, fallback, model residency and cancellation. The existing
 engine tests exercise CPU reranking without switching GPU residency when
 their dependencies are available. Live Strata/llama/Basalt inference and real
-Jina CPU latency remain unverified in the patch-build environment.
+Ettin CPU latency remain unverified in the patch-build environment.
 
 On the workstation, enable Extended RAG (Memory retrieval tool may stay off), send a memory-related prompt while
 a large assistant is cold, compare loader and [CPU MEMORY] logs, and confirm

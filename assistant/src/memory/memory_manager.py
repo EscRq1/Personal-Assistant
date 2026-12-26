@@ -643,7 +643,7 @@ class MemoryManager:
         )[:fusion_limit]
 
     # ============================================================
-    # Jina
+    # Ettin
     # ============================================================
 
     # ============================================================
@@ -771,7 +771,7 @@ class MemoryManager:
 
         Chroma always returns nearest neighbours. A neighbour is not
         automatically a relevant memory, so this stage is deliberately
-        conservative before we spend VRAM on Jina.
+        conservative before we run CPU reranking.
         """
         if not distances:
             return False, 0.0, "weak"

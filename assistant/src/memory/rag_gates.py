@@ -246,7 +246,7 @@ class RAGGate:
       - generic knowledge -> no automatic RAG
 
     The gate decides *whether* long-term retrieval is worth doing.
-    Chroma/hybrid retrieval + Jina decide *what* is relevant.
+    Chroma/hybrid retrieval + Ettin decide *what* is relevant.
     """
 
     def __init__(self):
