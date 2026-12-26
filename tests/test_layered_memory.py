@@ -13,7 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "assistant/src"))
 from memory.knowledge_graph import KnowledgeGraph, validate_batch
 from memory.observer_graph import finalize_graph, TOOLS, chunks, source_passages, prepare_batch
 from memory.layered_retrieval import MemoryRetrievalController, route_query
-from memory.preparation import prepare_turn
+from memory.preparation import prepare_turn, recall_skip_reason
+from memory.rag_gates import RAGGate
 from resources.background_model_manager import BackgroundModelManager
 
 
@@ -59,6 +60,34 @@ class GraphTests(unittest.TestCase):
         self.graph.delete_chat("old")
         self.assertEqual(self.graph.lookup("Rig"), [])
         self.assertEqual(self.graph.search("Workstation"), [])
+
+    def test_browse_directory_filters_aliases_properties_and_link_navigation(self):
+        turns = [turn(1, "Workstation (Rig) has 64 GB RAM and runs Linux")]
+        batch = property_batch(1, 64, "Workstation (Rig) has 64 GB RAM", aliases=["Rig"])
+        batch["entities"].append({"id": "os", "name": "Linux", "type": "software", "aliases": []})
+        batch["assertions"].append({"subject": "pc", "predicate": "runs", "kind": "relationship",
+                                    "target": "os", "role": "user", "turn": 1, "quote": "runs Linux"})
+        self.graph.commit("chat", turns, [batch], "2026")
+        page = self.graph.browse_entities(limit=1)
+        self.assertEqual(page["total"], 2)
+        self.assertTrue(page["has_more"])
+        self.assertNotEqual(page["entities"][0]["id"], self.graph.browse_entities(offset=1, limit=1)["entities"][0]["id"])
+        self.assertEqual(self.graph.browse_entities(entity_type="hardware")["total"], 1)
+        for q in ("rig", "workstation", "ram gb", "64"):
+            self.assertEqual(self.graph.browse_entities(q)["entities"][0]["name"], "Workstation")
+        pc = self.graph.browse_entities("rig")["entities"][0]["id"]
+        details = self.graph.entity_details(pc)
+        self.assertIn("Rig", details["entity"]["aliases"])
+        related = next(a for a in details["assertions"] if a["kind"] == "relationship")
+        self.assertEqual(self.graph.entity_details(related["target_id"])["entity"]["name"], "Linux")
+        self.assertEqual(related["subject_id"], pc)
+        self.assertEqual(related["sources"][0]["quote"], "runs Linux")
+        self.assertIsNone(self.graph.entity_details("0"*32))
+        with self.assertRaises(ValueError):
+            self.graph.entity_details("invalid")
+        for kwargs in ({"limit": 61}, {"offset": -1}, {"entity_type": "unknown"}):
+            with self.assertRaises(ValueError):
+                self.graph.browse_entities(**kwargs)
 
     def test_invalid_source_and_unknown_entity_rollback(self):
         turns = [turn(1, "Workstation has 64 GB RAM")]
@@ -332,6 +361,49 @@ class RetrievalTests(unittest.TestCase):
         self.assertFalse(c.automatic("recall old decisions")["history"])
         bg.rerank.side_effect = RuntimeError("offline weights unavailable")
         self.assertEqual(c.explicit("recall old decisions")["selection_mode"], "rrf_fallback")
+
+    def test_real_gate_conservative_and_personal(self):
+        gate = RAGGate()
+        for q, expected in (
+            ("Hello", "direct"),
+            ("Implement a simple function", "direct"),
+            ("What is a RAG pipeline?", "direct"),
+            ("What is a university?", "direct"),
+            ("what about this", "working"),
+            ("What GPU do I have?", "structured"),
+            ("What is my RAM capacity?", "structured"),
+            ("What did we decide about the project?", "layered"),
+            ("Use memory to find previous decisions", "deep_recall"),
+        ):
+            with self.subTest(query=q):
+                result = gate.evaluate_basic(q)
+                self.assertEqual(route_query(q, result).mode, expected)
+        q = "What is Linux?"
+        self.assertEqual(route_query(q, gate.evaluate_basic(q), entity_match=True).mode, "structured")
+
+    def test_logs_score_and_outcome_without_raw_query_or_source(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        m, bg, c = self.make()
+        m.rag_gate = RAGGate()
+        out = StringIO()
+        with redirect_stdout(out):
+            r = c.automatic("Recall our PRIVATE_QUERY decisions")
+        self.assertTrue(r["history"])
+        log = out.getvalue()
+        for field in ("[RAG GATE]", "memory=", "social=", "followup=", "reason=", "best_entity_score=",
+                      "[RAG RRF]", "[RAG RERANK]", "threshold=0.20", "[RAG PACK]"):
+            self.assertIn(field, log)
+        self.assertNotIn("PRIVATE_QUERY", log)
+        self.assertNotIn("old project decisions", log)
+
+    def test_auto_gate_independent_of_tool_permission(self):
+        for auto in (True, False):
+            for explicit in (True, False):
+                ctx = SimpleNamespace(extended_rag=auto, memory_access=explicit, cancel_event=threading.Event())
+                self.assertEqual(recall_skip_reason(ctx), None if auto else "extended_rag_disabled")
+                ctx.cancel_event.set()
+                self.assertEqual(recall_skip_reason(ctx), "cancelled")
 
     def test_cpu_model_resident_independent_of_gpu(self):
         model, factory = Mock(), Mock()

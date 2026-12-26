@@ -139,6 +139,24 @@ ipcMain.handle('memory-graph-search', async (event, query) => {
     const result = await postJson('/memory/graph?query=' + encodeURIComponent(query), {}, http, 'GET');
     return JSON.parse(result.body);
 });
+ipcMain.handle('memory-graph-browse', async (event, options) => {
+    if (!trustedSettingsFrame(event) || !options || typeof options !== 'object' ||
+        typeof options.query !== 'string' || options.query.length > 500 ||
+        typeof options.type !== 'string' || options.type.length > 32 ||
+        !Number.isSafeInteger(options.offset) || options.offset < 0 ||
+        !Number.isSafeInteger(options.limit) || options.limit < 1 || options.limit > 60)
+        throw new Error("Untrusted or invalid memory request");
+    const params = new URLSearchParams({query: options.query, entity_type: options.type,
+        offset: String(options.offset), limit: String(options.limit)});
+    const result = await postJson('/memory/graph/entities?' + params, {}, http, 'GET');
+    return JSON.parse(result.body);
+});
+ipcMain.handle('memory-graph-entity', async (event, entityId) => {
+    if (!trustedSettingsFrame(event) || typeof entityId !== 'string' || !/^[0-9a-f]{32}$/.test(entityId))
+        throw new Error("Untrusted or invalid entity request");
+    const result = await postJson('/memory/graph/entity?entity_id=' + encodeURIComponent(entityId), {}, http, 'GET');
+    return JSON.parse(result.body);
+});
 ipcMain.handle('run-settings-write', (event, changes) => {
     if (!trustedSettingsFrame(event) || shutdownStarted) throw new Error("Settings update unavailable");
     settingsWrites = settingsWrites.catch(() => {}).then(async () => {

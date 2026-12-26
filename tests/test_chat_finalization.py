@@ -128,14 +128,16 @@ class Tests(unittest.TestCase):
         self.assertEqual(save()[0]["chat_id"], key)
         self.assertEqual(self.history.rows[key][1]["notSaved"], 0)
 
-    def test_rag_master_switch(self):
-        ctx = SimpleNamespace(extended_rag=False, memory_access=True, cancel_event=threading.Event())
-        tools = [{"function": {"name": name}} for name in ("memory_call", "ask_memory_access", "write_notebook")]
-        self.assertFalse(has_tool_access(ctx, "memory"))
-        self.assertEqual([t["function"]["name"] for t in filter_desktop_tools(tools, ctx)], ["write_notebook"])
-        self.assertEqual(ask_tool_access(ctx, "memory", "find old conversation")["status"], "disabled")
-        ctx.extended_rag = True
-        self.assertTrue(has_tool_access(ctx, "memory"))
+    def test_rag_switch_independent_of_explicit_tool(self):
+        from memory.preparation import recall_skip_reason
+        for auto in (False, True):
+            for explicit in (False, True):
+                ctx = SimpleNamespace(extended_rag=auto, memory_access=explicit, cancel_event=threading.Event())
+                tools = [{"function": {"name": name}} for name in ("memory_call", "ask_memory_access", "write_notebook")]
+                self.assertEqual(recall_skip_reason(ctx), None if auto else "extended_rag_disabled")
+                self.assertEqual(has_tool_access(ctx, "memory"), explicit)
+                self.assertEqual([t["function"]["name"] for t in filter_desktop_tools(tools, ctx)],
+                                 ["memory_call" if explicit else "ask_memory_access", "write_notebook"])
 
 
 if __name__ == "__main__":

@@ -2060,30 +2060,3 @@ function showApprovalCard(request, generationId) {
         Math.max(1, Math.min(request.expires_in_seconds || 300, 300)) * 1000);
     approvalCards.set(request.id, {card, timer});
 }
-
-const graphQuery = document.getElementById("memory-graph-query");
-const graphSearch = document.getElementById("memory-graph-search");
-const graphResults = document.getElementById("memory-graph-results");
-if (graphSearch && graphQuery && graphResults) {
-    graphSearch.addEventListener("click", async () => {
-        const query = graphQuery.value.trim();
-        if (!query) { graphResults.textContent = ""; return; }
-        graphSearch.disabled = true;
-        graphResults.textContent = "Searching…";
-        try {
-            const result = await window.electronAPI.searchMemoryGraph(query);
-            if (result.error) throw new Error(result.error);
-            const entities = result.entities.map(e => e.name + " (" + e.type + ")");
-            const assertions = result.assertions.map(a =>
-                a.subject + " · " + a.predicate + " · " + String(a.object) +
-                " [" + a.status + "]\n" +
-                a.sources.map(s => "  " + s.role + " · " + s.chat_id + " / turn " + s.turn + ": " + s.quote).join("\n"));
-            graphResults.textContent = [...entities, ...assertions].join("\n\n") || "No matching finalized knowledge.";
-        } catch (error) {
-            graphResults.textContent = "Knowledge search unavailable.";
-        } finally { graphSearch.disabled = false; }
-    });
-    graphQuery.addEventListener("keydown", event => {
-        if (event.key === "Enter") { event.preventDefault(); graphSearch.click(); }
-    });
-}

@@ -311,10 +311,10 @@ The cache publisher refuses to overwrite an existing directory. To refresh the c
 
 See [Layered memory architecture](docs/Layered_Memory.md) for the retrieval controller, Observer graph tools and CPU model service.
 
-- **Extended RAG** is a master switch above the per-turn Memory retrieval permission.
-  Off skips automatic graph/hybrid/RRF search and CPU Jina reranking and hides historical memory
-  tools (including their approval requests). Profile, notebook and current-chat context
-  stay available.
+- **Extended RAG** controls automatic prompt-time graph/hybrid/RRF search and CPU Jina reranking.
+  **Memory retrieval tool** separately grants per-turn explicit `memory_call` access
+  (or the model can request approval). Profile, notebook and current-chat context
+  stay available even with both switches off. Terminal RAG logs explain all automatic decisions.
 - **Defer Observer until shutdown** checkpoints completed turns immediately under
   `New Chat N` (or the chat's existing title). In standard mode, leaving a chat
   finalizes it immediately; in deferred mode, leaving only checkpoints it. Explicit

@@ -1,5 +1,12 @@
 import re
-from rapidfuzz import fuzz
+try:
+    from rapidfuzz import fuzz
+except ImportError:
+    from difflib import SequenceMatcher
+    class fuzz:
+        @staticmethod
+        def ratio(a, b):
+            return 100 * SequenceMatcher(None, a, b).ratio()
 
 
 CONVERSATIONAL_ANCHORS = {
@@ -49,9 +56,12 @@ MEMORY_ANCHORS = (
     "previously",
     "as before",
     "like before",
-    "that issue",
-    "that problem",
-    "that thing",
+    "how did we",
+    "what did we",
+    "what have we",
+    "recall",
+    "past conversation",
+    "we implemented",
 )
 
 
@@ -70,6 +80,8 @@ TEMPORAL_ANCHORS = (
 
 PERSONAL_ANCHORS = (
     "my ",
+    "our ",
+    "mine",
     "i'm ",
     "im ",
     "i am ",
@@ -95,10 +107,6 @@ EXPLICIT_RAG_ANCHORS = (
     "use memory",
     "use my memory",
     "use history",
-    "automatic rag",
-    "rag pipeline",
-    "rag search",
-    "rag retrieval",
     "retrieve from rag",
     "retrieve from memory",
     "retrieve from history",
@@ -165,6 +173,9 @@ PROFILE_TOPIC_ANCHORS = (
     "internship",
     "internships",
     "research",
+    "hardware", "workstation", "gpu", "gpus", "cpu", "ram", "vram",
+    "project", "repository", "repo", "model", "models", "engine", "observer",
+    "configuration", "setup", "assistant", "harness", "memory",
 )
 
 
@@ -212,6 +223,15 @@ def normalize_query(text: str) -> str:
     text = re.sub(r"\s+", " ", text)
     return text.strip()
 
+
+
+def has_phrase(query, anchor):
+    return bool(re.search(r"(?<!\w)" + re.escape(anchor) + r"(?!\w)", query))
+
+
+def personal_fact(query):
+    return bool(re.search(r"\b(?:what|which|who|where|how much|how many|tell me|do i have|how fast)\b", query)
+                and re.search(r"\b(?:my|our|mine|about me|i have)\b", query))
 
 
 class RAGGate:
@@ -262,35 +282,19 @@ class RAGGate:
         )
 
     def _contextual_followup_score(self, query: str) -> float:
-        words = query.split()
-        if len(words) < 3:
-            return 0.0
-
-        best = 0.0
-        for anchor in self._followup_anchors:
-            if query.startswith(anchor):
-                best = max(best, 1.0)
-                continue
-
-            # Avoid fuzzy partial matching on very short utterances.
-            if len(words) >= 5:
-                best = max(
-                    best,
-                    fuzz.partial_ratio(query, anchor) / 100.0,
-                )
-
-        return best
+        return float(any(query == a or query.startswith(a + " ")
+                         for a in self._followup_anchors))
 
     def _explicit_memory_score(self, query: str) -> float:
         score = 0.0
 
-        if any(anchor in query for anchor in self._memory_anchors):
+        if any(has_phrase(query, anchor) for anchor in self._memory_anchors):
             score += 0.75
 
-        if any(anchor in query for anchor in self._temporal_anchors):
+        if any(has_phrase(query, anchor) for anchor in self._temporal_anchors):
             score += 0.20
 
-        if any(anchor in query for anchor in self._personal_anchors):
+        if any(has_phrase(query, anchor) for anchor in self._personal_anchors):
             score += 0.15
 
         return min(score, 1.0)
@@ -299,7 +303,7 @@ class RAGGate:
         matched = sum(
             1
             for anchor in self._profile_topic_anchors
-            if anchor in query
+            if has_phrase(query, anchor)
         )
 
         if matched == 0:
@@ -311,7 +315,7 @@ class RAGGate:
         )
 
     def _explicit_rag_score(self, query: str) -> float:
-        if any(anchor in query for anchor in self._explicit_rag_anchors):
+        if any(has_phrase(query, anchor) for anchor in self._explicit_rag_anchors):
             return 1.0
         return 0.0
 
@@ -374,7 +378,7 @@ class RAGGate:
         # Stage 0: hard trivial/social stop.
         # --------------------------------------------------------
         fuzzy_social = self._fuzzy_social_score(query)
-        if self._is_trivial_social(query):
+        if self._is_trivial_social(query) and not (self._explicit_rag_score(query) or self._explicit_memory_score(query) >= 0.55 or personal_fact(query)):
             return {
                 **base,
                 "route": "none",
@@ -390,10 +394,11 @@ class RAGGate:
         explicit_rag = self._explicit_rag_score(query)
         profile_topic = self._profile_topic_score(query)
         personal = any(
-            anchor in query
+            has_phrase(query, anchor)
             for anchor in self._personal_anchors
         )
 
+        base.update(personal=personal, personal_fact=personal_fact(query))
         # --------------------------------------------------------
         # Explicit retrieval always wins.
         # --------------------------------------------------------
@@ -440,9 +445,10 @@ class RAGGate:
         # Generic questions like "what is a master's degree?" are not.
         # --------------------------------------------------------
         if (
-            profile_topic >= 0.45
+            (profile_topic >= 0.45 and personal or personal_fact(query))
             and personal
-            and (memory >= 0.25 or followup >= 0.50)
+            and (memory >= 0.25 or followup >= 0.50 or personal_fact(query)
+                 or any(has_phrase(query, a) for a in ("my", "our", "mine")))
         ):
             confidence = max(
                 profile_topic,

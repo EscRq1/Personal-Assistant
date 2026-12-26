@@ -1466,6 +1466,82 @@ input:checked + .slider:before {
     .swarm-dashboard *, .swarm-dashboard *::before, .swarm-dashboard *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
 }
 
-.hm-memory-search { display: flex; gap: 6px; margin-top: 8px; }
-.hm-memory-search input { flex: 1; min-width: 0; }
-#memory-graph-results { max-height: 230px; overflow: auto; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Knowledge browser: a proper modal, independent of the narrow settings panel. */
+.kg-open, .kg-dialog button, .kg-dialog input, .kg-dialog select {
+    font: inherit; color: var(--text-1); background: var(--bg-elev-2);
+    border: 1px solid var(--border); border-radius: 8px; box-sizing: border-box;
+}
+.kg-open { width: 100%; display: flex; justify-content: space-between; gap: 8px;
+    align-items: center; padding: 10px 12px; font-size: 13px; cursor: pointer; text-align: left; }
+.kg-open:hover, .kg-dialog button:hover:not(:disabled) { background: var(--bg-hover); }
+.kg-dialog { width: min(1000px, calc(100vw - 40px)); max-width: calc(100vw - 24px);
+    height: min(720px, calc(100dvh - 40px)); max-height: calc(100dvh - 24px);
+    box-sizing: border-box; margin: auto; padding: 0; border: 1px solid var(--border);
+    border-radius: 16px; background: var(--bg-main); color: var(--text-1);
+    font: 13px/1.5 var(--font); overflow: hidden; box-shadow: 0 18px 60px #0008; }
+.kg-dialog::backdrop { background: rgba(0,0,0,.65); }
+.kg-shell { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.kg-header { display: flex; align-items: flex-start; justify-content: space-between;
+    gap: 12px; padding: 20px 24px 14px; }
+.kg-header h2 { margin: 0; font-size: 22px; font-weight: 650; }
+.kg-header p { margin: 4px 0 0; color: var(--text-2); }
+.kg-dialog button { cursor: pointer; padding: 7px 11px; }
+.kg-dialog button:disabled { opacity: .45; cursor: default; }
+.kg-dialog .kg-icon { flex: none; background: transparent; font-size: 21px; line-height: 1; }
+.kg-dialog :focus-visible, .kg-open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.kg-stats { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 8px;
+    padding: 0 24px 15px; }
+.kg-stat { border: 1px solid var(--border-soft); background: var(--bg-elev);
+    border-radius: 10px; padding: 9px 12px; min-width: 0; }
+.kg-stat strong { display: block; font-size: 20px; font-variant-numeric: tabular-nums; line-height: 1.3; }
+.kg-stat span, .kg-status, .kg-muted { color: var(--text-2); font-size: 12px; overflow-wrap: anywhere; }
+.kg-body { display: grid; grid-template-columns: minmax(240px, 31%) minmax(0,1fr);
+    flex: 1; min-height: 0; border-top: 1px solid var(--border-soft); }
+.kg-directory { display: flex; flex-direction: column; min-height: 0; min-width: 0;
+    border-right: 1px solid var(--border-soft); background: var(--bg-sidebar); }
+.kg-directory-tools { padding: 14px 15px 6px; }
+.kg-label { display: block; font-weight: 600; margin-bottom: 6px; }
+.kg-dialog input, .kg-dialog select { min-width: 0; width: 100%; padding: 9px; }
+.kg-filter-row { display: flex; gap: 8px; margin-top: 8px; }
+.kg-filter-row select { flex: 1; }
+.kg-status { margin: 8px 0 0; min-height: 18px; }
+.kg-entities { flex: 1; min-height: 0; overflow-y: auto; padding: 5px 9px; }
+.kg-dialog .kg-entity { display: block; width: 100%; background: transparent;
+    border-color: transparent; text-align: left; padding: 10px; margin: 2px 0;
+    overflow-wrap: anywhere; }
+.kg-dialog .kg-entity[aria-current="true"] { background: var(--accent-dim); border-color: var(--accent); }
+.kg-entity strong { display: block; font-size: 13px; font-weight: 600; }
+.kg-meta { display: flex; flex-wrap: wrap; gap: 5px 9px; align-items: center; margin-top: 3px; }
+.kg-pagination { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;
+    padding: 10px; gap: 5px; border-top: 1px solid var(--border-soft); color: var(--text-2); font-size: 12px; }
+.kg-detail { min-width: 0; min-height: 0; overflow: auto; padding: 17px 24px; }
+.kg-detail-nav button:not([hidden]) { margin-bottom: 12px; }
+.kg-detail h3 { margin: 0; font-size: 21px; font-weight: 650; overflow-wrap: anywhere; }
+.kg-detail h4 { margin: 18px 0 8px; font-size: 13px; font-weight: 650; color: var(--text-2); }
+.kg-tag { color: var(--text-2); background: var(--bg-elev-2); border: 1px solid var(--border-soft);
+    padding: 2px 7px; border-radius: 5px; font-size: 11px; overflow-wrap: anywhere; }
+.kg-tag.kg-active { color: #a8dab5; background: #81c99512; }
+.kg-tag.kg-historical { color: #fdd663; background: #fdd66312; }
+.kg-assertion { border: 1px solid var(--border-soft); background: var(--bg-elev);
+    border-radius: 9px; padding: 12px; margin-bottom: 8px; overflow-wrap: anywhere; min-width: 0; }
+.kg-assertion-label { color: var(--text-2); font-size: 12px; margin: 7px 0 3px; }
+.kg-value { white-space: pre-wrap; font-size: 14px; overflow-wrap: anywhere; }
+.kg-dialog .kg-link { border: 0; background: transparent; color: var(--accent); padding: 0;
+    font: inherit; text-align: left; text-decoration: underline; overflow-wrap: anywhere; }
+.kg-evidence { margin-top: 9px; border-top: 1px solid var(--border-soft); padding-top: 7px; }
+.kg-evidence summary { cursor: pointer; color: var(--text-2); }
+.kg-source { border-left: 2px solid var(--border); margin: 9px 0; padding-left: 10px; }
+.kg-source blockquote { margin: 5px 0; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text-1); }
+.kg-empty { color: var(--text-2); padding: 10px; overflow-wrap: anywhere; }
+@media (max-width: 620px) {
+    .kg-dialog { width: calc(100vw - 16px); max-width: none; height: calc(100dvh - 16px); max-height: none; }
+    .kg-header { padding: 12px; }
+    .kg-stats { grid-template-columns: repeat(2,minmax(0,1fr)); padding: 0 12px 10px; }
+    .kg-body { grid-template-columns: minmax(0,1fr); grid-template-rows: minmax(155px, 44%) minmax(0,1fr); }
+    .kg-directory { border-right: 0; border-bottom: 1px solid var(--border-soft); }
+    .kg-directory-tools { padding: 7px 10px 2px; }
+    .kg-detail { padding: 12px; }
+    .kg-stat { padding: 5px 10px; }
+    .kg-pagination { padding: 5px 10px; }
+}

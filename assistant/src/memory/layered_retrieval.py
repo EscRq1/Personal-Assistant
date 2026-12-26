@@ -1,13 +1,14 @@
 """One bounded retrieval policy for prompt-time and explicit memory recall."""
 import json
 import re
+import time
 from dataclasses import dataclass
 
 from tools.estimate_tokens import estimate_tokens
 
-HISTORICAL = re.compile(r"\b(previous|earlier|past|histor(?:y|ical)|last (?:week|month|year)|used to|changed|before|remember|recall)\b", re.I)
+HISTORICAL = re.compile(r"\b(previous(?:ly)?|earlier|past|histor(?:y|ical)|last (?:time|week|month|year)|used to|changed|before|remember|recall|we discussed|we talked about|what did we|how did we|what have we)\b", re.I)
 PROCEDURAL = re.compile(r"\b(how (?:to|did|do we|can we)|fix|solve|solution|workflow|patch|debug|implement|configure|setup|procedure)\b", re.I)
-PERSONAL = re.compile(r"\b(my|mine|our|we|i|me|его|мой|моя|мои|наш|мы)\b", re.I)
+PERSONAL = re.compile(r"\b(my|mine|our|мой|моя|мои|наш)\b", re.I)
 
 
 @dataclass(frozen=True)
@@ -33,9 +34,11 @@ def route_query(query, basic, *, explicit=False, entity_match=False):
         return RetrievalRoute("direct")
     if basic.get("route") == "current_context" and not entity_match and not historical:
         return RetrievalRoute("working")
-    if not historical and not procedural and ((entity_match and basic.get("use_rag")) or PERSONAL.search(query)):
+    if basic.get("use_rag") and (historical or procedural or basic.get("reason") == "memory_intent"):
+        return RetrievalRoute("layered", True, True, procedural, historical)
+    if entity_match or basic.get("reason") == "personal_profile_topic":
         return RetrievalRoute("structured", True)
-    if basic.get("use_rag") or (entity_match and (historical or procedural)):
+    if basic.get("use_rag"):
         return RetrievalRoute("layered", True, True, procedural, historical)
     if PERSONAL.search(query) and not procedural:
         return RetrievalRoute("personal", True)
@@ -76,11 +79,15 @@ class MemoryRetrievalController:
         self.background = background
 
     def _episodic(self, query, *, top_n, exclude_chat_id, ctx):
+        started = time.perf_counter()
         candidates = self.manager.get_memory_candidates_detailed(
             query, conversation_limit=5, turns_per_conversation=6,
             exclude_chat_id=exclude_chat_id)[:24]
+        rrf_scores = ",".join(f"{float(c.get('rrf', 0)):.5f}" for c in candidates) or "-"
+        print(f"[RAG RRF] candidates={len(candidates)} "
+              f"scores={rrf_scores} elapsed={time.perf_counter()-started:.3f}s", flush=True)
         if not candidates or cancelled(ctx):
-            return [], "empty"
+            return [], "cancelled" if cancelled(ctx) else "empty"
         docs = []
         for i, candidate in enumerate(candidates):
             value = candidate["text"]
@@ -88,13 +95,15 @@ class MemoryRetrievalController:
                 value = value[:2000] + "\n[...omitted...]\n" + value[-2000:]
             docs.append(f"[CANDIDATE {i}]\n{value}")
         try:
+            rerank_start = time.perf_counter()
             results = self.background.rerank(query, docs, min(top_n, len(docs)),
                 cancel=ctx.cancel_event if ctx is not None else None)
             if cancelled(ctx):
                 return [], "cancelled"
-            selected, seen = [], set()
+            selected, seen, scores = [], set(), []
             for result in results or []:
                 score = float(result.get("relevance_score", 0))
+                scores.append(score)
                 if score < 0.20:
                     continue
                 match = re.match(r"^\[CANDIDATE (\d+)\]", str(result.get("document", "")))
@@ -103,6 +112,9 @@ class MemoryRetrievalController:
                     seen.add(index)
                     selected.append(dict(candidates[index], relevance_score=score))
             # A successful negative rerank is not a model failure.
+            print(f"[RAG RERANK] device=cpu returned={len(scores)} scores={','.join(f'{x:.3f}' for x in scores) or '-'} "
+                  f"threshold=0.20 below_threshold={sum(x < .20 for x in scores)} selected={len(selected[:top_n])} "
+                  f"elapsed={time.perf_counter()-rerank_start:.3f}s", flush=True)
             return selected[:top_n], "cpu_reranked"
         except Exception as exc:
             print(f"[MEMORY] CPU reranker unavailable; using bounded RRF fallback: {exc}")
@@ -112,6 +124,7 @@ class MemoryRetrievalController:
         query = query_excerpt(query)
         if cancelled(ctx) or not query:
             return RetrievalRoute("direct"), [], [], "none"
+        started = time.perf_counter()
         basic = self.manager.rag_gate.evaluate_basic(query)
         try:
             matches = self.manager.graph.lookup(query) if basic.get("reason") != "trivial_conversation" else []
@@ -120,7 +133,15 @@ class MemoryRetrievalController:
             matches = []
         entity_match = any(row["score"] >= 10 for row in matches)
         route = route_query(query, basic, explicit=explicit, entity_match=entity_match)
-        print(f"[MEMORY ROUTER] mode={route.mode} graph={route.graph} episodic={route.episodic}")
+        scores = " ".join(f"{key}={basic.get(key, 0):.3f}" for key in
+                          ("memory", "social", "followup", "explicit_rag", "profile_topic", "confidence"))
+        print(f"[RAG GATE] source={'explicit' if explicit else 'automatic'} basic_route={basic.get('route', '-')} "
+              f"reason={basic.get('reason', '-')} {scores} personal={basic.get('personal', False)} "
+              f"personal_fact={basic.get('personal_fact', False)} use_rag={basic.get('use_rag', False)} "
+              f"force_rag={basic.get('force_rag', False)} thresholds=memory:0.55/social_margin:0.08/followup:0.80/profile:0.45", flush=True)
+        print(f"[MEMORY ROUTER] mode={route.mode} graph={route.graph} episodic={route.episodic} "
+              f"historical={route.historical} procedural={route.procedural} entity_matches={len(matches)} "
+              f"best_entity_score={max((r['score'] for r in matches), default=0)} entity_threshold=10", flush=True)
         try:
             facts = self.manager.graph.search(query, exclude_chat_id=exclude_chat_id,
                                               history=route.historical) if route.graph else []
@@ -130,17 +151,23 @@ class MemoryRetrievalController:
         # Structured lookup can miss aliases/implicit relationships; use
         # historical recall when the gate asked for memory and graph found none.
         needs_history = route.episodic or (route.graph and not facts and basic.get("use_rag"))
-        episodes, mode = self._episodic(query, top_n=top_n, exclude_chat_id=exclude_chat_id, ctx=ctx) if needs_history and not cancelled(ctx) else ([], "structured")
+        reason = "layered_route" if route.episodic else "graph_miss" if needs_history else "not_requested"
+        print(f"[RAG PLAN] graph_records={len(facts)} episodic={needs_history} reason={reason}", flush=True)
+        episodes, mode = self._episodic(query, top_n=top_n, exclude_chat_id=exclude_chat_id, ctx=ctx) if needs_history and not cancelled(ctx) else ([], "structured" if route.graph else "none")
         if cancelled(ctx):
             return route, [], [], "cancelled"
+        print(f"[RAG RESULT] mode={mode} graph_records={len(facts)} episodic_records={len(episodes)} "
+              f"elapsed={time.perf_counter()-started:.3f}s", flush=True)
         return route, facts, episodes, mode
 
     def automatic(self, query, *, top_n=8, max_chars=12000, exclude_chat_id=None, ctx=None):
         route, facts, episodes, mode = self.retrieve(query, top_n=top_n,
                                                       exclude_chat_id=exclude_chat_id, ctx=ctx)
-        knowledge, _ = pack([r for r in facts if r["kind"] != "procedure"], 1800)
-        procedural, _ = pack([r for r in facts if r["kind"] == "procedure"], 900)
-        history, _ = pack(episodes, max(1, min(3000, max_chars//4)))
+        knowledge, knowledge_tokens = pack([r for r in facts if r["kind"] != "procedure"], 1800)
+        procedural, procedure_tokens = pack([r for r in facts if r["kind"] == "procedure"], 900)
+        history, history_tokens = pack(episodes, max(1, min(3000, max_chars//4)))
+        print(f"[RAG PACK] knowledge={len(knowledge)} ({knowledge_tokens} tokens) "
+              f"procedures={len(procedural)} ({procedure_tokens} tokens) history={len(history)} ({history_tokens} tokens)", flush=True)
         return {"history": [json.dumps(r, ensure_ascii=False) for r in history],
                 "knowledge": json.dumps(knowledge, ensure_ascii=False) if knowledge else "",
                 "procedural": json.dumps(procedural, ensure_ascii=False) if procedural else "",
@@ -157,6 +184,7 @@ class MemoryRetrievalController:
             return {"error": "Request cancelled."}
         knowledge, used = pack(facts, budget//2 if episodes else budget)
         memories, n = pack(episodes, budget-used)
+        print(f"[RAG PACK] source=explicit knowledge={len(knowledge)} history={len(memories)} estimated_tokens={used+n}", flush=True)
         return {"query": query_excerpt(query), "found": bool(knowledge or memories),
                 "selection_mode": mode, "route": route.mode, "knowledge": knowledge,
                 "memories": memories, "estimated_tokens": used+n,

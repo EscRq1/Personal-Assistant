@@ -32,7 +32,7 @@ from tools.estimate_tokens import estimate_tokens
 from pathlib import Path
 from common.run_settings import settings
 import memory.chat_finalization as chat_finalization
-from memory.preparation import prepare_turn
+from memory.preparation import prepare_turn, recall_skip_reason
 from memory.observer_graph import finalize_graph
 from resources.background_model_manager import background_models
 from adaptive_routing.agent_control import rebind_task_context, delete_task_context
@@ -1021,14 +1021,24 @@ class Main:
                 self.llm.resources.acquire("assistant", cancel=ctx.cancel_event)
 
         def recall():
-            if ctx.extended_rag and ctx.memory_access and not ctx.cancel_event.is_set():
+            reason = recall_skip_reason(ctx)
+            if reason is None:
+                started = time.perf_counter()
+                print("[RAG AUTO] allowed; evaluating gate during model load", flush=True)
                 try:
-                    return self.memory.get_raw_context(
+                    result = self.memory.get_raw_context(
                         user_input, k=20, top_n=8,
                         exclude_chat_id=self.current_chat_id, ctx=ctx)
+                    print(f"[RAG AUTO] completed route={result.get('route', 'unknown')} "
+                          f"elapsed={time.perf_counter()-started:.3f}s", flush=True)
+                    return result
                 except Exception:
                     logging.exception("Memory retrieval failed; using personal memory only")
-            return {"history": [], "profile_summary": self.memory.get_profile_summary()}
+                    reason = "retrieval_failed"
+            print(f"[RAG AUTO] skipped reason={reason} extended_rag={ctx.extended_rag} "
+                  f"explicit_memory_access={ctx.memory_access} gate_evaluated={'unknown' if reason == 'retrieval_failed' else 'false'} "
+                  "profile/notebook retained", flush=True)
+            return {"history": [], "profile_summary": self.memory.get_profile_summary(), "route": reason}
 
         context_data = await prepare_turn(ctx, load, recall)
         if context_data is None or ctx.cancel_event.is_set():
@@ -1039,6 +1049,11 @@ class Main:
         user_profile = context_data.get("profile_summary") or ""
         knowledge = context_data.get("knowledge", "")
         procedural = context_data.get("procedural", "")
+
+        print(f"[RAG INJECT] route={context_data.get('route', 'unknown')} "
+              f"history_records={len(context_data.get('history', [])[:6])} "
+              f"knowledge_chars={len(knowledge)} procedure_chars={len(procedural)} "
+              f"profile_chars={len(user_profile)} joined_before_generation=true", flush=True)
 
         current_chat_context = self.form_short_term_memory()
 
@@ -1551,7 +1566,7 @@ async def _ask_reserved(request: Request, ctx):
         return value is True or (isinstance(value, str) and value.lower() == "true")
     ctx.web_access = enabled(raw_search)
     ctx.extended_rag = run_options["extended_rag"]
-    ctx.memory_access = ctx.extended_rag and enabled(options.get("memory_access", False))
+    ctx.memory_access = enabled(options.get("memory_access", False))
     ctx.desktop_access = enabled(options.get("desktop_access", False))
 
     if not isinstance(query, str) or (chat_id is not None and not isinstance(chat_id, str)):
@@ -1874,6 +1889,31 @@ async def inspect_memory_graph(request: Request, query: str = ""):
         graph = assistant.memory.graph
         return {"entities": graph.lookup(query), "assertions": graph.search(query, history=True)}
     return await asyncio.to_thread(lookup)
+
+
+@app.get("/memory/graph/entities")
+async def browse_memory_entities(request: Request, query: str = "", entity_type: str = "",
+                                 offset: int = 0, limit: int = 30):
+    if not trusted_settings_request(request):
+        return JSONResponse({"error": "Untrusted memory request"}, status_code=403)
+    try:
+        return await asyncio.to_thread(assistant.memory.graph.browse_entities,
+                                       query, entity_type, offset, limit)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+
+@app.get("/memory/graph/entity")
+async def inspect_memory_entity(request: Request, entity_id: str):
+    if not trusted_settings_request(request):
+        return JSONResponse({"error": "Untrusted memory request"}, status_code=403)
+    try:
+        result = await asyncio.to_thread(assistant.memory.graph.entity_details, entity_id)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    if result is None:
+        return JSONResponse({"error": "Entity no longer exists"}, status_code=404)
+    return result
 
 
 @app.get("/settings")

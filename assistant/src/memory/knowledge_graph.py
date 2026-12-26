@@ -251,7 +251,58 @@ class KnowledgeGraph:
                 t in name.split() for t in tokens) for name in names)
         return sorted((r for r in existing.values() if r["score"]), key=lambda r: (-r["score"], r["name"]))[:limit]
 
-    def inspect(self, entity_ids, *, exclude_chat_id=None, limit=30, history=False):
+    def browse_entities(self, query="", entity_type="", offset=0, limit=30):
+        """Read-only, bounded directory search; no model or RAG gate involved."""
+        if not isinstance(query, str) or len(query) > 500:
+            raise ValueError("Invalid entity search")
+        if entity_type and entity_type not in TYPES:
+            raise ValueError("Unknown entity type")
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 60:
+            raise ValueError("Invalid page")
+        conditions, params = [], []
+        q = normalize(query)
+        if entity_type:
+            conditions.append("e.type=?")
+            params.append(entity_type)
+        if q:
+            conditions.append("""(instr(e.normalized,?)>0 OR EXISTS (
+                SELECT 1 FROM entity_alias ea WHERE ea.entity_id=e.id AND instr(ea.normalized,?)>0
+                ) OR EXISTS (SELECT 1 FROM assertion a WHERE
+                    (a.subject=e.id OR a.target=e.id) AND (
+                    instr(replace(a.predicate,'_',' '),?)>0 OR instr(lower(coalesce(a.value,'')),?)>0)))""")
+            params.extend((q, q, q.replace("_", " "), q))
+        where = " WHERE " + " AND ".join(conditions) if conditions else ""
+        with self.connect() as db:
+            total = db.execute("SELECT COUNT(*) FROM entity e" + where, params).fetchone()[0]
+            items = [dict(row) for row in db.execute("""SELECT e.id,e.name,e.type,
+                (SELECT COUNT(*) FROM assertion a WHERE a.subject=e.id OR a.target=e.id) AS assertion_count
+                FROM entity e""" + where + " ORDER BY e.normalized,e.type,e.id LIMIT ? OFFSET ?",
+                [*params, limit, offset])]
+            types = [dict(row) for row in db.execute("SELECT type,COUNT(*) AS count FROM entity GROUP BY type ORDER BY type")]
+            stats = {"entities": sum(t["count"] for t in types),
+                     "assertions": db.execute("SELECT COUNT(*) FROM assertion").fetchone()[0],
+                     "sources": db.execute("SELECT COUNT(*) FROM support").fetchone()[0],
+                     "chats": db.execute("SELECT COUNT(*) FROM finalized_chat").fetchone()[0]}
+        return {"entities": items, "types": types, "stats": stats, "total": total,
+                "offset": offset, "limit": limit, "has_more": offset + len(items) < total}
+
+    def entity_details(self, entity_id):
+        if not isinstance(entity_id, str) or not re.fullmatch(r"[0-9a-f]{32}", entity_id):
+            raise ValueError("Invalid entity ID")
+        with self.connect() as db:
+            row = db.execute("""SELECT e.id,e.name,e.type,
+                (SELECT COUNT(*) FROM assertion a WHERE a.subject=e.id OR a.target=e.id) AS assertion_count
+                FROM entity e WHERE e.id=?""", (entity_id,)).fetchone()
+            if not row:
+                return None
+            entity = dict(row)
+            entity["aliases"] = [r[0] for r in db.execute(
+                "SELECT DISTINCT alias FROM entity_alias WHERE entity_id=? ORDER BY alias LIMIT 50", (entity_id,))]
+        assertions = self.inspect([entity_id], history=True, limit=80, include_ids=True)
+        return {"entity": entity, "assertions": assertions,
+                "truncated": len(assertions) < entity["assertion_count"]}
+
+    def inspect(self, entity_ids, *, exclude_chat_id=None, limit=30, history=False, include_ids=False):
         ids = list(dict.fromkeys(entity_ids))[:12]
         if not ids:
             return []
@@ -286,6 +337,8 @@ class KnowledgeGraph:
                     kind=r["kind"], object=r["target_name"] if r["target"] else json.loads(r["value"]),
                     status="historical" if stale else "active", sources=[])
             entry = results[r["id"]]
+            if include_ids:
+                entry.update(subject_id=r["subject"], target_id=r["target"])
             if not stale:
                 entry["status"] = "active"
             if len(entry["sources"]) < 4:

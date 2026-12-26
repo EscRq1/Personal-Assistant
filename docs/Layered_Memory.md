@@ -67,10 +67,44 @@ retained. Assistant-sourced assertions are reports, not verified results.
 Graph/property retrieval uses bounded lexical matching and one-hop expansion,
 not neural entity linking or arbitrary graph traversal.
 
-The extended-RAG master switch and per-turn memory permission still gate
-automatic historical/graph recall and explicit memory calls. Personal memory,
-current chat and notebook remain available under existing rules. No Observer
-calls are made on this recall path.
+The Extended RAG setting controls **automatic** prompt-time graph and
+historical recall independently of the Memory retrieval tool setting.
+The Memory retrieval tool setting grants explicit `memory_call` access;
+otherwise the assistant must obtain current-turn approval. Turning Extended
+RAG off does not revoke an explicit grant. Personal memory, current chat
+and notebook remain available under existing rules. No Observer calls are
+made on this recall path.
+
+### Routing diagnostics
+
+The gate uses word/phrase matching (not arbitrary substrings), real prefix
+follow-ups, personal/profile facts and explicit historical phrases. Ordinary
+questions *about* RAG are not explicit recall requests. Known graph entity
+matches can start cheap structured recall even when the old long-term gate
+would skip it. Personal fact queries try graph recall first; a miss falls back
+to episodic recall when the basic gate requested memory. Historical/procedural
+memory intent uses layered recall. Simple generic questions and greetings
+avoid the heavy pipeline. The RRF and Jina acceptance thresholds are unchanged.
+
+Each allowed automatic or explicit recall prints the following diagnostics
+without the raw prompt or recalled text:
+- `[RAG AUTO]`: allowed or skipped (including Extended RAG off); CPU recall
+  runtime and whether the gate was reached.
+- `[RAG GATE]`: basic route, reason, heuristic memory/social/follow-up/explicit/
+  profile scores, confidence, personal flags and thresholds. These scores
+  are deterministic heuristics, not calibrated probabilities.
+- `[MEMORY ROUTER]`: chosen layer, exact entity score, graph/history decision.
+- `[RAG PLAN]`: graph result count and episodic fallback reason.
+- `[RAG RRF]`, `[RAG RERANK]`: candidate counts, numeric scores, elapsed times
+  and Jina's unchanged 0.20 cutoff. Missing CPU weights use existing bounded RRF fallback.
+- `[RAG RESULT]`, `[RAG PACK]`: selected records, approximate packed tokens and time.
+- `[RAG INJECT]`: actual history record count (maximum six in the main prompt),
+  graph/procedural/profile character counts; this runs after both CPU recall
+  and model preload have joined, before assistant generation.
+
+A fast answer cannot race past an unfinished automatic recall. A direct
+route, disabled automatic recall, zero candidates, or negative reranking can
+legitimately yield no retrieved records.
 
 ## Graph storage and finalization
 
@@ -149,9 +183,15 @@ assertions/entities. Startup removes graph sources absent from the canonical
 archive. Previously finalized archived chats are not automatically backfilled;
 the next actual finalization of such a chat can populate its graph.
 
-A read-only knowledge search is available in Run settings through trusted
-Electron main-frame IPC, with source quotes and historical statuses. It is not
-a graphical node editor. Deletion continues through existing chat deletion.
+The **Browse knowledge graph** button in Run settings opens a dedicated,
+resizable read-only knowledge browser through trusted Electron main-frame
+IPC. It loads the first 30 entities without a query, shows graph totals,
+supports name/alias/property search, type filtering, pagination and refresh,
+and displays active/historical assertions with collapsible source quotes.
+Relationship endpoints navigate to the corresponding entities by canonical ID.
+A detail response is bounded to 80 assertions and four source records each.
+It is a graph directory, not a graphical node editor; deletion continues
+through existing chat deletion.
 
 ## Verification
 
@@ -170,7 +210,7 @@ engine tests exercise CPU reranking without switching GPU residency when
 their dependencies are available. Live Strata/llama/Basalt inference and real
 Jina CPU latency remain unverified in the patch-build environment.
 
-On the workstation, enable memory access, send a memory-related prompt while
+On the workstation, enable Extended RAG (Memory retrieval tool may stay off), send a memory-related prompt while
 a large assistant is cold, compare loader and [CPU MEMORY] logs, and confirm
 the first generation starts after both tasks finish. Finalize a chat, inspect
 the entity and its source; repeat with deferred mode, a correction, and chat

@@ -20,3 +20,11 @@ async def prepare_turn(ctx, load, recall):
     if isinstance(memory, BaseException):
         raise memory
     return memory
+
+
+def recall_skip_reason(ctx):
+    if ctx.cancel_event.is_set():
+        return "cancelled"
+    if not ctx.extended_rag:
+        return "extended_rag_disabled"
+    return None
