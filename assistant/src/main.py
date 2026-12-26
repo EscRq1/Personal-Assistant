@@ -32,6 +32,9 @@ from tools.estimate_tokens import estimate_tokens
 from pathlib import Path
 from common.run_settings import settings
 import memory.chat_finalization as chat_finalization
+from memory.preparation import prepare_turn
+from memory.observer_graph import finalize_graph
+from resources.background_model_manager import background_models
 from adaptive_routing.agent_control import rebind_task_context, delete_task_context
 from sandbox.uploads import (
     AskBodyLimitMiddleware,
@@ -82,7 +85,10 @@ async def lifespan(app: FastAPI):
         try:
             await asyncio.to_thread(assistant.llm.desktop.close)
         finally:
-            await asyncio.to_thread(assistant.llm.router.terminate)
+            try:
+                await asyncio.to_thread(assistant.llm.router.terminate)
+            finally:
+                await asyncio.to_thread(background_models.close)
 
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(AskBodyLimitMiddleware)
@@ -816,6 +822,12 @@ class Main:
             )
 
     # ============================================================
+    def finalize_knowledge(self, chat_id, turns, metadata):
+        finalize_graph(self.memory.graph, chat_id, turns,
+                       str(metadata.get("updated_at") or metadata.get("timestamp") or ""),
+                       self.llm.graph_observer_completion)
+
+    # ============================================================
     # Chat restore
     # ============================================================
 
@@ -996,43 +1008,37 @@ class Main:
         if ctx.cancel_event.is_set():
             return
 
-        t2 = 0.0
-
-        # --------------------------------------------------------
-        # 2. Retrieve context
-        # --------------------------------------------------------
-
-        if ctx.extended_rag and ctx.memory_access and estimate_tokens(user_input) <= 2000:
-            context_data = self.memory.get_raw_context(
-                user_input,
-                k=20,
-                top_n=8,
-                exclude_chat_id=self.current_chat_id,
-                ctx = ctx
-            )
-
-            t2 = time.perf_counter()
-
-            print(
-                f"[TIMING] memory retrieval: "
-                f"{t2 - t1:.3f}s"
-            )
-
+        # Start only after a real prompt has arrived. CPU recall and model
+        # loading overlap; the initial prompt is assembled only after both join.
+        ctx.backend_stage = "Loading assistant and preparing memory"
+        def load():
             if ctx.cancel_event.is_set():
                 return
+            with self.llm.resources.lock:
+                if ctx.cancel_event.is_set():
+                    return
+                self.llm.resources.select_model(ctx.model or self.llm.assistant_model)
+                self.llm.resources.acquire("assistant", cancel=ctx.cancel_event)
 
-            recent_history = "\n".join(
-                context_data["history"][-6:]
-            )
+        def recall():
+            if ctx.extended_rag and ctx.memory_access and not ctx.cancel_event.is_set():
+                try:
+                    return self.memory.get_raw_context(
+                        user_input, k=20, top_n=8,
+                        exclude_chat_id=self.current_chat_id, ctx=ctx)
+                except Exception:
+                    logging.exception("Memory retrieval failed; using personal memory only")
+            return {"history": [], "profile_summary": self.memory.get_profile_summary()}
 
-            user_profile = (
-                context_data.get("profile_summary")
-                or ""
-            )
-
-        else:
-            user_profile = self.memory.get_profile_summary()
-            recent_history = None
+        context_data = await prepare_turn(ctx, load, recall)
+        if context_data is None or ctx.cancel_event.is_set():
+            return
+        t2 = time.perf_counter()
+        print(f"[TIMING] parallel memory preparation/model load: {t2-t1:.3f}s")
+        recent_history = "\n".join(context_data.get("history", [])[:6])
+        user_profile = context_data.get("profile_summary") or ""
+        knowledge = context_data.get("knowledge", "")
+        procedural = context_data.get("procedural", "")
 
         current_chat_context = self.form_short_term_memory()
 
@@ -1047,7 +1053,8 @@ class Main:
         )
 
         system_prompt = model_prompts.assistant_context(
-            tashkent_now, user_profile, self.memory.get_notebook(), recent_history, current_chat_context
+            tashkent_now, user_profile, self.memory.get_notebook(), recent_history, current_chat_context,
+            knowledge=knowledge, procedural=procedural
         )
 
         full_response = ""
@@ -1855,6 +1862,18 @@ def trusted_settings_request(request):
     # Privileged Electron main-process loopback IPC, not arbitrary web pages.
     return (request.client is None or request.client.host in {"127.0.0.1", "::1"}) and (
         request.headers.get("origin") is None and request.headers.get("sec-fetch-site") is None)
+
+
+@app.get("/memory/graph")
+async def inspect_memory_graph(request: Request, query: str = ""):
+    if not trusted_settings_request(request):
+        return JSONResponse({"error": "Untrusted memory request"}, status_code=403)
+    if not query.strip() or len(query) > 500:
+        return JSONResponse({"error": "Enter a search query (1–500 characters)"}, status_code=400)
+    def lookup():
+        graph = assistant.memory.graph
+        return {"entities": graph.lookup(query), "assertions": graph.search(query, history=True)}
+    return await asyncio.to_thread(lookup)
 
 
 @app.get("/settings")

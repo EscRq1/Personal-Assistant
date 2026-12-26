@@ -1,0 +1,301 @@
+"""Source-backed, bounded SQLite knowledge graph. No model or router dependency."""
+import hashlib
+import json
+import re
+import sqlite3
+import unicodedata
+from contextlib import contextmanager
+from pathlib import Path
+
+MAX_ENTITIES = 40
+MAX_ASSERTIONS = 80
+TYPES = {"person", "organization", "project", "software", "hardware", "concept",
+         "place", "event", "workflow", "preference", "other"}
+
+
+def normalize(value):
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def key(*parts):
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:32]
+
+
+def text(value, size=300):
+    if not isinstance(value, str) or not value.strip() or len(value) > size:
+        raise ValueError("Expected nonempty bounded text")
+    return value.strip()
+
+
+def turn_hashes(turns):
+    return [[t["index"], key(t["turn"])] for t in turns]
+
+
+def evidence_map(turns):
+    out = {}
+    for turn in turns:
+        for msg in turn["turn"]:
+            if msg.get("role") in {"user", "assistant"} and isinstance(msg.get("content"), str):
+                out.setdefault((turn["index"], msg["role"]), []).append(msg["content"])
+    return out
+
+
+def validate_batch(batch, turns):
+    """Require verbatim source text, existing local references, and finite data."""
+    if not isinstance(batch, dict) or set(batch) != {"entities", "assertions"}:
+        raise ValueError("Provide entities and assertions")
+    entities, assertions = batch["entities"], batch["assertions"]
+    if not isinstance(entities, list) or not isinstance(assertions, list):
+        raise ValueError("Expected lists")
+    if len(entities) > MAX_ENTITIES or len(assertions) > MAX_ASSERTIONS:
+        raise ValueError("Knowledge batch too large")
+    ids = set()
+    for entity in entities:
+        if not isinstance(entity, dict) or set(entity) - {"id", "name", "type", "aliases"}:
+            raise ValueError("Invalid entity fields")
+        ident = text(entity.get("id"), 64)
+        text(entity.get("name"))
+        if ident in ids or entity.get("type") not in TYPES:
+            raise ValueError("Duplicate entity ID or unsupported type")
+        aliases = entity.get("aliases", [])
+        if not isinstance(aliases, list) or len(aliases) > 5:
+            raise ValueError("Expected at most five aliases")
+        for alias in aliases:
+            text(alias, 150)
+            if len(normalize(alias)) < 3:
+                raise ValueError("Alias too short")
+        ids.add(ident)
+    available = evidence_map(turns)
+    used = set()
+    for a in assertions:
+        if not isinstance(a, dict) or set(a) - {"subject", "predicate", "target", "value", "kind",
+                "turn", "role", "quote", "replace", "confidence"}:
+            raise ValueError("Invalid assertion fields")
+        subject = text(a.get("subject"), 64)
+        predicate = text(a.get("predicate"), 100)
+        if subject not in ids or not re.fullmatch(r"[a-z][a-z0-9_]*", predicate):
+            raise ValueError("Unknown subject or invalid predicate (snake_case required)")
+        used.add(subject)
+        kind = a.get("kind")
+        if kind not in {"property", "relationship", "procedure"}:
+            raise ValueError("Invalid assertion kind")
+        if kind == "relationship":
+            target = text(a.get("target"), 64)
+            if target not in ids or "value" in a or a.get("replace"):
+                raise ValueError("Relationship needs known target; cannot overwrite relationships")
+            used.add(target)
+        else:
+            value = a.get("value")
+            if "target" in a or not isinstance(value, (str, int, float, bool)) or value is None:
+                raise ValueError("Property/procedure needs scalar value")
+            if isinstance(value, str):
+                text(value, 2000 if kind == "procedure" else 500)
+            json.dumps(value, allow_nan=False)
+        turn, role = a.get("turn"), a.get("role")
+        quote = text(a.get("quote"), 500)
+        if type(turn) is not int or role not in {"user", "assistant"} or not any(
+                quote in source for source in available.get((turn, role), [])):
+            raise ValueError("Source quote does not occur in the cited turn/role")
+        if "confidence" in a and (type(a["confidence"]) not in (int, float) or not 0 <= a["confidence"] <= 1):
+            raise ValueError("confidence must be between 0 and 1")
+        if "replace" in a and type(a["replace"]) is not bool:
+            raise ValueError("replace must be boolean")
+        if a.get("replace") and (kind != "property" or role != "user"):
+            raise ValueError("Only explicitly sourced user property corrections may replace a value")
+    if ids != used:
+        raise ValueError("Every entity must have source-backed assertions")
+    for e in entities:
+        for alias in e.get("aliases", []):
+            if not any(e["id"] in {a["subject"], a.get("target")} and
+                       normalize(alias) in normalize(a["quote"]) for a in assertions):
+                raise ValueError("Alias requires a supporting source quote")
+    return batch
+
+
+class KnowledgeGraph:
+    def __init__(self, path):
+        self.path = str(path)
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        with self.connect() as db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS entity(
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, normalized TEXT NOT NULL,
+                    type TEXT NOT NULL, UNIQUE(normalized,type));
+                CREATE TABLE IF NOT EXISTS assertion(
+                    id TEXT PRIMARY KEY, subject TEXT NOT NULL REFERENCES entity(id),
+                    predicate TEXT NOT NULL, kind TEXT NOT NULL,
+                    target TEXT REFERENCES entity(id), value TEXT);
+                CREATE TABLE IF NOT EXISTS support(
+                    assertion_id TEXT NOT NULL REFERENCES assertion(id) ON DELETE CASCADE,
+                    chat_id TEXT NOT NULL, turn INTEGER NOT NULL, role TEXT NOT NULL,
+                    quote TEXT NOT NULL, observed_at TEXT NOT NULL, replaces INTEGER NOT NULL,
+                    confidence REAL NOT NULL,
+                    PRIMARY KEY(assertion_id,chat_id,turn,role,quote));
+                CREATE INDEX IF NOT EXISTS support_chat ON support(chat_id);
+                CREATE INDEX IF NOT EXISTS assertion_subject ON assertion(subject,predicate);
+                CREATE INDEX IF NOT EXISTS assertion_target ON assertion(target);
+                CREATE TABLE IF NOT EXISTS entity_alias(
+                    entity_id TEXT NOT NULL REFERENCES entity(id) ON DELETE CASCADE,
+                    normalized TEXT NOT NULL, alias TEXT NOT NULL, chat_id TEXT NOT NULL,
+                    PRIMARY KEY(entity_id,normalized,chat_id));
+                CREATE INDEX IF NOT EXISTS alias_name ON entity_alias(normalized);
+                CREATE TABLE IF NOT EXISTS finalized_chat(
+                    chat_id TEXT PRIMARY KEY, hashes TEXT NOT NULL);
+            """)
+
+    @contextmanager
+    def connect(self):
+        db = sqlite3.connect(self.path, timeout=15)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    def pending(self, chat_id, turns):
+        hashes = turn_hashes(turns)
+        with self.connect() as db:
+            row = db.execute("SELECT hashes FROM finalized_chat WHERE chat_id=?", (chat_id,)).fetchone()
+        prior = json.loads(row["hashes"]) if row else []
+        prefix = hashes[:len(prior)] == prior
+        return turns[len(prior):] if prefix else turns, not prefix, hashes
+
+    @staticmethod
+    def _cleanup(db):
+        db.execute("DELETE FROM assertion WHERE NOT EXISTS (SELECT 1 FROM support WHERE assertion_id=assertion.id)")
+        db.execute("""DELETE FROM entity WHERE NOT EXISTS (SELECT 1 FROM assertion
+                     WHERE subject=entity.id OR target=entity.id)""")
+
+    def commit(self, chat_id, turns, batches, observed_at, *, replace_chat=False):
+        # Validation is repeated at the commit boundary; extraction cannot
+        # introduce assertion sources outside this exact conversation.
+        for batch in batches:
+            validate_batch(batch, turns)
+        with self.connect() as db:
+            if replace_chat:
+                db.execute("DELETE FROM support WHERE chat_id=?", (chat_id,))
+                db.execute("DELETE FROM entity_alias WHERE chat_id=?", (chat_id,))
+            for batch in batches:
+                mapping = {}
+                for e in batch["entities"]:
+                    norm = normalize(e["name"])
+                    ident = key(e["type"], norm)
+                    db.execute("INSERT OR IGNORE INTO entity VALUES (?,?,?,?)",
+                               (ident, e["name"], norm, e["type"]))
+                    mapping[e["id"]] = ident
+                    for alias in e.get("aliases", []):
+                        db.execute("INSERT OR IGNORE INTO entity_alias VALUES (?,?,?,?)",
+                                   (ident, normalize(alias), alias, chat_id))
+                for a in batch["assertions"]:
+                    subject = mapping[a["subject"]]
+                    target = mapping.get(a.get("target"))
+                    value = json.dumps(a["value"], ensure_ascii=False, sort_keys=True) if "value" in a else None
+                    ident = key(subject, a["predicate"], a["kind"], target, value)
+                    db.execute("INSERT OR IGNORE INTO assertion VALUES (?,?,?,?,?,?)",
+                               (ident, subject, a["predicate"], a["kind"], target, value))
+                    db.execute("INSERT OR IGNORE INTO support VALUES (?,?,?,?,?,?,?,?)",
+                               (ident, chat_id, a["turn"], a["role"], a["quote"], observed_at,
+                                int(a.get("replace", False)), float(a.get("confidence", 0.7))))
+            self._cleanup(db)
+            db.execute("INSERT OR REPLACE INTO finalized_chat VALUES (?,?)",
+                       (chat_id, json.dumps(turn_hashes(turns))))
+
+    def delete_chat(self, chat_id):
+        with self.connect() as db:
+            db.execute("DELETE FROM support WHERE chat_id=?", (chat_id,))
+            db.execute("DELETE FROM entity_alias WHERE chat_id=?", (chat_id,))
+            db.execute("DELETE FROM finalized_chat WHERE chat_id=?", (chat_id,))
+            self._cleanup(db)
+
+    def reconcile(self, chat_ids):
+        with self.connect() as db:
+            ids = {r[0] for r in db.execute("SELECT chat_id FROM finalized_chat")}
+        for ident in ids - set(chat_ids):
+            self.delete_chat(ident)
+
+    def lookup(self, query, limit=8):
+        q = normalize(query)
+        tokens = [t for t in re.findall(r"[\w.+-]+", q) if len(t) >= 3][:16]
+        if not tokens:
+            return []
+        # Search bounded candidate pool by literal terms; Python verifies
+        # exact name boundaries, rather than merging similar embeddings.
+        conditions = " OR ".join("instr(normalized,?)>0" for _ in tokens)
+        with self.connect() as db:
+            rows = [dict(r) for r in db.execute(
+                f"SELECT id,name,normalized,type FROM entity WHERE {conditions} LIMIT 100", tokens)]
+            aliases = [dict(r) for r in db.execute(f"""SELECT entity_id,normalized,alias
+                FROM entity_alias WHERE {conditions} LIMIT 100""", tokens)]
+            existing = {r["id"]: r for r in rows}
+            for alias in aliases:
+                if alias["entity_id"] not in existing:
+                    row = db.execute("SELECT id,name,normalized,type FROM entity WHERE id=?", (alias["entity_id"],)).fetchone()
+                    if row:
+                        existing[row["id"]] = dict(row)
+                if alias["entity_id"] in existing:
+                    existing[alias["entity_id"]].setdefault("aliases", []).append(alias["normalized"])
+        for row in existing.values():
+            names = [row["normalized"], *row.get("aliases", [])]
+            row["score"] = max(10 if re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", q) else sum(
+                t in name.split() for t in tokens) for name in names)
+        return sorted((r for r in existing.values() if r["score"]), key=lambda r: (-r["score"], r["name"]))[:limit]
+
+    def inspect(self, entity_ids, *, exclude_chat_id=None, limit=30, history=False):
+        ids = list(dict.fromkeys(entity_ids))[:12]
+        if not ids:
+            return []
+        marks = ",".join("?" for _ in ids)
+        with self.connect() as db:
+            rows = [dict(r) for r in db.execute(f"""
+                SELECT a.*, e.name subject_name, t.name target_name,
+                       s.chat_id,s.turn,s.role,s.quote,s.observed_at,s.replaces,s.confidence
+                FROM assertion a JOIN entity e ON e.id=a.subject
+                LEFT JOIN entity t ON t.id=a.target JOIN support s ON s.assertion_id=a.id
+                WHERE (a.subject IN ({marks}) OR a.target IN ({marks}))
+                AND (? IS NULL OR s.chat_id<>?)
+                ORDER BY s.observed_at DESC,s.turn DESC,s.chat_id DESC
+                LIMIT 500
+                """, [*ids, *ids, exclude_chat_id, exclude_chat_id])]
+        # Only an explicit user-sourced replacement retires older alternatives.
+        # Derived at read time: deleting the correction restores older evidence.
+        replacements = {}
+        for r in rows:
+            if r["replaces"] and r["role"] == "user":
+                replacements.setdefault((r["subject"], r["predicate"]), r)
+        results = {}
+        for r in rows:
+            cutoff = replacements.get((r["subject"], r["predicate"]))
+            order = lambda x: (x["observed_at"], x["turn"], x["chat_id"])
+            stale = bool(cutoff and r["kind"] == "property" and r["id"] != cutoff["id"]
+                         and order(r) < order(cutoff))
+            if stale and not history:
+                continue
+            if r["id"] not in results:
+                results[r["id"]] = dict(id=r["id"], subject=r["subject_name"], predicate=r["predicate"],
+                    kind=r["kind"], object=r["target_name"] if r["target"] else json.loads(r["value"]),
+                    status="historical" if stale else "active", sources=[])
+            entry = results[r["id"]]
+            if not stale:
+                entry["status"] = "active"
+            if len(entry["sources"]) < 4:
+                entry["sources"].append({k: r[k] for k in ("chat_id", "turn", "role", "quote", "observed_at", "confidence")})
+        return list(results.values())[:limit]
+
+    def search(self, query, *, exclude_chat_id=None, history=False, limit=20):
+        seeds = self.lookup(query, 6)
+        ids = [r["id"] for r in seeds]
+        # Property/solution terms can find subjects even when the user does not
+        # mention a canonical name (e.g. "my CPU"). Avoid generic pronouns.
+        stop = {"the", "what", "which", "how", "did", "have", "was", "with", "for",
+                "about", "can", "you", "our", "have", "from", "and", "memory", "that"}
+        words = [w for w in re.findall(r"[\w.+-]+", normalize(query)) if len(w) >= 3 and w not in stop][:12]
+        if words and len(ids) < 6:
+            conditions = " OR ".join("(instr(a.predicate,?)>0 OR (a.kind='procedure' AND instr(lower(a.value),?)>0))" for _ in words)
+            with self.connect() as db:
+                extra = db.execute(f"""SELECT DISTINCT a.subject FROM assertion a
+                    WHERE ({conditions}) LIMIT 6""", [v for w in words for v in (w,w)])
+                ids.extend(r[0] for r in extra)
+        # Bounded one-hop neighborhood; no unrestricted graph expansion.
+        return self.inspect(ids, exclude_chat_id=exclude_chat_id, limit=limit, history=history)

@@ -510,9 +510,15 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(pid != router.process.pid, name == "strata")
                 self.assertTrue(resources._is_loaded("observer"))
                 self.assertFalse(resources._is_loaded("assistant"))
-                with patch.object(resources, "_create_jina", return_value="jina"):
-                    self.assertEqual(resources.acquire("jina"), "jina")
-                    self.assertFalse(resources._is_loaded("observer"))
+                from resources.background_model_manager import BackgroundModelManager
+                model = Mock()
+                model.rerank.return_value = []
+                cpu = BackgroundModelManager(factory=lambda **kwargs: model)
+                cpu.rerank("q", ["doc"])
+                self.assertTrue(resources._is_loaded("observer"))
+                cpu.close()
+                with self.assertRaises(ValueError):
+                    resources.acquire("jina")
                 router.terminate()
                 self.assertIsNone(router.process_group_id)
 

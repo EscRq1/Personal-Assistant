@@ -133,6 +133,12 @@ ipcMain.handle('run-settings-read', async (event) => {
     const result = await postJson('/settings', {}, http, 'GET');
     return JSON.parse(result.body);
 });
+ipcMain.handle('memory-graph-search', async (event, query) => {
+    if (!trustedSettingsFrame(event) || typeof query !== 'string' || !query.trim() || query.length > 500)
+        throw new Error("Untrusted or invalid memory request");
+    const result = await postJson('/memory/graph?query=' + encodeURIComponent(query), {}, http, 'GET');
+    return JSON.parse(result.body);
+});
 ipcMain.handle('run-settings-write', (event, changes) => {
     if (!trustedSettingsFrame(event) || shutdownStarted) throw new Error("Settings update unavailable");
     settingsWrites = settingsWrites.catch(() => {}).then(async () => {

@@ -1465,3 +1465,7 @@ input:checked + .slider:before {
 @media (prefers-reduced-motion: reduce) {
     .swarm-dashboard *, .swarm-dashboard *::before, .swarm-dashboard *::after { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; }
 }
+
+.hm-memory-search { display: flex; gap: 6px; margin-top: 8px; }
+.hm-memory-search input { flex: 1; min-width: 0; }
+#memory-graph-results { max-height: 230px; overflow: auto; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }

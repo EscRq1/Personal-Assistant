@@ -143,7 +143,7 @@
                                 <span class="switch-text">Extended RAG</span>
                             </label>
                         </div>
-                        <p class="hm-card-desc">Off: profile, notebook and current chat only; no historical retrieval or reranking.</p>
+                        <p class="hm-card-desc">Off: profile, notebook and current chat only; no graph or historical retrieval.</p>
                         <div class="hm-field">
                             <label class="switch tool-toggle">
                                 <input type="checkbox" id="hm-defer-observer" aria-label="Defer Observer until shutdown">
@@ -151,7 +151,15 @@
                                 <span class="switch-text">Defer Observer until shutdown</span>
                             </label>
                         </div>
-                        <p class="hm-card-desc">Save chats immediately. Generate titles, summaries and profile facts together at shutdown.</p>
+                        <p class="hm-card-desc">Save chats immediately. Generate titles, summaries, profile facts and knowledge graph updates together at shutdown.</p>
+                        <details class="hm-field">
+                            <summary>Inspect knowledge graph</summary>
+                            <div class="hm-memory-search">
+                                <input id="memory-graph-query" type="search" maxlength="500" placeholder="Entity or fact" aria-label="Search knowledge graph">
+                                <button id="memory-graph-search" type="button">Search</button>
+                            </div>
+                            <pre id="memory-graph-results" aria-live="polite"></pre>
+                        </details>
                     </div>
                 </div>
 

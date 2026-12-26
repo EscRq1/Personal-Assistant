@@ -661,6 +661,7 @@ marked.setOptions({
 
 contextBridge.exposeInMainWorld('electronAPI', {
 
+    searchMemoryGraph: (query) => ipcRenderer.invoke('memory-graph-search', query),
     readRunSettings: () => ipcRenderer.invoke('run-settings-read'),
     writeRunSettings: (changes) => ipcRenderer.invoke('run-settings-write', changes),
 

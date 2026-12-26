@@ -1,5 +1,6 @@
 """Recover metadata for already durable conversations."""
 import json
+import hashlib
 import logging
 from datetime import datetime
 
@@ -15,19 +16,26 @@ def finalize_saved_chat(assistant, saved_id, extract_turns, build_summary_transc
             return
         document = stored["documents"][0]
         turns = extract_turns(json.loads(document))
-        generated = assistant.make_chat_summary(build_summary_transcript(turns))
+        revision = hashlib.sha256(document.encode("utf-8")).hexdigest()
+        # Individual completed phases are durable. A graph failure must not
+        # repeat expensive title/profile calls or lose the saved conversation.
+        if metadata.get("observer_summary_revision") != revision:
+            generated = assistant.make_chat_summary(build_summary_transcript(turns))
+            if not metadata.get("manual_title"):
+                metadata["title"] = generated["title"]
+            metadata["snippet"] = generated["snippet"]
+            metadata["observer_summary_revision"] = revision
+            assistant.memory.history.update(ids=[saved_id], metadatas=[metadata])
         inputs = json.loads(metadata.get("pending_profile_inputs", "[]"))
         if inputs:
             assistant.auto_update_profile("\n\n".join(inputs))
-        # Update only metadata: no transcript rewrite or re-embedding.
-        # Keep the original timestamp and any user-supplied title.
-        if not metadata.get("manual_title"):
-            metadata["title"] = generated["title"]
-        metadata["snippet"] = generated["snippet"]
+            metadata["pending_profile_inputs"] = "[]"
+            assistant.memory.history.update(ids=[saved_id], metadatas=[metadata])
+        assistant.finalize_knowledge(saved_id, turns, metadata)
         metadata["notSaved"] = 0
-        metadata["pending_profile_inputs"] = "[]"
         assistant.memory.update_turn_metadata(saved_id, metadata)
         assistant.memory.history.update(ids=[saved_id], metadatas=[metadata])
+
 
 
 def process_pending_chats(assistant, extract_turns, build_summary_transcript, *, release_observer=False):

@@ -1,4 +1,3 @@
-import gc
 import threading
 import time
 from enum import Enum
@@ -12,7 +11,6 @@ class GPUResource(str, Enum):
     NONE = "none"
     ASSISTANT = "assistant"
     OBSERVER = "observer"
-    JINA = "jina"
 
 
 class ResourceManager:
@@ -20,12 +18,12 @@ class ResourceManager:
     Central owner of GPU-heavy resources.
 
     Invariant:
-        One working model, observer, or reranker
+        One working model or observer
         owns the GPU group at a time.
 
     Shared agents use the assistant router model under shared_agent_batch();
     their HTTP requests run concurrently while model switching is excluded.
-    Jina is loaded lazily and owned by this manager.
+    CPU background models are managed independently.
     """
 
     def __init__(
@@ -46,14 +44,11 @@ class ResourceManager:
         # One global lock protects:
         #   resource switching
         #   model load/unload
-        #   Jina creation/destruction
         #
         # Use RLock because some public methods call internal helpers
         # that may themselves touch manager state.
         self.lock = threading.RLock()
 
-        # Jina is intentionally lazy-loaded.
-        self._jina = None
         self._agent_cleanup_failed = False
         self._shared_agents_active = False
 
@@ -253,67 +248,9 @@ class ResourceManager:
         time.sleep(0.5)
 
     # ============================================================
-    # Jina
+    # Model allocation
     # ============================================================
 
-    def _create_jina(self):
-        """
-        Create the Jina reranker lazily.
-
-        Import is deliberately local so importing the application
-        does not immediately initialize a GPU model.
-        """
-
-        if self._jina is not None:
-            return self._jina
-
-        print(
-            f"{Fore.YELLOW}"
-            "[RESOURCE MANAGER] loading Jina reranker..."
-        )
-
-        from resources.jina_reranker import JinaReranker
-
-        self._jina = JinaReranker(
-            device="cuda",
-            max_query_length=256,
-            max_doc_length=2048,
-        )
-
-        print(
-            f"{Fore.GREEN}"
-            "[RESOURCE MANAGER] Jina loaded"
-        )
-
-        return self._jina
-
-    def _release_jina(self):
-        if self._jina is None:
-            return
-
-        print("[RESOURCE MANAGER] Releasing Jina reranker...")
-
-        import torch
-        try:
-            self._jina.release()
-        finally:
-            self._jina = None
-            gc.collect()
-
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
-                torch.cuda.empty_cache()
-                torch.cuda.ipc_collect()
-
-            time.sleep(0.5)
-
-        print("[RESOURCE MANAGER] Jina released")
-
-
-        print(
-            f"{Fore.GREEN}"
-            "[RESOURCE MANAGER] Jina released"
-        )
     def _allocate_assistant(self, cancel=None):
         # If Assistant already exists, simply adopt it.
         if self._is_loaded(self.assistant_model):
@@ -350,24 +287,9 @@ class ResourceManager:
         self._load_model(self.observer_model, cancel)
         self.current_owner = GPUResource.OBSERVER
 
-    def _allocate_jina(self):
-        # Router is the source of truth.
-        # Jina requires the inference model to release GPU memory.
-        if any(self._is_loaded(model) for model in self._resident_aliases()):
-            self._release_models()
-
-        jina = self._create_jina()
-
-        self.current_owner = GPUResource.JINA
-
-        return jina
-
     def _release_current(self):
         # Release whatever is actually resident.
         self._release_models()
-
-        if self._jina is not None:
-            self._release_jina()
 
         self.current_owner = GPUResource.NONE
 
@@ -432,13 +354,6 @@ class ResourceManager:
                 if self._is_loaded(self.observer_model):
                     self.current_owner = GPUResource.OBSERVER
                     return
-            elif resource == GPUResource.JINA:
-                if (
-                    self.current_owner == GPUResource.JINA
-                    and self._jina is not None
-                ):
-                    return
-
             elif resource == GPUResource.NONE:
                 self._release_current()
                 return
@@ -456,33 +371,9 @@ class ResourceManager:
             if resource == GPUResource.OBSERVER:
                 return self._allocate_observer(cancel)
 
-            if resource == GPUResource.JINA:
-                return self._allocate_jina()
-
             raise RuntimeError(
                 f"Unhandled resource: {resource}"
             )
-
-    def get_jina(self):
-        """
-        Return the currently resident Jina instance.
-
-        This intentionally does NOT acquire Jina automatically.
-        Call acquire(GPUResource.JINA) first.
-        """
-
-        with self.lock:
-            if self.current_owner != GPUResource.JINA:
-                raise RuntimeError(
-                    "Jina is not the current GPU owner"
-                )
-
-            if self._jina is None:
-                raise RuntimeError(
-                    "Jina resource is marked active but not initialized"
-                )
-
-            return self._jina
 
     @contextmanager
     def shared_agent_batch(self, alias, required_slots, drain_timeout, cancel):

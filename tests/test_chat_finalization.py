@@ -44,7 +44,7 @@ class Tests(unittest.TestCase):
             finalize_lock=threading.RLock(), memory=SimpleNamespace(
                 history=self.history, update_turn_metadata=Mock()),
             make_chat_summary=Mock(return_value={"title": "Final label", "snippet": "Summary"}),
-            auto_update_profile=Mock(), llm=SimpleNamespace(resources=self.resources))
+            auto_update_profile=Mock(), finalize_knowledge=Mock(), llm=SimpleNamespace(resources=self.resources))
         self.extract = lambda turns: turns
         self.transcript = lambda turns: str(turns)
 
@@ -80,6 +80,20 @@ class Tests(unittest.TestCase):
         self.assistant.auto_update_profile.side_effect = None
         finalize_saved_chat(self.assistant, "1", self.extract, self.transcript)
         self.assertEqual(self.history.rows["1"][1]["notSaved"], 0)
+
+    def test_graph_failure_does_not_repeat_completed_metadata_phases(self):
+        self.add_chat("1", "2026-12-20")
+        self.assistant.finalize_knowledge.side_effect = RuntimeError("graph failed")
+        with self.assertLogs(level="ERROR"):
+            self.assertEqual(process_pending_chats(self.assistant, self.extract, self.transcript), ["1"])
+        self.assertEqual(self.history.rows["1"][1]["notSaved"], 1)
+        self.assertEqual(json.loads(self.history.rows["1"][1]["pending_profile_inputs"]), [])
+        self.assistant.finalize_knowledge.side_effect = None
+        finalize_saved_chat(self.assistant, "1", self.extract, self.transcript)
+        self.assertEqual(self.history.rows["1"][1]["notSaved"], 0)
+        self.assistant.make_chat_summary.assert_called_once()
+        self.assistant.auto_update_profile.assert_called_once()
+        self.assertEqual(self.assistant.finalize_knowledge.call_count, 2)
 
     def test_checkpoint_is_durable_and_preserves_pending_inputs(self):
         assistant = self.assistant
