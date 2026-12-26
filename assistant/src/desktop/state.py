@@ -5,6 +5,11 @@ from hashlib import blake2s
 
 from PIL import ImageChops, ImageDraw, ImageFont
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+VISUAL_MASK_THRESHOLD = 12
+TARGET_MATCH_THRESHOLD = 0.45
+TARGET_MATCH_MARGIN = 0.12
+
 
 def overlap(a, b):
     x, y, r, s = a
@@ -22,7 +27,7 @@ def changed_box(old, new):
     if old is None or old.size != new.size:
         return None
     diff = ImageChops.difference(old, new)
-    mask = diff.convert("L").point(lambda v: 255 if v >= 12 else 0)
+    mask = diff.convert("L").point(lambda v: 255 if v >= VISUAL_MASK_THRESHOLD else 0)
     if not mask.getbbox():
         return None
     x, y, r, b = mask.getbbox()
@@ -60,8 +65,8 @@ class Tracker:
             )
             if (
                 matches
-                and matches[0][0] >= 0.45
-                and (len(matches) == 1 or matches[0][0] - matches[1][0] > 0.12)
+                and matches[0][0] >= TARGET_MATCH_THRESHOLD
+                and (len(matches) == 1 or matches[0][0] - matches[1][0] > TARGET_MATCH_MARGIN)
             ):
                 key = matches[0][1]
             else:

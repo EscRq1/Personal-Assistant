@@ -28,6 +28,12 @@ from swarm.swarm_telemetry import SwarmTelemetry
 from swarm.agent_workspace import checkpoint, copy_snapshot, manifest, merge_snapshot
 from sandbox.session import SessionState
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MAX_CONTROL_REASON_CHARS = 2000
+MAX_SHARED_CONTEXT_CHARS = 6000
+MAX_INSPECT_BYTES = 12000
+MAX_REVIEW_REASON_CHARS = 4000
+
 log = logging.getLogger(__name__)
 
 
@@ -394,7 +400,7 @@ class WorkerPool(WorkerRuntime):
         if not isinstance(task_id, str) or task_id not in self.tasks:
             raise ValueError("Unknown task_id")
         reason = arguments.get("reason")
-        if not isinstance(reason, str) or not reason.strip() or len(reason) > 2000:
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > MAX_CONTROL_REASON_CHARS:
             raise ValueError("Provide a concrete review reason of at most 2000 characters")
         decision = arguments.get("decision")
         if decision not in {"continue", "interrupt"}:
@@ -465,7 +471,7 @@ class WorkerPool(WorkerRuntime):
         task_id, reason = arguments.get("task_id"), arguments.get("reason")
         if not isinstance(task_id, str) or task_id not in self.tasks:
             raise ValueError("Unknown task_id")
-        if not isinstance(reason, str) or not reason.strip() or len(reason) > 2000:
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > MAX_CONTROL_REASON_CHARS:
             raise ValueError("Provide an interruption reason of at most 2000 characters")
         self._harvest()
         item = self.tasks[task_id]
@@ -622,7 +628,7 @@ class WorkerPool(WorkerRuntime):
     def _dispatch_group(self, requests, brief):
         """Preflight all items, then submit without waiting for generations."""
         self._harvest()
-        if not isinstance(brief, str) or len(brief) > 6000:
+        if not isinstance(brief, str) or len(brief) > MAX_SHARED_CONTEXT_CHARS:
             raise ValueError("shared_context must be text of at most 6000 characters")
         if len(self.tasks) + len(requests) > self.config.orchestrator.max_tasks:
             raise ValueError("Batch exceeds remaining task budget")
@@ -829,9 +835,9 @@ class WorkerPool(WorkerRuntime):
         path = workspace_path(arguments["path"])
         # Only backend-created immutable snapshots are read on the host.
         with (source / path).open("rb") as stream:
-            data = stream.read(12001)
-        return {"task_id": task_id, "path": path, "content": data[:12000].decode("utf-8", "replace"),
-                "truncated": len(data) > 12000}
+            data = stream.read(MAX_INSPECT_BYTES + 1)
+        return {"task_id": task_id, "path": path, "content": data[:MAX_INSPECT_BYTES].decode("utf-8", "replace"),
+                "truncated": len(data) > MAX_INSPECT_BYTES}
 
     def _collect(self, arguments):
         if set(arguments) - {"task_id", "action", "reason"}:
@@ -841,7 +847,7 @@ class WorkerPool(WorkerRuntime):
         if action not in {"integrate", "reference", "discard"}:
             raise ValueError("Choose integrate, reference, or discard")
         reason = arguments.get("reason", "")
-        if not isinstance(reason, str) or len(reason) > 4000:
+        if not isinstance(reason, str) or len(reason) > MAX_REVIEW_REASON_CHARS:
             raise ValueError("reason must be a string of at most 4000 characters")
         if action != "integrate" and not reason.strip():
             raise ValueError("Explain why this task is used as a reference or discarded")

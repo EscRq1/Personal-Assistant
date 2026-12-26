@@ -58,15 +58,6 @@ _MAIN_SUFFIX = (
     "resume_from references to continue across sessions."
 )
 
-def main_policy(adaptive_routing=True):
-    task_policy = (_MAIN_TASK_POLICY if adaptive_routing else
-                   "Adaptive routing is disabled. Use ordinary tools as needed; no formal task initialization, "
-                   "stage restrictions or task-control tools apply. Respect the global tool budget.\n\n")
-    return _MAIN_PREFIX + task_policy + _MAIN_SUFFIX
-
-
-MAIN_POLICY = main_policy()
-
 WORKER_POLICY = (
     "You are a worker. Complete only the coordinator's assignment. Inspect, implement and "
     "verify in your isolated /workspace snapshot. Save progress there incrementally. "
@@ -95,6 +86,16 @@ COMPRESS_WEB = (
     "uncertainty and disagreements with their source URLs. Remove boilerplate and repeats. "
     "Do not invent facts, answer the user or include reasoning."
 )
+
+
+def main_policy(adaptive_routing=True):
+    task_policy = (_MAIN_TASK_POLICY if adaptive_routing else
+                   "Adaptive routing is disabled. Use ordinary tools as needed; no formal task initialization, "
+                   "stage restrictions or task-control tools apply. Respect the global tool budget.\n\n")
+    return _MAIN_PREFIX + task_policy + _MAIN_SUFFIX
+
+
+MAIN_POLICY = main_policy()
 
 
 def assistant_context(tashkent_now, user_profile, notebook, recent_history, current_chat_context, *, knowledge="", procedural=""):

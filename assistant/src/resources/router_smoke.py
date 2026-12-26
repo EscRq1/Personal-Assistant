@@ -3,6 +3,9 @@ import json
 import sys
 from pathlib import Path
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+PROPS_TIMEOUT_SECONDS = 10
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from resources.inference_router import create_router
@@ -42,7 +45,7 @@ def probe(router, resource, alias, stream):
     print(f"Chat OK for {alias}, PID {router.process.pid}")
     if stream:
         params = {"model": payload["model"]}
-        result = router.http.get(router.url + "/props", params=params, timeout=10)
+        result = router.http.get(router.url + "/props", params=params, timeout=PROPS_TIMEOUT_SECONDS)
         result.raise_for_status()
         slots = router.sessions.slots(model=payload["model"])
         print(f"Advertised slots {result.json().get('total_slots')}, observed {len(slots)}")

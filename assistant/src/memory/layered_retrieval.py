@@ -10,6 +10,37 @@ from resources.ettin_reranker import relevance_threshold
 from memory.graph_maintenance import profile_redundant_ids
 from memory.graph_traversal import GraphTraversal
 
+MAX_RERANK_CANDIDATES = 24
+MAX_PACKED_EPISODES = 6
+RERANK_EXCERPT_CHARS = 2000
+
+MAX_RETRIEVAL_CHARS = 12000
+RERANK_TOP_N = 8
+EPISODIC_CONVERSATION_LIMIT = 5
+EPISODIC_TURNS_PER_CONVERSATION = 6
+EXPLICIT_MEMORY_TOKEN_CAP = 10000
+STANDARD_LAYER_WEIGHTS = [45, 20, 35]
+HISTORICAL_LAYER_WEIGHTS = [30, 10, 60]
+PROCEDURAL_LAYER_WEIGHTS = [30, 35, 35]
+MAX_PACKED_SOURCES = 2
+EPISODE_TRIM_FACTOR = 0.7
+
+# Module policy and limits (preserve defaults unless intentionally tuning).
+QUERY_EXCERPT_CHARS = 6000
+MAX_EPISODE_CHARS = 6000
+MIN_TRUNCATED_RECORD_TOKENS = 200
+MAX_ALTERNATE_PROVENANCE = 3
+MAX_RAW_MEMORY_CHARS = 4000
+EXACT_ENTITY_MATCH_SCORE = 10
+PERSONAL_RECALL_TOKENS = 512
+STRUCTURED_RECALL_TOKENS = 1280
+DEEP_RECALL_TOKENS = 5700
+HISTORICAL_RECALL_TOKENS = 4500
+PROCEDURAL_RECALL_TOKENS = 4000
+LAYERED_RECALL_TOKENS = 3000
+EPISODIC_FALLBACK_TOKENS = 1500
+EPISODIC_MAX_TOKENS = 3000
+
 HISTORICAL = re.compile(r"\b(previous(?:ly)?|earlier|past|histor(?:y|ical)|last (?:time|week|month|year)|used to|changed|before|remember|recall|we discussed|we talked about|what did we|how did we|what have we)\b", re.I)
 PROCEDURAL = re.compile(r"\b(how (?:to|did|do we|can we)|fix|solve|solution|workflow|patch|debug|implement|configure|setup|procedure)\b", re.I)
 PERSONAL = re.compile(r"\b(my|mine|our|мой|моя|мои|наш)\b", re.I)
@@ -24,7 +55,7 @@ class RetrievalRoute:
     historical: bool = False
 
 
-def query_excerpt(query, cap=6000):
+def query_excerpt(query, cap=QUERY_EXCERPT_CHARS):
     query = query.strip()
     return query if len(query) <= cap else query[:cap//2] + "\n" + query[-cap//2:]
 
@@ -61,16 +92,16 @@ def pack(rows, token_budget):
         # A single long historical turn should not exclude all other evidence.
         if "text" in record:
             original = str(record["text"])
-            record["text"] = original[:6000]
-            if len(original) > 6000:
+            record["text"] = original[:MAX_EPISODE_CHARS]
+            if len(original) > MAX_EPISODE_CHARS:
                 record["truncated"] = True
         if "sources" in record:
-            record["sources"] = record["sources"][:2]
+            record["sources"] = record["sources"][:MAX_PACKED_SOURCES]
         cost = estimate_tokens(json.dumps(record, ensure_ascii=False))
         if used + cost > token_budget:
-            if "text" in record and token_budget - used >= 200:
+            if "text" in record and token_budget - used >= MIN_TRUNCATED_RECORD_TOKENS:
                 original = record["text"]
-                record["text"] = original[:max(0, int(len(original)*(token_budget-used)/max(1,cost)*0.7))]
+                record["text"] = original[:max(0, int(len(original)*(token_budget-used)/max(1,cost)*EPISODE_TRIM_FACTOR))]
                 record["truncated"] = True
                 cost = estimate_tokens(json.dumps(record, ensure_ascii=False))
             if used + cost > token_budget or not record.get("text", "x"):
@@ -88,35 +119,35 @@ class MemoryBudget:
     history: int
 
 
-def adaptive_budget(route, facts, episodes, *, max_chars=12000):
+def adaptive_budget(route, facts, episodes, *, max_chars=MAX_RETRIEVAL_CHARS):
     """Bound extra retrieved context, not the existing profile/notebook/live chat."""
     if route.mode in {"direct", "working"}:
         return MemoryBudget(0, 0, 0, 0)
     if route.mode == "personal":
-        total = 512
+        total = PERSONAL_RECALL_TOKENS
     elif route.mode == "structured":
-        total = 1280
+        total = STRUCTURED_RECALL_TOKENS
     elif route.mode == "deep_recall":
-        total = 5700
+        total = DEEP_RECALL_TOKENS
     elif route.historical:
-        total = 4500
+        total = HISTORICAL_RECALL_TOKENS
     elif route.procedural:
-        total = 4000
+        total = PROCEDURAL_RECALL_TOKENS
     else:
-        total = 3000
+        total = LAYERED_RECALL_TOKENS
     # A graph miss can invoke episodic fallback even on a cheap route.
     if episodes and route.mode in {"personal", "structured"}:
-        total = max(total, 1500)
+        total = max(total, EPISODIC_FALLBACK_TOKENS)
     available = [any(r["kind"] != "procedure" for r in facts),
                  any(r["kind"] == "procedure" for r in facts), bool(episodes)]
     if not any(available):
         return MemoryBudget(total, 0, 0, 0)
-    weights = [45, 20, 35] if not route.historical else [30, 10, 60]
+    weights = STANDARD_LAYER_WEIGHTS if not route.historical else HISTORICAL_LAYER_WEIGHTS
     if route.procedural:
-        weights = [30, 35, 35]
+        weights = PROCEDURAL_LAYER_WEIGHTS
     denominator = sum(w for w, present in zip(weights, available) if present)
     parts = [total*w//denominator if present else 0 for w, present in zip(weights, available)]
-    parts[2] = min(parts[2], max(0, min(3000, max_chars//4)))
+    parts[2] = min(parts[2], max(0, min(EPISODIC_MAX_TOKENS, max_chars//4)))
     return MemoryBudget(total, *parts)
 
 
@@ -144,7 +175,7 @@ def unique_episodes(episodes, graph_records, *, historical=False):
             # duplicating the whole episode in the prompt.
             previous = seen[content]
             source = {k: row[k] for k in ("chat_id","turn_id","turn_index") if k in row}
-            if source and len(previous.get("also_from", [])) < 3:
+            if source and len(previous.get("also_from", [])) < MAX_ALTERNATE_PROVENANCE:
                 previous.setdefault("also_from", []).append(source)
             continue
         parts = re.split(r"(?m)^(User|Assistant):[ 	]*", content)
@@ -159,7 +190,7 @@ def unique_episodes(episodes, graph_records, *, historical=False):
     return result, len(episodes)-len(result)
 
 
-def _pack_adaptive(budget, facts, episodes, *, historical=False, max_chars=12000):
+def _pack_adaptive(budget, facts, episodes, *, historical=False, max_chars=MAX_RETRIEVAL_CHARS):
     # Allocate spare graph/procedure headroom to the remaining structured
     # records; history stays within its independent character-derived cap.
     knowledge_rows = [r for r in facts if r["kind"] != "procedure"]
@@ -168,7 +199,7 @@ def _pack_adaptive(budget, facts, episodes, *, historical=False, max_chars=12000
     procedural, pt = pack(procedure_rows, budget.procedures + max(0, budget.knowledge-kt))
     knowledge, kt = pack(knowledge_rows, budget.knowledge + max(0, budget.procedures-pt))
     episode_rows, removed = unique_episodes(episodes, knowledge+procedural, historical=historical)
-    history, ht = pack(episode_rows[:6], min(max(0, min(3000, max_chars//4)),
+    history, ht = pack(episode_rows[:MAX_PACKED_EPISODES], min(max(0, min(EPISODIC_MAX_TOKENS, max_chars//4)),
         budget.history + max(0, budget.knowledge + budget.procedures - kt - pt)))
     # When episodes are absent or short, transfer unused total budget to
     # structured facts while staying below the combined ceiling.
@@ -189,8 +220,8 @@ class MemoryRetrievalController:
     def _episodic(self, query, *, top_n, exclude_chat_id, ctx):
         started = time.perf_counter()
         candidates = self.manager.get_memory_candidates_detailed(
-            query, conversation_limit=5, turns_per_conversation=6,
-            exclude_chat_id=exclude_chat_id)[:24]
+            query, conversation_limit=EPISODIC_CONVERSATION_LIMIT, turns_per_conversation=EPISODIC_TURNS_PER_CONVERSATION,
+            exclude_chat_id=exclude_chat_id)[:MAX_RERANK_CANDIDATES]
         rrf_scores = ",".join(f"{float(c.get('rrf', 0)):.5f}" for c in candidates) or "-"
         print(f"[RAG RRF] candidates={len(candidates)} "
               f"scores={rrf_scores} elapsed={time.perf_counter()-started:.3f}s", flush=True)
@@ -199,8 +230,8 @@ class MemoryRetrievalController:
         docs = []
         for candidate in candidates:
             value = candidate["text"]
-            if len(value) > 4000:
-                value = value[:2000] + "\n[...omitted...]\n" + value[-2000:]
+            if len(value) > MAX_RAW_MEMORY_CHARS:
+                value = value[:RERANK_EXCERPT_CHARS] + "\n[...omitted...]\n" + value[-RERANK_EXCERPT_CHARS:]
             docs.append(value)
         try:
             threshold = relevance_threshold()
@@ -232,7 +263,7 @@ class MemoryRetrievalController:
             print(f"[MEMORY] CPU reranker unavailable; using bounded RRF fallback: {exc}")
             return candidates[:min(3, top_n)], "rrf_fallback"
 
-    def retrieve(self, query, *, explicit=False, top_n=8, exclude_chat_id=None, ctx=None):
+    def retrieve(self, query, *, explicit=False, top_n=RERANK_TOP_N, exclude_chat_id=None, ctx=None):
         query = query_excerpt(query)
         if cancelled(ctx) or not query:
             return RetrievalRoute("direct"), [], [], "none"
@@ -243,7 +274,7 @@ class MemoryRetrievalController:
         except Exception as exc:
             print(f"[MEMORY] Graph lookup unavailable: {exc}")
             matches = []
-        entity_match = any(row["score"] >= 10 for row in matches)
+        entity_match = any(row["score"] >= EXACT_ENTITY_MATCH_SCORE for row in matches)
         route = route_query(query, basic, explicit=explicit, entity_match=entity_match)
         scores = " ".join(f"{key}={basic.get(key, 0):.3f}" for key in
                           ("memory", "social", "followup", "explicit_rag", "profile_topic", "confidence"))
@@ -281,7 +312,7 @@ class MemoryRetrievalController:
               f"elapsed={time.perf_counter()-started:.3f}s", flush=True)
         return route, facts, episodes, mode
 
-    def automatic(self, query, *, top_n=8, max_chars=12000, exclude_chat_id=None, ctx=None):
+    def automatic(self, query, *, top_n=RERANK_TOP_N, max_chars=MAX_RETRIEVAL_CHARS, exclude_chat_id=None, ctx=None):
         route, facts, episodes, mode = self.retrieve(query, top_n=top_n,
                                                       exclude_chat_id=exclude_chat_id, ctx=ctx)
         profile_summary = self.manager.get_profile_summary(include_alternatives=False)
@@ -310,10 +341,10 @@ class MemoryRetrievalController:
                 "profile_summary": profile_summary,
                 "route": route.mode, "selection_mode": mode}
 
-    def explicit(self, query, *, max_memory_tokens=10000, ctx=None, exclude_chat_id=None):
+    def explicit(self, query, *, max_memory_tokens=EXPLICIT_MEMORY_TOKEN_CAP, ctx=None, exclude_chat_id=None):
         if type(max_memory_tokens) is not int:
             return {"error": "max_memory_tokens must be an integer"}
-        budget = max(0, min(10000, max_memory_tokens))
+        budget = max(0, min(EXPLICIT_MEMORY_TOKEN_CAP, max_memory_tokens))
         route, facts, episodes, mode = self.retrieve(query, explicit=True, ctx=ctx,
                                                      exclude_chat_id=exclude_chat_id)
         if cancelled(ctx):

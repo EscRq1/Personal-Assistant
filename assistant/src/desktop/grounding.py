@@ -7,6 +7,14 @@ import shutil
 import subprocess
 from pathlib import Path
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+OCR_TIMEOUT_SECONDS = 1.8
+OCR_MIN_CONFIDENCE = 65
+ACCESSIBILITY_TIMEOUT_SECONDS = 0.75
+MIN_TARGET_SIZE = 3
+TARGET_DUPLICATE_OVERLAP = 0.8
+MAX_GROUNDING_TARGETS = 500
+
 
 def clean(value):
     return " ".join(value.split())[:80]
@@ -22,13 +30,13 @@ def ocr(image, lang):
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         env={**os.environ, "OMP_THREAD_LIMIT": "2"},
-        timeout=1.8,
+        timeout=OCR_TIMEOUT_SECONDS,
         check=True,
     )
     rows = []
     for line in out.stdout.decode("utf8", "replace").splitlines()[1:]:
         fields = line.split("\t", 11)
-        if len(fields) != 12 or fields[0] != "5" or float(fields[10]) < 65:
+        if len(fields) != 12 or fields[0] != "5" or float(fields[10]) < OCR_MIN_CONFIDENCE:
             continue
         word = clean(fields[11])
         if word and any(c.isalnum() for c in word):
@@ -42,7 +50,7 @@ def atspi(window):
         input=json.dumps([window.pid, window.title]).encode(),
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
-        timeout=0.75,
+        timeout=ACCESSIBILITY_TIMEOUT_SECONDS,
         check=True,
     )
     return json.loads(result.stdout)
@@ -52,7 +60,7 @@ def visible(rows, box):
     left, top, right, bottom = box
     result = []
     for x, y, w, h, role, name, states in rows:
-        if w < 3 or h < 3 or not (left <= x + w // 2 < right and top <= y + h // 2 < bottom):
+        if w < MIN_TARGET_SIZE or h < MIN_TARGET_SIZE or not (left <= x + w // 2 < right and top <= y + h // 2 < bottom):
             continue
         result.append((x + w // 2, y + h // 2, role, clean(name), states, (x, y, x + w, y + h)))
     return result
@@ -92,12 +100,12 @@ def discover(settings, image, box, window, is_crop):
 
     for candidate in targets:
         if not any(
-            overlap(candidate[-1], prev[-1]) > 0.8
+            overlap(candidate[-1], prev[-1]) > TARGET_DUPLICATE_OVERLAP
             and (candidate[3] == prev[3] or candidate[2] == "word")
             for prev in unique
         ):
             unique.append(candidate)
-        if len(unique) >= 500:
+        if len(unique) >= MAX_GROUNDING_TARGETS:
             break
     targets = unique
     return targets, notes

@@ -64,6 +64,34 @@ from sandbox.tools import (
 
 from sandbox.package_cache import PackageError
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MAX_APPROVAL_BODY_BYTES = 2048
+OBSERVER_SUMMARY_MAX_TOKENS = 4096
+BACKGROUND_TASK_TIMEOUT_SECONDS = 5.0
+BACKGROUND_JOIN_TIMEOUT_SECONDS = 15.0
+MIN_PROFILE_INPUT_CHARS = 10
+PROFILE_MIN_CONFIDENCE = 0.6
+OUTPUT_QUEUE_POLL_SECONDS = 0.1
+STOP_GENERATION_TIMEOUT_SECONDS = 5.0
+MAX_GRAPH_QUERY_CHARS = 500
+GRAPH_BROWSE_PAGE_SIZE = 30
+CHAT_SWITCH_STOP_TIMEOUT_SECONDS = 8.0
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+MEMORY_IMAGES_DIR = os.path.abspath(
+    os.path.join(BASE_DIR, "../memory_images")
+)
+
+MAX_TURN_TOKENS = 10000
+
+MAX_LAST_TURNS = 12
+
+MAX_MEMORY_TOKENS = 10000
+
+MAX_LAST_TURNS_FOR_SUMMARY = 6
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     try:
@@ -105,7 +133,7 @@ async def approval_decision(approval_id: str, request: Request):
     raw = bytearray()
     async for chunk in request.stream():
         raw.extend(chunk)
-        if len(raw) > 2048:
+        if len(raw) > MAX_APPROVAL_BODY_BYTES:
             return JSONResponse({"error": "invalid_decision"}, status_code=413)
     try:
         body = json.loads(raw)
@@ -128,17 +156,6 @@ app.add_middleware(
 
 # Initialize Colorama for terminal colors.
 init(autoreset=True)
-
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
-MEMORY_IMAGES_DIR = os.path.abspath(
-    os.path.join(BASE_DIR, "../memory_images")
-)
-
-MAX_TURN_TOKENS = 10000
-MAX_LAST_TURNS = 12
-MAX_MEMORY_TOKENS = 10000
-MAX_LAST_TURNS_FOR_SUMMARY = 6
 
 
 def extract_turns(messages):
@@ -430,7 +447,7 @@ class Main:
                     purpose="short-term memory compaction",
                     thinking = False,
                     model="Observer",
-                    max_tokens=4096,
+                    max_tokens=OBSERVER_SUMMARY_MAX_TOKENS,
                     ctx=ctx,
                 ):
                     if ctx.cancel_event.is_set() or chat_state_generation != self.chat_state_generation:
@@ -551,7 +568,7 @@ class Main:
         # Wait until the logical compaction task has unwound.
         if task is not None and not task.done():
             try:
-                await asyncio.wait_for(task, timeout=5.0)
+                await asyncio.wait_for(task, timeout=BACKGROUND_TASK_TIMEOUT_SECONDS)
             except asyncio.TimeoutError:
                 task.cancel()
                 try:
@@ -574,7 +591,7 @@ class Main:
             try:
                 await asyncio.wait_for(
                     asyncio.to_thread(ctx.llm_done.wait),
-                    timeout=15.0,
+                    timeout=BACKGROUND_JOIN_TIMEOUT_SECONDS,
                 )
             except asyncio.TimeoutError:
                 print(
@@ -723,7 +740,6 @@ class Main:
             parsed = json.loads(cleaned)
 
         
-
             if not isinstance(parsed, dict) or not all(
                 isinstance(parsed.get(key), str) and parsed[key].strip()
                 for key in ("title", "snippet")
@@ -740,7 +756,7 @@ class Main:
     def auto_update_profile(self, session_user_text: str):
         extraction_prompt = model_prompts.profile_facts(session_user_text, ALLOWED_PROFILE_FIELDS)
 
-        if len(session_user_text.strip()) < 10:
+        if len(session_user_text.strip()) < MIN_PROFILE_INPUT_CHARS:
             print(
                 f"{Fore.BLACK}"
                 "[Observer]: Session input too short. No checks needed."
@@ -798,7 +814,7 @@ class Main:
             except (TypeError, ValueError):
                 continue
 
-            if confidence < 0.6:
+            if confidence < PROFILE_MIN_CONFIDENCE:
                 continue
 
             if not isinstance(value, str):
@@ -1187,7 +1203,6 @@ class Main:
 assistant = Main()
 
 
-
 def parse_bool(value) -> bool:
     if isinstance(value, bool):
         return value
@@ -1255,7 +1270,6 @@ def _run_async_generation(async_generator, output_queue, ctx, on_finished=None):
             output_queue.put(("done", _GENERATION_FINISHED))
 
 
-
 def stream_async_generator(async_generator, ctx, on_finished=None):
     """
     Bridge async generation into a synchronous SSE iterator.
@@ -1279,7 +1293,7 @@ def stream_async_generator(async_generator, ctx, on_finished=None):
                 return
 
             try:
-                kind, value = output_queue.get(timeout=0.1)
+                kind, value = output_queue.get(timeout=OUTPUT_QUEUE_POLL_SECONDS)
 
             except Empty:
                 # Wake periodically so cancellation works during blocking tools.
@@ -1305,7 +1319,6 @@ def stream_async_generator(async_generator, ctx, on_finished=None):
 
     finally:
         ctx.cancel_event.set()
-
 
 
 def sse_token(token):
@@ -1368,7 +1381,7 @@ def stop_generation():
     )
 
 
-async def stop_active_generation(timeout=5.0):
+async def stop_active_generation(timeout=STOP_GENERATION_TIMEOUT_SECONDS):
     with assistant.generation_lock:
         ctx = assistant.generation_context
 
@@ -1883,7 +1896,7 @@ def trusted_settings_request(request):
 async def inspect_memory_graph(request: Request, query: str = ""):
     if not trusted_settings_request(request):
         return JSONResponse({"error": "Untrusted memory request"}, status_code=403)
-    if not query.strip() or len(query) > 500:
+    if not query.strip() or len(query) > MAX_GRAPH_QUERY_CHARS:
         return JSONResponse({"error": "Enter a search query (1–500 characters)"}, status_code=400)
     def lookup():
         graph = assistant.memory.graph
@@ -1893,7 +1906,7 @@ async def inspect_memory_graph(request: Request, query: str = ""):
 
 @app.get("/memory/graph/entities")
 async def browse_memory_entities(request: Request, query: str = "", entity_type: str = "",
-                                 offset: int = 0, limit: int = 30):
+                                 offset: int = 0, limit: int = GRAPH_BROWSE_PAGE_SIZE):
     if not trusted_settings_request(request):
         return JSONResponse({"error": "Untrusted memory request"}, status_code=403)
     try:
@@ -2041,8 +2054,6 @@ async def finilize_current_chat(
     )
 
     
-
-
 @app.get("/history")
 def get_history():
     try:
@@ -2231,7 +2242,7 @@ async def shutdown_session(
       7) terminate active inference router
     """
 
-    if not await stop_active_generation(timeout=8.0):
+    if not await stop_active_generation(timeout=CHAT_SWITCH_STOP_TIMEOUT_SECONDS):
         return JSONResponse(content={"status": "error", "message": "Active generation did not stop."}, status_code=409)
 
     try:
@@ -2348,7 +2359,7 @@ async def delete(request: Request):
         active_chat_id = getattr(active_ctx, "chat_id", None) if active_ctx else None
 
     if active_chat_id == chat_id or assistant.current_chat_id == chat_id:
-        if not await stop_active_generation(timeout=8.0):
+        if not await stop_active_generation(timeout=CHAT_SWITCH_STOP_TIMEOUT_SECONDS):
             return JSONResponse(
                 content={
                     "status": "error",
@@ -2735,8 +2746,6 @@ def debug_memory():
         "current_chat_id": assistant.current_chat_id,
         "chat_initialized": assistant.chat_initialized,
     }
-
-
 
 
 if __name__ == "__main__":

@@ -3,6 +3,9 @@ import json
 import sys
 from collections import deque
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MAX_ACCESSIBILITY_ROWS = 150
+
 
 def scan(api, pid, title):
     state = api.StateType
@@ -28,7 +31,7 @@ def controls(api, window):
     queue = deque([window])
     rows = []
     budget = 450
-    while queue and budget > 0 and len(rows) < 150:
+    while queue and budget > 0 and len(rows) < MAX_ACCESSIBILITY_ROWS:
         node = queue.popleft()
         budget -= 1
         if not node:

@@ -18,6 +18,14 @@ from swarm.agent_workspace import AgentWorkspaces, checkpoint
 from swarm.shared_model_client import SharedModelClient, stop_shared_clients
 from swarm.agent_protocol import completion, FINISH_SCHEMA, run_checks
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+SHUTDOWN_DRAIN_SECONDS = 30
+MAX_PROGRESS_PAYLOAD_CHARS = 16000
+MAX_TOOL_RECOVERY_ATTEMPTS = 2
+MAX_ACCEPTANCE_REPAIR_ATTEMPTS = 2
+MAX_PROGRESS_NOTE_CHARS = 2000
+MAX_CONTINUATION_FIELD_CHARS = 6000
+
 log = logging.getLogger(__name__)
 _active_lock = threading.Lock()
 _active_batches = {}
@@ -28,8 +36,8 @@ PROGRESS_SCHEMA = {
         "description": "Report progress, next step and blockers without finishing. Set "
                        "needs_attention=true only for coordinator intervention.",
         "parameters": {"type": "object", "properties": {
-            "summary": {"type": "string", "maxLength": 2000},
-            "next_step": {"type": "string", "maxLength": 2000},
+            "summary": {"type": "string", "maxLength": MAX_PROGRESS_NOTE_CHARS},
+            "next_step": {"type": "string", "maxLength": MAX_PROGRESS_NOTE_CHARS},
             "needs_attention": {"type": "boolean"}},
             "required": ["summary"], "additionalProperties": False}}}
 
@@ -89,9 +97,9 @@ class ProgressReporter:
             state.update(last_progress=time.monotonic())
             if tool:
                 state["tool_calls"] += 1
-                state["last_tool"] = summary[:2000]
+                state["last_tool"] = summary[:MAX_PROGRESS_NOTE_CHARS]
             else:
-                state.update(summary=summary[:2000], next_step=next_step[:2000])
+                state.update(summary=summary[:MAX_PROGRESS_NOTE_CHARS], next_step=next_step[:MAX_PROGRESS_NOTE_CHARS])
         self.emit()
         if needs_attention and self.on_event:
             self.on_event("worker_attention", name)
@@ -170,7 +178,7 @@ def active_batch(cancel_event):
             _active_batches.pop(done, None)
 
 
-def shutdown_delegations(timeout=30):
+def shutdown_delegations(timeout=SHUTDOWN_DRAIN_SECONDS):
     """ASGI shutdown hook: request cancellation and drain registered batches."""
     with _active_lock:
         active = list(_active_batches.items())
@@ -286,7 +294,7 @@ class WorkerRuntime:
                 function = call.get("function") or {}
                 progress.telemetry.tool_finish(name, call, value)
             encoded = json.dumps(value, ensure_ascii=False)
-            if len(encoded) > 16000:
+            if len(encoded) > MAX_PROGRESS_PAYLOAD_CHARS:
                 encoded = json.dumps({"truncated": True, "output": encoded[:15000]})
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": encoded})
             checkpoint(journal / "transcript.json", messages)
@@ -360,7 +368,7 @@ class WorkerRuntime:
                             # A recoverable protocol mistake is not a final answer.
                             # Spend only already-allocated rounds, and never execute
                             # tool-shaped text scraped from an assistant response.
-                            if remaining > 1 and result["tool_recovery_attempts"] < 2:
+                            if remaining > 1 and result["tool_recovery_attempts"] < MAX_TOOL_RECOVERY_ATTEMPTS:
                                 result["tool_recovery_attempts"] += 1
                                 messages.append({"role": "user", "content": (
                                     "No valid function call or completion report received. Printed commands "
@@ -391,7 +399,7 @@ class WorkerRuntime:
                         if report["status"] == "completed" and task.acceptance and remaining > 1 and not cancel.is_set():
                             last_acceptance = run_checks(workspaces.manager, session, task.acceptance, cancel, "acceptance")
                             checkpoint(journal / "acceptance.json", last_acceptance)
-                            if any(r["status"] != "passed" for r in last_acceptance) and repair_attempts < 2:
+                            if any(r["status"] != "passed" for r in last_acceptance) and repair_attempts < MAX_ACCEPTANCE_REPAIR_ATTEMPTS:
                                 repair_attempts += 1
                                 adaptive.flag("acceptance_failed")
                                 adaptive.phase = "diagnose"
@@ -422,7 +430,7 @@ class WorkerRuntime:
                             if not isinstance(note, dict) or set(note) - {"summary", "next_step", "needs_attention"}:
                                 raise ValueError("Expected summary, optional next_step and needs_attention")
                             for key in ("summary", "next_step"):
-                                if not isinstance(note.get(key, ""), str) or len(note.get(key, "")) > 2000:
+                                if not isinstance(note.get(key, ""), str) or len(note.get(key, "")) > MAX_PROGRESS_NOTE_CHARS:
                                     raise ValueError(f"{key} must be a string of at most 2000 characters")
                             if not note.get("summary", "").strip() or type(note.get("needs_attention", False)) is not bool:
                                 raise ValueError("Provide a summary and boolean needs_attention")
@@ -550,7 +558,7 @@ class WorkerRuntime:
                 )
                 value = request_package(args, approval_ctx, manager=manager, session=session)
             for field in ("stdout", "stderr"):
-                if len(value.get(field, "")) > 6000:
+                if len(value.get(field, "")) > MAX_CONTINUATION_FIELD_CHARS:
                     value[field] = value[field][:6000]
                     value[field + "_truncated"] = True
             return value

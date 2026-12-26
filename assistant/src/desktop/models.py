@@ -4,6 +4,27 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+MAX_DRAG_POINTS = 500
+MAX_SCROLL_STEPS = 100
+MAX_KEY_CHORD_KEYS = 6
+MAX_TYPE_CHARS = 2000
+MAX_QUERY_CHARS = 100
+MAX_ROLE_CHARS = 40
+MAX_FILL_CHARS = 500
+MAX_OPTION_CHARS = 100
+MAX_WINDOW_COORD = 16384
+MAX_WINDOW_DIMENSION = 7680
+MAX_SEQUENCE_STEPS = 5
+MAX_EXPECTATION_CHARS = 100
+MAX_SEQUENCE_TEXT_CHARS = 600
+MAX_CONFIGURED_APPLICATIONS = 40
+DEFAULT_FRAME_EDGE = 1440
+DEFAULT_MAX_TARGETS = 32
+MAX_TARGETS = 80
+DEFAULT_FRAME_TTL_SECONDS = 90.0
+MAX_FRAME_TTL_SECONDS = 600
+MIN_FRAME_EDGE = 320
+
 
 class Model(BaseModel):
     model_config = ConfigDict(
@@ -78,14 +99,14 @@ class Move(Target):
 
 class Drag(Model):
     kind: Literal["drag"]
-    path: list[Point] = Field(min_length=2, max_length=500)
+    path: list[Point] = Field(min_length=2, max_length=MAX_DRAG_POINTS)
     duration: float = Field(default=0.5, ge=0.05, le=10)
     button: Button = "left"
 
 
 class Scroll(Target):
     kind: Literal["scroll"]
-    steps: int = Field(ge=-100, le=100)
+    steps: int = Field(ge=-MAX_SCROLL_STEPS, le=MAX_SCROLL_STEPS)
 
     @field_validator("steps")
     @classmethod
@@ -97,13 +118,13 @@ class Scroll(Target):
 
 class Keypress(Model):
     kind: Literal["keypress"]
-    keys: list[str] = Field(min_length=1, max_length=6)
+    keys: list[str] = Field(min_length=1, max_length=MAX_KEY_CHORD_KEYS)
     hold: float = Field(default=0.05, ge=0, le=10)
 
 
 class TypeText(Model):
     kind: Literal["type"]
-    text: str = Field(min_length=1, max_length=2000)
+    text: str = Field(min_length=1, max_length=MAX_TYPE_CHARS)
     interval: float = Field(default=0.01, ge=0, le=0.05)
 
     @field_validator("text")
@@ -120,8 +141,8 @@ class Wait(Model):
 
 
 class Query(Model):
-    query: str = Field(min_length=1, max_length=100)
-    role: str | None = Field(default=None, min_length=1, max_length=40)
+    query: str = Field(min_length=1, max_length=MAX_QUERY_CHARS)
+    role: str | None = Field(default=None, min_length=1, max_length=MAX_ROLE_CHARS)
 
     @field_validator("query")
     @classmethod
@@ -149,13 +170,13 @@ class ScrollUntil(Query):
 
 class Fill(Ref):
     kind: Literal["fill"]
-    text: str = Field(min_length=1, max_length=500, pattern=r"^[ -~]+$")
+    text: str = Field(min_length=1, max_length=MAX_FILL_CHARS, pattern=r"^[ -~]+$")
     clear: bool = True
 
 
 class Select(Ref):
     kind: Literal["select"]
-    option: str = Field(min_length=1, max_length=100, pattern=r"^[ -~]+$")
+    option: str = Field(min_length=1, max_length=MAX_OPTION_CHARS, pattern=r"^[ -~]+$")
 
 
 class Launch(Model):
@@ -166,10 +187,10 @@ class Launch(Model):
 class WindowOp(WindowView):
     kind: Literal["window"]
     operation: Literal["focus", "restore", "maximize", "minimize", "move", "resize"]
-    x: int | None = Field(default=None, ge=0, le=16384)
-    y: int | None = Field(default=None, ge=0, le=16384)
-    width: int | None = Field(default=None, ge=64, le=7680)
-    height: int | None = Field(default=None, ge=64, le=7680)
+    x: int | None = Field(default=None, ge=0, le=MAX_WINDOW_COORD)
+    y: int | None = Field(default=None, ge=0, le=MAX_WINDOW_COORD)
+    width: int | None = Field(default=None, ge=64, le=MAX_WINDOW_DIMENSION)
+    height: int | None = Field(default=None, ge=64, le=MAX_WINDOW_DIMENSION)
 
     @model_validator(mode="after")
     def shape(self):
@@ -190,18 +211,18 @@ Primitive = Annotated[
 
 class Sequence(Model):
     kind: Literal["sequence"]
-    steps: list[Primitive] = Field(min_length=1, max_length=5)
+    steps: list[Primitive] = Field(min_length=1, max_length=MAX_SEQUENCE_STEPS)
     # An optional label required after each step, in order.
-    expect: list[str | None] | None = Field(default=None, max_length=5)
+    expect: list[str | None] | None = Field(default=None, max_length=MAX_SEQUENCE_STEPS)
 
     @model_validator(mode="after")
     def check_sequence(self):
         if self.expect is not None and (
             len(self.expect) != len(self.steps)
-            or any(t is not None and (not t.strip() or len(t) > 100) for t in self.expect)
+            or any(t is not None and (not t.strip() or len(t) > MAX_EXPECTATION_CHARS) for t in self.expect)
         ):
             raise ValueError("Supply one condition per step")
-        if sum(len(s.text) for s in self.steps if s.kind == "type") > 600:
+        if sum(len(s.text) for s in self.steps if s.kind == "type") > MAX_SEQUENCE_TEXT_CHARS:
             raise ValueError("Too much sequence text")
         if any(s.kind == "drag" for s in self.steps):
             raise ValueError("Drag must be a standalone action")
@@ -238,17 +259,17 @@ class ActRequest(Model):
 
 class Settings(Model):
     annotated: bool = True
-    applications: list[str] = Field(default_factory=list, max_length=40)
+    applications: list[str] = Field(default_factory=list, max_length=MAX_CONFIGURED_APPLICATIONS)
     grounding: Literal["auto", "atspi", "ocr", "off"] = "auto"
     ocr_lang: str = Field(default="eng", pattern=r"^[a-zA-Z0-9_+]{1,64}$")
-    max_edge: int = Field(default=1440, ge=0, le=7680)
-    max_targets: int = Field(default=32, ge=1, le=80)
-    frame_ttl: float = Field(default=90.0, ge=1, le=600)
+    max_edge: int = Field(default=DEFAULT_FRAME_EDGE, ge=0, le=MAX_WINDOW_DIMENSION)
+    max_targets: int = Field(default=DEFAULT_MAX_TARGETS, ge=1, le=MAX_TARGETS)
+    frame_ttl: float = Field(default=DEFAULT_FRAME_TTL_SECONDS, ge=1, le=MAX_FRAME_TTL_SECONDS)
 
     @field_validator("max_edge")
     @classmethod
     def usable_size(cls, value):
-        if 0 < value < 320:
+        if 0 < value < MIN_FRAME_EDGE:
             raise ValueError("Use 0 for native size or at least 320 pixels")
         return value
 

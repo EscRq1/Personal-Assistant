@@ -11,6 +11,10 @@ from swarm.agent_protocol import workspace_path
 from sandbox.session import SessionState
 from sandbox.workspace import SKIP_DIRS, _copy_node, _open_directory
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MAX_INSPECT_BYTES = 12000
+MAX_REPORTED_ARTIFACTS = 128
+
 
 def copy_snapshot(source: Path, target: Path, config, cancel):
     """Copy to an empty trusted directory, retaining the sandbox's no-link policy."""
@@ -64,9 +68,9 @@ def live_preview(manager, session, relative_path, cancel):
         with tempfile.TemporaryDirectory(prefix="preview-", dir=manager.workspaces.path(session.id)) as folder:
             copy_snapshot(session.workspace, Path(folder), manager.config, cancel)
             with (Path(folder) / path).open("rb") as stream:
-                data = stream.read(12001)
-            return {"busy": False, "path": path, "content": data[:12000].decode("utf-8", "replace"),
-                    "truncated": len(data) > 12000, "view": "safe snapshot at an idle tool boundary"}
+                data = stream.read(MAX_INSPECT_BYTES + 1)
+            return {"busy": False, "path": path, "content": data[:MAX_INSPECT_BYTES].decode("utf-8", "replace"),
+                    "truncated": len(data) > MAX_INSPECT_BYTES, "view": "safe snapshot at an idle tool boundary"}
     finally:
         lock.release()
 
@@ -233,9 +237,9 @@ class AgentWorkspaces:
             missing = [path for path in reported if workspace_path(path) not in after]
             artifacts = sorted(set(changes["added"] + changes["modified"])
                                | {p for p in reported if p in after})
-            result["artifacts"] = artifacts[:128]
+            result["artifacts"] = artifacts[:MAX_REPORTED_ARTIFACTS]
             result["artifacts_total"] = len(artifacts)
-            result["artifacts_truncated"] = len(artifacts) > 128
+            result["artifacts_truncated"] = len(artifacts) > MAX_REPORTED_ARTIFACTS
             if missing:
                 result["blockers"].append(("Reported artifacts missing from final snapshot: " + ", ".join(missing))[:4000])
                 result["stop_reason"] = "missing_artifacts"

@@ -10,6 +10,10 @@ import json
 import threading
 import time
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MAX_TELEMETRY_DEPTH = 5
+MAX_TELEMETRY_ITEMS = 40
+
 
 MAX_TOOL_EVENTS = 80
 MAX_MESSAGES = 80
@@ -21,12 +25,12 @@ _SENSITIVE_KEYS = {"reasoning", "reasoning_content", "transcript", "journal", "m
 
 def _safe(value, depth=0):
     """Make a small JSON-safe preview without copying an entire transcript."""
-    if depth > 5:
+    if depth > MAX_TELEMETRY_DEPTH:
         return "[truncated]"
     if isinstance(value, dict):
         result = {}
         for index, (key, item) in enumerate(value.items()):
-            if index >= 40:
+            if index >= MAX_TELEMETRY_ITEMS:
                 result["..."] = "[truncated]"
                 break
             key = str(key)

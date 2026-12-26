@@ -8,13 +8,16 @@ import tempfile
 from pathlib import Path
 from .config import SandboxConfig
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MAX_WORKSPACE_DEPTH = 128
+
 SKIP_DIRS = {".git", ".venv", ".packages", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", "node_modules"}
 
 
 def _copy_node(src_fd: int, name: str, destination: Path, budget: list[int],
                config: SandboxConfig, depth: int = 0) -> None:
     """Open every source component relative to a pinned directory; never follow links."""
-    if depth > 128:
+    if depth > MAX_WORKSPACE_DEPTH:
         raise ValueError("Import directory nesting exceeds 128 levels")
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=src_fd)
     try:

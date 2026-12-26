@@ -1,3 +1,15 @@
+// Frontend policy and limits. Backend remains authoritative.
+const API = "http://localhost:5000";
+const INLINE_INPUT_LINE_CAP = 500;
+const MAX_ATTACHMENT_FILES = 20;
+const MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024
+const MAX_ATTACHMENTS_BYTES = 128 * 1024 * 1024
+const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
+const MAX_IMAGES_BYTES = 32 * 1024 * 1024;
+const PREVIEW_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"]);
+const MIN_STOP_FEEDBACK_MS = 300;
+const APPROVAL_UI_TTL_SECONDS = 300;
+
 const container = document.getElementById("gc");
 const newBtn = document.querySelector(".new-btn");
 const saveBtn = document.getElementById("save-btn");
@@ -112,7 +124,6 @@ let titleRevision = 0;
 
 const isEmpty = () => outputDiv.children.length === 0;
 
-const API = "http://localhost:5000";
 
 function setChatHeading(title, snippet) {
     header.textContent = title;
@@ -795,7 +806,6 @@ function appendLiveUserTurn(output, query, files, shouldScroll = true) {
     return text;
 }
 
-const INLINE_INPUT_LINE_CAP = 500;
 
 function splitOversizedInput(text) {
     const lines = String(text).split("\n");
@@ -1422,7 +1432,7 @@ async function stopAnswering() {
     // Small floor so the "Stopping..." state is visible and the 6-stage
     // backend watchdog has a head start before new input is re-enabled.
     const elapsed = Date.now() - startedAt;
-    if (elapsed < 300) await new Promise(r => setTimeout(r, 300 - elapsed));
+    if (elapsed < MIN_STOP_FEEDBACK_MS) await new Promise(r => setTimeout(r, MIN_STOP_FEEDBACK_MS - elapsed));
 
     isStopping = false;
     setGenerationUI(false);
@@ -1441,12 +1451,12 @@ imgInput.multiple = true;
 imgBtn.title = "Attach files";
 imgBtn.setAttribute("aria-label", "Attach files");
 
-const MAX_ATTACHMENT_FILES = 20;
-const MAX_ATTACHMENT_BYTES = 32 * 1024 * 1024
-const MAX_ATTACHMENTS_BYTES = 128 * 1024 * 1024
-const MAX_IMAGE_BYTES = 16 * 1024 * 1024;
-const MAX_IMAGES_BYTES = 32 * 1024 * 1024;
-const PREVIEW_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"]);
+
+
+
+
+
+
 const isPreviewImage = file => PREVIEW_IMAGE_TYPES.has(file.type);
 
 function formatFileSize(size) {
@@ -2057,6 +2067,6 @@ function showApprovalCard(request, generationId) {
     host.append(card);
     host.hidden = false;
     const timer = setTimeout(() => removeApprovalCard(request.id),
-        Math.max(1, Math.min(request.expires_in_seconds || 300, 300)) * 1000);
+        Math.max(1, Math.min(request.expires_in_seconds || APPROVAL_UI_TTL_SECONDS, APPROVAL_UI_TTL_SECONDS)) * 1000);
     approvalCards.set(request.id, {card, timer});
 }

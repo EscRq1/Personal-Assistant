@@ -27,6 +27,11 @@ from packaging.version import Version
 
 from .workspace import _open_directory
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MAX_WHEEL_NAME_CHARS = 200
+MAX_ARCHIVE_MEMBERS = 50000
+MAX_IMAGE_REF_CHARS = 512
+
 MAX_REQUESTS = 20
 MAX_WHEELS = 256
 MAX_WHEEL_BYTES = 128 * 1024 * 1024
@@ -60,7 +65,7 @@ def validate_requests(packages: object) -> list[str]:
         raise PackageError("invalid_arguments", "packages must contain 1 to 20 package requirements.")
     result: list[str] = []
     for value in packages:
-        if not isinstance(value, str) or not 1 <= len(value) <= 200 or not value.isascii():
+        if not isinstance(value, str) or not 1 <= len(value) <= MAX_WHEEL_NAME_CHARS or not value.isascii():
             raise PackageError("invalid_arguments", "Each package must be a short ASCII requirement.")
         try:
             requirement = Requirement(value)
@@ -87,7 +92,7 @@ def _wheel_metadata(path: Path) -> tuple[str, str, int]:
     name, version, _, _ = parse_wheel_filename(path.name)
     with zipfile.ZipFile(path) as archive:
         members = archive.infolist()
-        if len(members) > 50_000 or sum(x.file_size for x in members) > MAX_UNPACKED_BYTES:
+        if len(members) > MAX_ARCHIVE_MEMBERS or sum(x.file_size for x in members) > MAX_UNPACKED_BYTES:
             raise PackageError("invalid_cache", "Wheel unpacked size or file count exceeds the limit.")
         metadata = []
         seen: set[str] = set()
@@ -121,7 +126,7 @@ def publish(wheel_directory: Path, cache: Path, image: str) -> int:
     """Approve a LOCAL wheelhouse into a new immutable cache. Operator-only API."""
     source = Path(os.path.abspath(wheel_directory.expanduser()))
     cache = Path(os.path.abspath(cache.expanduser()))
-    if not image or len(image) > 512 or any(c.isspace() for c in image):
+    if not image or len(image) > MAX_IMAGE_REF_CHARS or any(c.isspace() for c in image):
         raise ValueError("A valid sandbox image reference is required")
     if os.path.lexists(cache):
         raise ValueError("Cache already exists; publish a new directory, then change SANDBOX_WHEEL_CACHE")

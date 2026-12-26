@@ -6,6 +6,11 @@ import requests
 from contextlib import contextmanager
 from colorama import Fore
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 300
+MODEL_LIST_TIMEOUT_SECONDS = 10
+MODEL_OPERATION_TIMEOUT_SECONDS = 30
+
 
 class GPUResource(str, Enum):
     NONE = "none"
@@ -31,7 +36,7 @@ class ResourceManager:
         router_url: str = "http://127.0.0.1:8080",
         assistant_model: str = "assistant",
         observer_model: str = "observer",
-        request_timeout: int = 300,
+        request_timeout: int = DEFAULT_REQUEST_TIMEOUT_SECONDS,
     ):
         self.router = None
         self.router_url = router_url.rstrip("/")
@@ -73,7 +78,7 @@ class ResourceManager:
             return self.router.models()
         response = requests.get(
             f"{self.router_url}/models",
-            timeout=10,
+            timeout=MODEL_LIST_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
 
@@ -115,7 +120,6 @@ class ResourceManager:
             deadline = time.monotonic() + self.request_timeout
 
             
-
             while time.monotonic() < deadline:
                 status = getStatus()
                 if status == "loaded":
@@ -144,7 +148,7 @@ class ResourceManager:
         response = requests.post(
             f"{self.router_url}/models/unload",
             json={"model": model_name},
-            timeout=30,
+            timeout=MODEL_OPERATION_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
 
@@ -194,7 +198,7 @@ class ResourceManager:
         response = requests.post(
             f"{self.router_url}/models/load",
             json={"model": model_name},
-            timeout=30,
+            timeout=MODEL_OPERATION_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
 

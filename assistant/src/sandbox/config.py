@@ -6,6 +6,9 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MAX_SANDBOX_CPUS = 256
+
 
 @dataclass(frozen=True)
 class SandboxConfig:
@@ -48,7 +51,7 @@ class SandboxConfig:
                      "max_import_bytes", "max_import_files", "package_install_timeout"):
             if type(getattr(self, name)) is not int or getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be a positive integer")
-        if not 0 < self.cpu_limit <= 256 or self.default_timeout > self.max_timeout:
+        if not 0 < self.cpu_limit <= MAX_SANDBOX_CPUS or self.default_timeout > self.max_timeout:
             raise ValueError("Invalid CPU or timeout limits")
         if not self.image or self.image.startswith("-") or any(c.isspace() for c in self.image):
             raise ValueError("Invalid image reference")

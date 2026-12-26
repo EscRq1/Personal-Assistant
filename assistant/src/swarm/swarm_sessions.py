@@ -6,6 +6,12 @@ import time
 
 import requests
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+DEFAULT_SLOT_PROBE_TIMEOUT_SECONDS = 10
+DRAIN_POLL_SECONDS = 0.05
+DRAIN_PROBE_TIMEOUT_SECONDS = 5
+MAIN_CONTEXT_HEADROOM_TOKENS = 4096
+
 
 class Sessions:
     """Explicit slot protocol. Slot zero always belongs to the assistant."""
@@ -18,7 +24,7 @@ class Sessions:
         self.model = None
         self.worker_ctx = None
 
-    def _get(self, path, timeout=10, model=None):
+    def _get(self, path, timeout=DEFAULT_SLOT_PROBE_TIMEOUT_SECONDS, model=None):
         params = {} if path == "/health" else {"model": model or self.model}
         with requests.Session() as http:
             http.trust_env = False
@@ -26,7 +32,7 @@ class Sessions:
                 response.raise_for_status()
                 return response.json()
 
-    def slots(self, timeout=10, model=None):
+    def slots(self, timeout=DEFAULT_SLOT_PROBE_TIMEOUT_SECONDS, model=None):
         rows = self._get("/slots", timeout, model)
         if isinstance(rows, dict):
             rows = rows.get("slots", rows.get("data"))
@@ -142,9 +148,9 @@ class Sessions:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Shared inference slots did not drain")
-            if self._idle(self.slots(min(5, remaining)), slot):
+            if self._idle(self.slots(min(DRAIN_PROBE_TIMEOUT_SECONDS, remaining)), slot):
                 return
-            time.sleep(min(0.05, remaining))
+            time.sleep(min(DRAIN_POLL_SECONDS, remaining))
         raise InterruptedError("Slot drain cancelled")
 
     def close(self, timeout):
@@ -185,7 +191,7 @@ class StrataSessions(ScheduledSessions):
             if (health.get("nano_worker_ctx") != self.worker_ctx or
                     type(total) is not int or type(used) is not int or used < 0):
                 raise RuntimeError("Shared context pool unavailable or changed")
-            if total - count * self.worker_ctx < used + 4096:
+            if total - count * self.worker_ctx < used + MAIN_CONTEXT_HEADROOM_TOKENS:
                 raise ValueError("Worker would crowd out assistant history. Finish other tasks first.")
 
     def _metadata(self, slot):

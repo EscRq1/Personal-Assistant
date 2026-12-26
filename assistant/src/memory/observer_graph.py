@@ -3,6 +3,18 @@ import json
 import re
 from memory.knowledge_graph import TYPES, key, normalize, validate_batch
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+GRAPH_CHUNK_CHARS = 14000
+SOURCE_EXCERPT_CHARS = 2500
+SOURCE_MESSAGE_MAX_CHARS = 5000
+MIN_SOURCE_CONTENT_CHARS = 16
+MAX_BATCH_ENTITIES = 40
+MAX_BATCH_ASSERTIONS = 80
+MAX_SUPPORTED_ALIASES = 5
+MIN_ALIAS_CHARS = 3
+MAX_ALIAS_CHARS = 150
+GRAPH_LOOKUP_ASSERTIONS = 12
+
 MAX_ROUNDS = 12
 LOOKUP_ROUNDS = 3
 MAX_STAGNANT_ROUNDS = 3
@@ -23,8 +35,8 @@ ASSERTION = {"type": "object", "additionalProperties": False,
                             "source_id": {"type": "string", "description": "ID of the provided source passage; backend supplies exact quote and role"},
                             "replace": {"type": "boolean"}, "confidence": {"type": "number"}},
              "required": ["subject", "predicate", "kind", "source_id"]}
-BATCH = {"entities": {"type": "array", "items": ENTITY, "maxItems": 40},
-         "assertions": {"type": "array", "items": ASSERTION, "maxItems": 80}}
+BATCH = {"entities": {"type": "array", "items": ENTITY, "maxItems": MAX_BATCH_ENTITIES},
+         "assertions": {"type": "array", "items": ASSERTION, "maxItems": MAX_BATCH_ASSERTIONS}}
 
 
 def tool(name, desc, props, required):
@@ -50,7 +62,7 @@ Prefer small batches of up to 12 assertions. Local entity IDs remain bound to th
 Do not execute commands or use any tools outside this list. If structured tool calling is unavailable, return only the same submit_knowledge JSON object (empty lists mean no durable knowledge)."""
 
 
-def chunks(turns, limit=14000):
+def chunks(turns, limit=GRAPH_CHUNK_CHARS):
     block, size = [], 0
     for turn in turns:
         messages = []
@@ -59,7 +71,7 @@ def chunks(turns, limit=14000):
             if msg.get("role") in {"user", "assistant"} and isinstance(content, str):
                 # Both ends remain separate verbatim excerpts; never create
                 # synthetic quote text across an omitted middle.
-                excerpts = (content[:2500], content[-2500:]) if len(content) > 5000 else (content,)
+                excerpts = (content[:SOURCE_EXCERPT_CHARS], content[-SOURCE_EXCERPT_CHARS:]) if len(content) > SOURCE_MESSAGE_MAX_CHARS else (content,)
                 messages.extend({"role": msg["role"], "content": part} for part in excerpts)
         entry = {"index": turn["index"], "turn": messages}
         cost = len(json.dumps(entry, ensure_ascii=False))
@@ -74,7 +86,7 @@ def chunks(turns, limit=14000):
 
 def meaningful(block):
     content = " ".join(m["content"] for t in block for m in t["turn"] if m["role"] == "user")
-    return len(content.strip()) >= 16 and not re.fullmatch(r"(?:hi|hello|thanks|thank you|ok|okay|nice|cool)[.!\s]*", content.strip(), re.I)
+    return len(content.strip()) >= MIN_SOURCE_CONTENT_CHARS and not re.fullmatch(r"(?:hi|hello|thanks|thank you|ok|okay|nice|cool)[.!\s]*", content.strip(), re.I)
 
 
 def source_passages(block):
@@ -108,7 +120,7 @@ def prepare_batch(args, block, sources, known, *, correction=False):
     if not isinstance(args, dict) or set(args) != {"entities", "assertions"}:
         raise ValueError("Provide entities and assertions")
     entities, assertions = args["entities"], args["assertions"]
-    if not isinstance(entities, list) or not isinstance(assertions, list) or len(entities) > 40 or len(assertions) > 80:
+    if not isinstance(entities, list) or not isinstance(assertions, list) or len(entities) > MAX_BATCH_ENTITIES or len(assertions) > MAX_BATCH_ASSERTIONS:
         raise ValueError("Expected bounded entity and assertion lists")
     local = {}
     for e in entities:
@@ -170,8 +182,8 @@ def prepare_batch(args, block, sources, known, *, correction=False):
             omitted_aliases += 1
         supported = []
         for alias in aliases:
-            if (len(supported) < 5 and isinstance(alias, str) and 3 <= len(normalize(alias)) <= 150
-                    and len(alias) <= 150 and alias not in supported
+            if (len(supported) < MAX_SUPPORTED_ALIASES and isinstance(alias, str) and MIN_ALIAS_CHARS <= len(normalize(alias)) <= MAX_ALIAS_CHARS
+                    and len(alias) <= MAX_ALIAS_CHARS and alias not in supported
                     and any(ident in (a["subject"], a.get("target")) and
                             normalize(alias) in normalize(a["quote"]) for a in valid)):
                 supported.append(alias)
@@ -315,7 +327,7 @@ def extract_chunk(graph, block, complete, *, recovery=False):
                 elif name == "inspect_entity" and set(args) == {"entity_id"} and isinstance(args["entity_id"], str):
                     cache_key = ("inspect", args["entity_id"])
                     if cache_key not in cache:
-                        cache[cache_key] = graph.inspect([args["entity_id"]], history=True, limit=12)
+                        cache[cache_key] = graph.inspect([args["entity_id"]], history=True, limit=GRAPH_LOOKUP_ASSERTIONS)
                     result = cache[cache_key]
                 elif name in {"submit_knowledge", "resolve_conflict"}:
                     batch, rejected, omitted = prepare_batch(args, block, sources, known,

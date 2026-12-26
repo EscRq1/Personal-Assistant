@@ -5,6 +5,14 @@ import sys
 from pathlib import Path
 from functools import lru_cache
 
+MAX_SCAN_BYTES = 64 * 1024**2
+MAX_SCAN_FILES = 10000
+MAX_SOURCE_FILE_BYTES = 2 * 1024**2
+MAX_BATCH_ITEMS = 6
+SYMBOL_PREVIEW_BYTES = 180
+LINE_PREVIEW_CHARS = 400
+PARSER_CACHE_SIZE = 6
+
 SKIP = {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", "dist", "build", "target"}
 GRAMMARS = {ext: lang for lang, exts in {
     "python": "py pyi", "javascript": "js jsx mjs cjs", "typescript": "ts mts cts",
@@ -17,7 +25,7 @@ IMPORTS = {"import_statement", "import_from_statement", "preproc_include"}
 IDENTS = {"identifier", "property_identifier", "field_identifier", "type_identifier"}
 
 
-@lru_cache(maxsize=6)
+@lru_cache(maxsize=PARSER_CACHE_SIZE)
 def parser_for(lang):
     from tree_sitter import Language, Parser
     module = __import__("tree_sitter_" + ("typescript" if lang == "tsx" else lang))
@@ -25,8 +33,28 @@ def parser_for(lang):
     return Parser(Language(getattr(module, attr)()))
 
 
+# Syntax-only hints. Keep the list conservative and make every omission reversible.
+COMMON_TARGETS = {
+    "python": {"print", "len", "str", "int", "bool", "float", "list", "dict", "set",
+               "tuple", "range", "enumerate", "isinstance", "json.loads", "json.dumps"},
+    "javascript": {"console.log", "console.debug", "JSON.parse", "JSON.stringify"},
+    "c": {"printf", "fprintf", "puts"},
+}
+
+COMMON_METHODS = {
+    "python": {"append", "extend", "join", "strip", "lower", "upper", "split"},
+    "javascript": {"push", "join", "trim", "toLowerCase", "toUpperCase"},
+}
+
+PAGE_BYTES = 8_000
+
+SOURCE_BYTES = 12_000
+
+BATCH_BYTES = 24_000
+
+
 def text(node):
-    return node.text[:180].decode("utf8", "replace") if node else ""
+    return node.text[:SYMBOL_PREVIEW_BYTES].decode("utf8", "replace") if node else ""
 
 
 def definition(node):
@@ -40,19 +68,6 @@ def definition(node):
     while name and name.type not in IDENTS:
         name = name.child_by_field_name("declarator") or name.child_by_field_name("name")
     return text(name)
-
-
-# Syntax-only hints. Keep the list conservative and make every omission reversible.
-COMMON_TARGETS = {
-    "python": {"print", "len", "str", "int", "bool", "float", "list", "dict", "set",
-               "tuple", "range", "enumerate", "isinstance", "json.loads", "json.dumps"},
-    "javascript": {"console.log", "console.debug", "JSON.parse", "JSON.stringify"},
-    "c": {"printf", "fprintf", "puts"},
-}
-COMMON_METHODS = {
-    "python": {"append", "extend", "join", "strip", "lower", "upper", "split"},
-    "javascript": {"push", "join", "trim", "toLowerCase", "toUpperCase"},
-}
 
 
 def common_call(lang, target, short):
@@ -127,14 +142,14 @@ def encode(value):
 class Scan:
     """One invocation. Reuse the last file and tree for adjacent queries."""
     def __init__(self):
-        self.remaining = 64 * 1024**2
-        self.files_left = 10000
+        self.remaining = MAX_SCAN_BYTES
+        self.files_left = MAX_SCAN_FILES
         self.path = self.data = self.root = None
 
     def load(self, path):
         if self.path != path:
             with path.open("rb") as stream:
-                data = stream.read(min(self.remaining, 2 * 1024**2) + 1)
+                data = stream.read(min(self.remaining, MAX_SOURCE_FILE_BYTES) + 1)
             self.path, self.data, self.root = path, data, None
             self.remaining -= len(data)
         return self.data
@@ -185,7 +200,7 @@ def scan(path, args, stats, session, budget):
                 if session.remaining < 0:
                     stats["scan_limit"] = True
                     return
-                if len(data) > 2 * 1024**2:
+                if len(data) > MAX_SOURCE_FILE_BYTES:
                     reason = "File exceeds 2 MiB"
                 elif b"\0" in data:
                     reason = "Binary file"
@@ -202,8 +217,8 @@ def scan(path, args, stats, session, budget):
                 pos = 0 if op == "read" else line.find(query)
                 if pos >= 0:
                     start = max(0, pos-60)
-                    yield [str(p), i, ("…" if start else "") + line[start:start+400]
-                           + ("…" if len(line)>start+400 else "")]
+                    yield [str(p), i, ("…" if start else "") + line[start:start+LINE_PREVIEW_CHARS]
+                           + ("…" if len(line)>start+LINE_PREVIEW_CHARS else "")]
         else:
             if op in ("definition", "references", "callers", "callees") and query.encode() not in data:
                 continue
@@ -256,17 +271,12 @@ def inspect_one(args, session, budget):
     return result
 
 
-PAGE_BYTES = 8_000
-SOURCE_BYTES = 12_000
-BATCH_BYTES = 24_000
-
-
 def inspect(args):
     session = Scan()
     if args["operation"] != "batch":
         return inspect_one(args, session, SOURCE_BYTES if args.get("include_source") else PAGE_BYTES)
     items = args["operations"]
-    if not 1 <= len(items) <= 6:
+    if not 1 <= len(items) <= MAX_BATCH_ITEMS:
         return {"error": "Expected 1 to 6 operations"}
     results = []
     response = {"operation": "batch", "results": results}

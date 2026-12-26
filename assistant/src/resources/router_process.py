@@ -13,6 +13,11 @@ import requests
 from swarm.swarm_sessions import Sessions
 from resources.reasoning_capabilities import EffortDiscovery, load_overrides
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+HEALTH_PROBE_TIMEOUT_SECONDS = 2
+DEFAULT_LAUNCH_TIMEOUT_SECONDS = 180
+PROCESS_EXIT_TIMEOUT_SECONDS = 10
+
 
 def executable(path):
     if not path.is_file() or not os.access(path, os.X_OK):
@@ -74,9 +79,9 @@ class RouterProcess:
         return self.process is not None and self.process.poll() is None
 
     def _ready(self):
-        return self.http.get(self.url + "/health", timeout=2).status_code == 200
+        return self.http.get(self.url + "/health", timeout=HEALTH_PROBE_TIMEOUT_SECONDS).status_code == 200
 
-    def _launch(self, command, timeout=180, cancel=None):
+    def _launch(self, command, timeout=DEFAULT_LAUNCH_TIMEOUT_SECONDS, cancel=None):
         with self.lock:
             if self.running():
                 return
@@ -126,7 +131,7 @@ class RouterProcess:
                 os.killpg(sid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            self.process.wait(timeout=10)
+            self.process.wait(timeout=PROCESS_EXIT_TIMEOUT_SECONDS)
             if Path("/proc/self/stat").exists():
                 deadline = time.monotonic() + 10
                 while remaining := list(_session_members(sid)):
@@ -142,7 +147,7 @@ class RouterProcess:
             self.process = self.process_group_id = None
             atexit.unregister(self.terminate)
 
-    def terminate(self, timeout=10):
+    def terminate(self, timeout=PROCESS_EXIT_TIMEOUT_SECONDS):
         self._stop(timeout)
 
     def kill(self):

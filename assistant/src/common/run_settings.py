@@ -6,6 +6,9 @@ import tempfile
 from pathlib import Path
 from threading import RLock
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MAX_SETTING_STRING_CHARS = 512
+
 DEFAULTS = {
     "model": "",
     "thinking_mode": "low",
@@ -25,7 +28,7 @@ def valid(key, value):
     if type(DEFAULTS[key]) is bool:
         return type(value) is bool
     if key == "model":
-        return isinstance(value, str) and len(value) <= 512
+        return isinstance(value, str) and len(value) <= MAX_SETTING_STRING_CHARS
     if key == "thinking_mode":
         return isinstance(value, str) and value in {"auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"}
     return type(value) is int and 0 <= value <= 9007199254740991

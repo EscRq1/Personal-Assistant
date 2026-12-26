@@ -2,6 +2,8 @@
 # Launch backend (FastAPI) + frontend (Electron). Ctrl+C / kill stops both.
 set -uo pipefail
 
+STARTUP_POLL_SECONDS=1
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/setup.sh" || exit 1
 parse_engine start "$@" || exit $?
@@ -95,7 +97,7 @@ while :; do
     wait "$BACKEND_PID"
     exit 1
   fi
-  sleep 1
+  sleep "$STARTUP_POLL_SECONDS"
 done
 port_up || { err "Backend did not come up before startup timeout."; exit 1; }
 

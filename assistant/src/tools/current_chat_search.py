@@ -7,6 +7,11 @@ import threading
 from typing import Iterable
 from .estimate_tokens import estimate_tokens
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MIN_SEARCH_TERM_CHARS = 2
+DEFAULT_CHAT_SEARCH_TOKENS = 10000
+DEFAULT_TURN_TOKENS = 8000
+
 
 _TOKEN_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_+.#-]*")
 
@@ -22,7 +27,7 @@ def _extract_terms(query: str) -> list[str]:
     for raw in _TOKEN_RE.findall(query or ""):
         term = raw.strip()
 
-        if len(term) < 2:
+        if len(term) < MIN_SEARCH_TERM_CHARS:
             continue
 
         if term not in terms:
@@ -542,7 +547,7 @@ def clear_current_chat() -> None:
     current_chat_index.clear()
 
 
-def search_current_chat(request: str, tokens: int = 10000) -> str:
+def search_current_chat(request: str, tokens: int = DEFAULT_CHAT_SEARCH_TOKENS) -> str:
     """
     Model-facing tool implementation.
 
@@ -561,7 +566,7 @@ def search_current_chat(request: str, tokens: int = 10000) -> str:
     )
 
 
-def get_chat_turn(turn_index: int, max_tokens: int = 8000) -> str:
+def get_chat_turn(turn_index: int, max_tokens: int = DEFAULT_TURN_TOKENS) -> str:
     """
     Model-facing tool implementation.
 

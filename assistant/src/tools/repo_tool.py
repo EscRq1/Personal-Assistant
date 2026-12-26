@@ -2,6 +2,11 @@
 import json
 import shlex
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MAX_REPO_PATH_BYTES = 512
+MAX_EXCLUDED_CALLS = 16
+MAX_EXCLUDED_CALL_CHARS = 80
+
 OPS = ("tree", "read", "search", "outline", "definition", "references", "callers", "callees", "imports")
 MAX_BATCH = 6
 FIELDS = {
@@ -14,7 +19,7 @@ FIELDS = {
     "include_source": {"type": "boolean", "description": "Definition body with read_offset to resume via read."},
     "callee_filter": {"type": "string", "enum": ["focused", "all"],
                       "description": "Callees: focused hides common names. Use all for completeness."},
-    "exclude_calls": {"type": "array", "maxItems": 16, "items": {"type": "string", "maxLength": 80},
+    "exclude_calls": {"type": "array", "maxItems": MAX_EXCLUDED_CALLS, "items": {"type": "string", "maxLength": MAX_EXCLUDED_CALL_CHARS},
                       "description": "Callees to omit by target (json.loads) or name (append)."},
 }
 SINGLE = {"type": "object", "required": ["operation"], "additionalProperties": False, "properties": FIELDS}
@@ -43,7 +48,7 @@ def validate_one(args):
         raise ValueError("Unknown operation or nested batch")
     path, query = args.get("path", "."), args.get("query", "")
     for value in (path, query):
-        if not isinstance(value, str) or len(value.encode()) > 512 or "\x00" in value:
+        if not isinstance(value, str) or len(value.encode()) > MAX_REPO_PATH_BYTES or "\x00" in value:
             raise ValueError("Expected text up to 512 bytes")
     if not path or path.startswith("/") or ".." in path.split("/"):
         raise ValueError("Use a relative workspace path without ..")
@@ -60,8 +65,8 @@ def validate_one(args):
         raise ValueError("callee_filter must be focused or all for callees")
     if "exclude_calls" in args:
         names = args["exclude_calls"]
-        if (op != "callees" or not isinstance(names, list) or len(names) > 16
-                or any(not isinstance(n, str) or not 1 <= len(n) <= 80 for n in names)):
+        if (op != "callees" or not isinstance(names, list) or len(names) > MAX_EXCLUDED_CALLS
+                or any(not isinstance(n, str) or not 1 <= len(n) <= MAX_EXCLUDED_CALL_CHARS for n in names)):
             raise ValueError("callees accepts up to 16 exclude_calls names of 1–80 characters")
 
 

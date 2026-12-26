@@ -8,6 +8,22 @@ from contextlib import contextmanager
 from pathlib import Path
 from memory import graph_maintenance
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+DEFAULT_TEXT_CHARS = 300
+MAX_ENTITY_ALIASES = 5
+MIN_ALIAS_CHARS = 3
+SQLITE_TIMEOUT_SECONDS = 15
+DEFAULT_LOOKUP_LIMIT = 8
+MIN_LOOKUP_TERM_CHARS = 3
+MAX_LOOKUP_TERMS = 16
+DEFAULT_BROWSE_LIMIT = 30
+MAX_BROWSE_QUERY_CHARS = 500
+MAX_BROWSE_LIMIT = 60
+ENTITY_DETAIL_ASSERTIONS = 80
+MAX_ASSERTION_SOURCES = 4
+MAX_RELATED_TERMS = 12
+MIN_RELATED_ENTITIES = 6
+
 MAX_ENTITIES = 40
 MAX_ASSERTIONS = 80
 TYPES = {"person", "organization", "project", "software", "hardware", "concept",
@@ -22,7 +38,7 @@ def key(*parts):
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:32]
 
 
-def text(value, size=300):
+def text(value, size=DEFAULT_TEXT_CHARS):
     if not isinstance(value, str) or not value.strip() or len(value) > size:
         raise ValueError("Expected nonempty bounded text")
     return value.strip()
@@ -59,11 +75,11 @@ def validate_batch(batch, turns):
         if ident in ids or entity.get("type") not in TYPES:
             raise ValueError("Duplicate entity ID or unsupported type")
         aliases = entity.get("aliases", [])
-        if not isinstance(aliases, list) or len(aliases) > 5:
+        if not isinstance(aliases, list) or len(aliases) > MAX_ENTITY_ALIASES:
             raise ValueError("Expected at most five aliases")
         for alias in aliases:
             text(alias, 150)
-            if len(normalize(alias)) < 3:
+            if len(normalize(alias)) < MIN_ALIAS_CHARS:
                 raise ValueError("Alias too short")
         ids.add(ident)
     available = evidence_map(turns)
@@ -150,7 +166,7 @@ class KnowledgeGraph:
 
     @contextmanager
     def connect(self):
-        db = sqlite3.connect(self.path, timeout=15)
+        db = sqlite3.connect(self.path, timeout=SQLITE_TIMEOUT_SECONDS)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         try:
@@ -228,9 +244,9 @@ class KnowledgeGraph:
         for ident in ids - set(chat_ids):
             self.delete_chat(ident)
 
-    def lookup(self, query, limit=8):
+    def lookup(self, query, limit=DEFAULT_LOOKUP_LIMIT):
         q = normalize(query)
-        tokens = [t for t in re.findall(r"[\w.+-]+", q) if len(t) >= 3][:16]
+        tokens = [t for t in re.findall(r"[\w.+-]+", q) if len(t) >= MIN_LOOKUP_TERM_CHARS][:MAX_LOOKUP_TERMS]
         if not tokens:
             return []
         # Search bounded candidate pool by literal terms; Python verifies
@@ -255,13 +271,13 @@ class KnowledgeGraph:
                 t in name.split() for t in tokens) for name in names)
         return sorted((r for r in existing.values() if r["score"]), key=lambda r: (-r["score"], r["name"]))[:limit]
 
-    def browse_entities(self, query="", entity_type="", offset=0, limit=30):
+    def browse_entities(self, query="", entity_type="", offset=0, limit=DEFAULT_BROWSE_LIMIT):
         """Read-only, bounded directory search; no model or RAG gate involved."""
-        if not isinstance(query, str) or len(query) > 500:
+        if not isinstance(query, str) or len(query) > MAX_BROWSE_QUERY_CHARS:
             raise ValueError("Invalid entity search")
         if entity_type and entity_type not in TYPES:
             raise ValueError("Unknown entity type")
-        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 60:
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MAX_BROWSE_LIMIT:
             raise ValueError("Invalid page")
         conditions, params = [], []
         q = normalize(query)
@@ -309,7 +325,7 @@ class KnowledgeGraph:
             entity = dict(row)
             entity["aliases"] = [r[0] for r in db.execute(
                 "SELECT DISTINCT alias FROM graph_alias WHERE entity_id=? ORDER BY alias LIMIT 50", (entity_id,))]
-        assertions = self.inspect([entity_id], history=True, limit=80, include_ids=True)
+        assertions = self.inspect([entity_id], history=True, limit=ENTITY_DETAIL_ASSERTIONS, include_ids=True)
         return {"entity": entity, "assertions": assertions,
                 "truncated": len(assertions) < entity["assertion_count"]}
 
@@ -354,7 +370,7 @@ class KnowledgeGraph:
                 entry.update(subject_id=r["subject"], target_id=r["target"])
             if not stale:
                 entry["status"] = "active"
-            if len(entry["sources"]) < 4:
+            if len(entry["sources"]) < MAX_ASSERTION_SOURCES:
                 entry["sources"].append({k: r[k] for k in ("chat_id", "turn", "role", "quote", "observed_at", "confidence")})
         return list(results.values())[:limit]
 
@@ -365,8 +381,8 @@ class KnowledgeGraph:
         # mention a canonical name (e.g. "my CPU"). Avoid generic pronouns.
         stop = {"the", "what", "which", "how", "did", "have", "was", "with", "for",
                 "about", "can", "you", "our", "have", "from", "and", "memory", "that"}
-        words = [w for w in re.findall(r"[\w.+-]+", normalize(query)) if len(w) >= 3 and w not in stop][:12]
-        if words and len(ids) < 6:
+        words = [w for w in re.findall(r"[\w.+-]+", normalize(query)) if len(w) >= MIN_LOOKUP_TERM_CHARS and w not in stop][:MAX_RELATED_TERMS]
+        if words and len(ids) < MIN_RELATED_ENTITIES:
             conditions = " OR ".join("(instr(a.predicate,?)>0 OR (a.kind='procedure' AND instr(lower(a.value),?)>0))" for _ in words)
             with self.connect() as db:
                 extra = db.execute(f"""SELECT DISTINCT a.subject FROM graph_assertion a

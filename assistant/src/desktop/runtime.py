@@ -14,6 +14,9 @@ import time
 
 from .protocol import receive_message, send_message
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+DISPLAY_EXIT_TIMEOUT_SECONDS = 2
+
 
 def virtual_display(width, height):
     """Create an authenticated Xvfb display and its window manager."""
@@ -49,7 +52,7 @@ def virtual_display(width, height):
                 time.sleep(0.02)
             if process.poll() is None:
                 process.terminate()
-                process.wait(timeout=2)
+                process.wait(timeout=DISPLAY_EXIT_TIMEOUT_SECONDS)
         raise RuntimeError('Could not allocate a virtual X11 display')
     except BaseException:
         cleanup_display(temporary, processes)
@@ -61,7 +64,7 @@ def cleanup_display(temporary, processes):
         if process.poll() is None:
             process.terminate()
             try:
-                process.wait(timeout=2)
+                process.wait(timeout=DISPLAY_EXIT_TIMEOUT_SECONDS)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()

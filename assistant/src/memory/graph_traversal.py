@@ -10,6 +10,14 @@ from collections import Counter
 from memory.knowledge_graph import normalize, key
 from memory.graph_maintenance import _embedding_text
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MIN_QUERY_TERM_CHARS = 2
+EXACT_ENTITY_MATCH_SCORE = 10
+LOOSE_SEED_MAX_SCORE = 0.65
+LOOSE_SEED_BASE_SCORE = 0.25
+LOOSE_SEED_SCORE_WEIGHT = 0.1
+MIN_TOPICAL_SCORE = 0.35
+
 STOP = set("""the what which how did do does can could would should have has had was
 were are is be been with for about you your my mine our we me from and that
 this these those into of to a an it on in by as or at remember recall memory
@@ -53,7 +61,7 @@ def policy_for(route):
 
 def terms(value):
     return {w for w in re.findall(r"[^\W_]+", normalize(str(value)))
-            if len(w) >= 2 and w not in STOP}
+            if len(w) >= MIN_QUERY_TERM_CHARS and w not in STOP}
 
 
 def overlap(query, value):
@@ -107,7 +115,7 @@ class GraphTraversal:
             ident = row["id"]
             mapped = db.execute("SELECT canonical_id FROM maintenance_entity_map WHERE id=?", (ident,)).fetchone()
             ident = mapped[0] if mapped else ident
-            score = 1. if row["score"] >= 10 else min(.65, .25 + .1*row["score"])
+            score = 1. if row["score"] >= EXACT_ENTITY_MATCH_SCORE else min(LOOSE_SEED_MAX_SCORE, LOOSE_SEED_BASE_SCORE + LOOSE_SEED_SCORE_WEIGHT*row["score"])
             seeds[ident] = max(seeds.get(ident, 0), score)
         if any(score >= 1. for score in seeds.values()):
             seeds = {ident: score for ident, score in seeds.items() if score >= 1.}
@@ -317,7 +325,7 @@ class GraphTraversal:
                             set().union(*(terms(n) for n in self._names(db,ident,row["subject"]))))):
                         direct_answer = True
                     if (rel and other not in visited and other != ident and
-                        score>=p.threshold and topical>=.35):
+                        score>=p.threshold and topical>=MIN_TOPICAL_SCORE):
                         candidates.append((score,other,self._path_edge(row)))
                     elif rel:
                         self.stats["pruned_edges"] += 1

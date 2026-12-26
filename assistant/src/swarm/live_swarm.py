@@ -16,6 +16,10 @@ from swarm.agent_orchestrator import WorkerPool, worker_control_tools
 from swarm.agent_workspace import checkpoint
 from swarm.worker_types import validate_parent_messages
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+COMMAND_POLL_SECONDS = 0.05
+MAX_JOURNAL_BYTES = 12000
+
 CONTROL_NAMES = {"worker_messages", "delegate_worker", "delegate_workers", "workers_status", "inspect_worker", "review_worker",
                  "interrupt_worker", "collect_worker", "collect_workers", "swarm_exec", "finish_swarm", "refresh_candidate"}
 
@@ -101,7 +105,7 @@ class LiveSwarm(WorkerPool):
         self.ready.set()
         while not self.cancel.is_set():
             try:
-                name, args, future = self.commands.get(timeout=0.05)
+                name, args, future = self.commands.get(timeout=COMMAND_POLL_SECONDS)
             except queue.Empty:
                 continue
             try:
@@ -136,10 +140,10 @@ class LiveSwarm(WorkerPool):
                     try:
                         with path.open("rb") as stream:
                             size = stream.seek(0, 2)
-                            stream.seek(max(0, size - 12000))
-                            data = stream.read(12000)
+                            stream.seek(max(0, size - MAX_JOURNAL_BYTES))
+                            data = stream.read(MAX_JOURNAL_BYTES)
                         value["journal"] = {"name": journal_name, "content": data.decode("utf-8", "replace"),
-                                            "truncated": size > 12000, "portion": "tail"}
+                                            "truncated": size > MAX_JOURNAL_BYTES, "portion": "tail"}
                     except FileNotFoundError:
                         value["journal"] = {"name": journal_name, "not_yet_available": True}
                 elif name == "refresh_candidate":

@@ -11,6 +11,13 @@ import os
 import time
 from pathlib import Path
 
+DEFAULT_RERANK_THREADS = "4"
+DEFAULT_RERANK_BATCH_SIZE = "8"
+DEFAULT_RERANK_MAX_LENGTH = "512"
+MAX_RERANK_BATCH_SIZE = 24
+MIN_RERANK_MAX_LENGTH = 64
+MAX_RERANK_MAX_LENGTH = 7999
+
 MODEL_ID = "cross-encoder/ettin-reranker-32m-v1"
 MODEL_REVISION = "b33e5ceb5110773ea9cf5e00c9bedc83a8c2afdd"
 DEFAULT_THRESHOLD = 5.0
@@ -90,9 +97,9 @@ class EttinReranker:
         from huggingface_hub import snapshot_download
         from transformers import AutoTokenizer
 
-        threads = max(1, min(os.cpu_count() or 1, int(os.getenv("ASSISTANT_RERANK_THREADS", "4"))))
-        self.batch_size = max(1, min(24, int(os.getenv("ASSISTANT_RERANK_BATCH_SIZE", "8"))))
-        self.max_length = max(64, min(7999, int(os.getenv("ASSISTANT_RERANK_MAX_LENGTH", "512"))))
+        threads = max(1, min(os.cpu_count() or 1, int(os.getenv("ASSISTANT_RERANK_THREADS", DEFAULT_RERANK_THREADS))))
+        self.batch_size = max(1, min(MAX_RERANK_BATCH_SIZE, int(os.getenv("ASSISTANT_RERANK_BATCH_SIZE", DEFAULT_RERANK_BATCH_SIZE))))
+        self.max_length = max(MIN_RERANK_MAX_LENGTH, min(MAX_RERANK_MAX_LENGTH, int(os.getenv("ASSISTANT_RERANK_MAX_LENGTH", DEFAULT_RERANK_MAX_LENGTH))))
         filename = model_filename()
         options = ort.SessionOptions()
         options.intra_op_num_threads = threads

@@ -12,6 +12,10 @@ import re
 import threading
 import time
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MAX_TEMPLATE_CHARS = 512000
+CAPABILITY_PROBE_TIMEOUT_SECONDS = 2
+
 
 log = logging.getLogger(__name__)
 MENU_EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -137,7 +141,7 @@ def _template_guard(document):
     unsupported reasoning-effort values. Never execute untrusted templates.
     """
     template = document.get("chat_template")
-    if not isinstance(template, str) or len(template) > 512_000:
+    if not isinstance(template, str) or len(template) > MAX_TEMPLATE_CHARS:
         return None
     for match in re.finditer(
             r"\b(?:reasoning_effort|effort|eff)\s+not\s+in\s*(\[[^\]\n]{1,256}\])",
@@ -216,7 +220,7 @@ class EffortDiscovery:
         if query and router.running() and (router.name != "strata" or router.active == alias):
             import requests
             try:
-                with router.http.get(router.url + "/v1/models", params={}, timeout=2) as response:
+                with router.http.get(router.url + "/v1/models", params={}, timeout=CAPABILITY_PROBE_TIMEOUT_SECONDS) as response:
                     response.raise_for_status()
                     row = _matching_model(response.json(), router.model_id if router.name == "strata" else alias)
                 info = _advertised(row, "/v1/models")
@@ -255,7 +259,7 @@ class EffortDiscovery:
         for endpoint in endpoints:
             try:
                 params = {"model": model_id} if endpoint == "/props" else {}
-                with router.http.get(router.url + endpoint, params=params, timeout=2) as response:
+                with router.http.get(router.url + endpoint, params=params, timeout=CAPABILITY_PROBE_TIMEOUT_SECONDS) as response:
                     response.raise_for_status()
                     body = response.json()
             except (requests.RequestException, ValueError, TypeError, OSError):

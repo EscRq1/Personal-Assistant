@@ -23,6 +23,39 @@ from adaptive_routing.dag_plan import (DAG_SCHEMA, DAGPlan, DECOMPOSITION_STAGE,
                                        build_dag, stages_for_task)
 from adaptive_routing.routing_intent import WEIGHTS as ROUTING_WEIGHTS, routing_intent
 
+MIN_REASONING_TOKENS = 256
+INITIAL_HARD_TOKENS = 4096
+INITIAL_QUESTION_TOKENS = 1024
+INITIAL_DEFAULT_TOKENS = 2048
+STAGNATION_REASONING_TOKENS = 3072
+LONG_TASK_REASONING_BONUS = 1024
+STRUCTURED_FINAL_REASONING_TOKENS = 2048
+REASONING_GROWTH_TRIGGER = 0.9
+REASONING_GROWTH_MULTIPLIER = 1.5
+REASONING_GROWTH_INCREMENT = 512
+REASONING_SHRINK_TRIGGER = 0.25
+
+# Module policy and limits (preserve defaults unless intentionally tuning).
+TASK_TEXT_CHARS = 2000
+TASK_LIST_ITEMS = 24
+OBSERVED_PATH_CHARS = 1024
+MAX_OBSERVED_PATHS = 128
+SMOKE_PROMPT_CHARS = 240
+IMPLEMENTATION_PROMPT_CHARS = 200
+MIN_ACTION_SIGNALS = 3
+LONG_OBJECTIVE_CHARS = 600
+ROUTINE_OBJECTIVE_CHARS = 100
+RECOVERY_REASONING_BUDGET = 6144
+NOTICE_MIN_ROUNDS = 2
+MAX_EVIDENCE_FILE_BYTES = 2000000
+MAX_STAGE_SUMMARY_CHARS = 500
+MAX_ANCILLARY_READS = 3
+MAX_RECOVERY_REJECTIONS = 5
+MAX_PENALIZED_STAGES = 3
+MAX_PLAN_STAGES = 6
+MAX_MANUAL_CHECKPOINTS_PER_STAGE = 3
+CONTEXT_RESERVE_TOKENS = 4096
+
 log = logging.getLogger(__name__)
 _journal_lock = threading.RLock()
 _context_aliases = {}
@@ -41,32 +74,16 @@ META = CONTROL_NAMES | {"report_progress", "finish_task", "workers_status",
                        "peer_assignment", "ask_worker", "reply_worker", "worker_messages"}
 
 
-def canonical(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str, separators=(",", ":"))
-
-
-def digest(value):
-    return hashlib.sha256(canonical(value).encode()).hexdigest()
-
-
-def decoded(value):
-    if isinstance(value, str):
-        try:
-            return json.loads(value)
-        except (ValueError, TypeError):
-            return value
-    return value
-
-
 def obj_schema(name, description, properties, required=(), **parameter_keywords):
     return {"type": "function", "function": {"name": name, "description": description,
             "parameters": {"type": "object", "properties": properties,
                            "required": list(required), "additionalProperties": False,
                            **parameter_keywords}}}
 
-
 STR = {"type": "string"}
+
 STRINGS = {"type": "array", "items": STR}
+
 TASK_TOOLS = [
     obj_schema("begin_task", "Optional structured execution for genuinely large workloads with a concrete "
                "deliverable requiring several distinct implementation/verification stages. Default to normal tool use. "
@@ -114,6 +131,23 @@ TASK_TOOLS = [
 ]
 
 
+def canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str, separators=(",", ":"))
+
+
+def digest(value):
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+def decoded(value):
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except (ValueError, TypeError):
+            return value
+    return value
+
+
 @dataclass(frozen=True)
 class Thresholds:
     routing_score: int = 20
@@ -134,14 +168,14 @@ class Thresholds:
     planned_failure_limit: int = 5
 
 
-def bounded_text(value, size=2000):
+def bounded_text(value, size=TASK_TEXT_CHARS):
     if not isinstance(value, str) or len(value) > size:
         raise ValueError("Invalid task text")
     return value.strip()
 
 
 def bounded_list(value):
-    if not isinstance(value, list) or len(value) > 24:
+    if not isinstance(value, list) or len(value) > TASK_LIST_ITEMS:
         raise ValueError("Expected at most 24 task items")
     return [bounded_text(v) for v in value]
 
@@ -383,7 +417,7 @@ class AgentControl:
                 if isinstance(paths, str):
                     paths = [paths]
                 if isinstance(paths, list):
-                    self.observed_paths.update(p[:1024] for p in paths if isinstance(p, str) and len(self.observed_paths) < 128)
+                    self.observed_paths.update(p[:OBSERVED_PATH_CHARS] for p in paths if isinstance(p, str) and len(self.observed_paths) < MAX_OBSERVED_PATHS)
             if self.completion is not None and self.task_status == "inactive":
                 self.completion = None
                 self.verified = False
@@ -558,7 +592,7 @@ class AgentControl:
     def simple_agent_probe(self):
         """Narrow, cheap recognition of explicit capability smoke tests, not a classifier."""
         prompt = self.objective.lower().strip()
-        if len(prompt) > 240 or not re.search(r"\b(?:subagents?|agents?|workers?|swarm|delegation)\b", prompt):
+        if len(prompt) > SMOKE_PROMPT_CHARS or not re.search(r"\b(?:subagents?|agents?|workers?|swarm|delegation)\b", prompt):
             return False
         if re.search(r"\b(?:implement|build|fix|refactor|patch|modify|rewrite|redesign|update|change|"
                      r"deliver|develop|structured task|task mode|begin_task|execution plan)\b", prompt):
@@ -577,7 +611,7 @@ class AgentControl:
         actions = set(re.findall(r"\b(?:implement|patch|fix|refactor|customize|modify|update|add|change|redesign|build)\b", prompt))
         software = re.search(r"\b(?:backend|frontend|repository|code|module|tool|graph|app|tests|source|implementation)\b", prompt)
         artifact = re.search(r"\b(?:output|return|provide|generate|create|prepare|deliver)\b[^\n]{0,100}\bpatch\b", prompt)
-        if software and artifact and len(prompt) >= 200 and len(actions) >= 3:
+        if software and artifact and len(prompt) >= IMPLEMENTATION_PROMPT_CHARS and len(actions) >= MIN_ACTION_SIGNALS:
             self.mode, self.phase = "structured", "plan"
             self.flag("initial_task_route")
 
@@ -731,38 +765,38 @@ class AgentControl:
 
         if phase == "initial":
             if re.fullmatch(r"(hi|hello|hey|thanks|thank you|ok|okay)[!. ]*", objective, re.I):
-                budget = 256
+                budget = MIN_REASONING_TOKENS
             elif hard and re.search(r"\b(prove|derive)\b", objective, re.I):
-                budget = 8192
-            elif hard or len(objective) > 600:
-                budget = 4096
-            elif len(objective) <= 100 and re.match(r"^(what (?:is|are)|define|what does)\b", objective, re.I):
-                budget = 1024
+                budget = MAX_REASONING_BUDGET
+            elif hard or len(objective) > LONG_OBJECTIVE_CHARS:
+                budget = INITIAL_HARD_TOKENS
+            elif len(objective) <= ROUTINE_OBJECTIVE_CHARS and re.match(r"^(what (?:is|are)|define|what does)\b", objective, re.I):
+                budget = INITIAL_QUESTION_TOKENS
             else:
-                budget = 2048
+                budget = INITIAL_DEFAULT_TOKENS
         else:
             budget = LEVELS[phase]
             if phase == "recover":
                 # Retry with more room for real failures, not endless repetition.
-                budget = 8192 if "acceptance_failed" in failure or self.consecutive_failures == 2 else 6144
+                budget = MAX_REASONING_BUDGET if "acceptance_failed" in failure or self.consecutive_failures == 2 else RECOVERY_REASONING_BUDGET
                 if self.active_flags & {"stagnation", "repeated_observation"}:
-                    budget = 3072
-            elif phase in {"implement", "diagnose", "plan"} and hard and len(objective) > 600:
-                budget += 1024
+                    budget = STAGNATION_REASONING_TOKENS
+            elif phase in {"implement", "diagnose", "plan"} and hard and len(objective) > LONG_OBJECTIVE_CHARS:
+                budget += LONG_TASK_REASONING_BONUS
             elif phase == "finalize" and self.mode == "structured":
-                budget = 2048
+                budget = STRUCTURED_FINAL_REASONING_TOKENS
 
         # Only measured reasoning-token usage can tune the next comparable step.
         # No growth from elapsed time, long tool output, or unmeasured tokens.
         previous = (self.last_policy or {}).get("thinking_budget_tokens", 0)
         measured = self.last_reasoning_tokens
         if phase == self.last_budget_phase and previous > 0 and measured is not None and not failure:
-            if measured >= 0.9 * previous and phase in {"plan", "implement", "diagnose"}:
-                budget = min(int(budget * 1.5), max(budget, previous + 512))
-            elif measured < 0.25 * previous and phase in {"routine", "explore", "verify"}:
-                budget = max(256, budget * 3 // 4)
+            if measured >= REASONING_GROWTH_TRIGGER * previous and phase in {"plan", "implement", "diagnose"}:
+                budget = min(int(budget * REASONING_GROWTH_MULTIPLIER), max(budget, previous + REASONING_GROWTH_INCREMENT))
+            elif measured < REASONING_SHRINK_TRIGGER * previous and phase in {"routine", "explore", "verify"}:
+                budget = max(MIN_REASONING_TOKENS, budget * 3 // 4)
         self.last_budget_phase = phase
-        budget = max(256, min(MAX_REASONING_BUDGET, budget))
+        budget = max(MIN_REASONING_TOKENS, min(MAX_REASONING_BUDGET, budget))
         if type(remaining_tokens) is int and remaining_tokens > 0:
             # Reserve generation room for the answer/tool call; never flip
             # enable_thinking just because an enabled turn is short on space.
@@ -779,7 +813,7 @@ class AgentControl:
         signature = (tuple(actionable), self.revision)
         new_warning = ("planned_convergence_warning" in actionable and
                        (self.last_notice is None or "planned_convergence_warning" not in self.last_notice[0]))
-        if signature == self.last_notice or (self.rounds-self.last_signal_round < 2 and not new_warning):
+        if signature == self.last_notice or (self.rounds-self.last_signal_round < NOTICE_MIN_ROUNDS and not new_warning):
             return None
         self.last_notice = signature
         self.last_signal_round = self.rounds
@@ -812,7 +846,7 @@ class AgentControl:
             if candidate == self.journal or candidate.is_symlink():
                 continue
             try:
-                if candidate.stat().st_size > 2_000_000:
+                if candidate.stat().st_size > MAX_EVIDENCE_FILE_BYTES:
                     continue
                 previous = json.loads(candidate.read_text(encoding="utf8"))
                 if previous.get("context_id") != self.context_id or previous.get("mode") != "structured":
@@ -1116,11 +1150,11 @@ class AgentControl:
             args = json.loads(fn.get("arguments") or "{}")
             if fn.get("name") not in available_names or not isinstance(args, dict):
                 raise ValueError("Tool is unavailable or arguments are invalid")
-            if args.get("stage_id") != stage["id"] or not isinstance(args.get("summary"), str) or not args["summary"].strip() or len(args["summary"]) > 500:
+            if args.get("stage_id") != stage["id"] or not isinstance(args.get("summary"), str) or not args["summary"].strip() or len(args["summary"]) > MAX_STAGE_SUMMARY_CHARS:
                 raise ValueError("Every call requires current stage_id and nonempty summary")
             reads += int(inspection_call(fn["name"], args))
         prior_reads = node.result.get("attempt_reads", 0) if retry else stage["reads"]
-        if stage["phase"] != "explore" and prior_reads + reads > 3:
+        if stage["phase"] != "explore" and prior_reads + reads > MAX_ANCILLARY_READS:
             self.flag("stage_inspection_limit")
             raise ValueError("Ancillary inspection limit (3) reached; advance actual stage work")
         ids = [call["id"] for call in calls]
@@ -1365,7 +1399,7 @@ class AgentControl:
             return None
         pending = self.pending_recovery()
         if pending:
-            if stage["rejections"] >= 5 or not self.dag.recovery_options(pending.id):
+            if stage["rejections"] >= MAX_RECOVERY_REJECTIONS or not self.dag.recovery_options(pending.id):
                 self.close_task("paused", f"Required DAG recovery unavailable or rejected for {pending.id}")
                 return self.task_state()
             return None
@@ -1383,7 +1417,7 @@ class AgentControl:
             if node:
                 return self._recover_node(node, reason)
             return self.advance_stage("forced_partial", reason, source="backend")
-        if stage["rejections"] >= 5:
+        if stage["rejections"] >= MAX_RECOVERY_REJECTIONS:
             reason = "Five rejected/non-progressing execution rounds; completion not established"
             if node:
                 return self._recover_node(node, reason)
@@ -1480,7 +1514,7 @@ class AgentControl:
                 self.dag = None
                 stages = make_stages(args["steps"], maximum=GLOBAL_TOOL_BUDGET)
             if self.routing_penalty == "skip_explore":
-                if len(stages) > 3 or any(s["phase"] == "explore" for s in stages):
+                if len(stages) > MAX_PENALIZED_STAGES or any(s["phase"] == "explore" for s in stages):
                     raise ValueError(self.penalty_notice())
             elif self.routing_penalty == "cap_explore":
                 for stage in stages:
@@ -1581,7 +1615,7 @@ class AgentControl:
                 raise ValueError("Task revision requires a user append or resumed new turn")
             prefix = self.stages[:self.stage_index + 1]
             pending = make_stages(args["steps"], minimum=0) if "steps" in args else self.stages[self.stage_index + 1:]
-            if (len(prefix) + len(pending) > 6 or {s["id"] for s in prefix} & {s["id"] for s in pending}
+            if (len(prefix) + len(pending) > MAX_PLAN_STAGES or {s["id"] for s in prefix} & {s["id"] for s in pending}
                     or sum(s["phase"] == "explore" for s in prefix + pending) > 1):
                 raise ValueError("Revision must preserve unique prior/current stages, one exploration stage and maximum 6 stages")
             if self.dag is None and "steps" in args:
@@ -1637,7 +1671,7 @@ class AgentControl:
                     return self.schedule_dag() or self.task_state()
                 stage["completion_verification"] = verification
                 return self.advance_stage("done", summary, ids)
-            if sum(m["stage_id"] == stage["id"] and not m["automatic"] for m in self.milestones) >= 3:
+            if sum(m["stage_id"] == stage["id"] and not m["automatic"] for m in self.milestones) >= MAX_MANUAL_CHECKPOINTS_PER_STAGE:
                 raise ValueError("Maximum 3 explicit checkpoints per stage")
             self.milestone(summary, bounded_text(args["next_action"]), ids)
         elif name == "stop_task":
@@ -1672,7 +1706,7 @@ class AgentControl:
         self.checkpoint()
         return {"passed": self.verified, "checks": checks}
 
-    def prepare(self, messages, tools=(), context_size=None, reserve=4096):
+    def prepare(self, messages, tools=(), context_size=None, reserve=CONTEXT_RESERVE_TOKENS):
         """Measure context pressure without projecting or rewriting history.
 
         Native inference engines own all prefix/KV caching. A worker that

@@ -13,6 +13,9 @@ from sandbox.package_cache import PackageError, validate_requests, MAX_CACHE_BYT
 from sandbox.result import cap_text
 from common.user_approvals import approvals
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MAX_PACKAGE_REASON_CHARS = 1000
+
 log = logging.getLogger(__name__)
 SCRIPT = Path(__file__).resolve().parents[2] / 'scripts' / 'download_sandbox_wheels.sh'
 
@@ -30,6 +33,13 @@ REQUEST_PACKAGE_SCHEMA = {
         }, 'required': ['packages', 'reason'], 'additionalProperties': False},
     },
 }
+
+
+PACKAGE_FALLBACK = (
+    'Do not repeat an unanswered or declined package request. Continue with the standard library, '
+    'already available packages, or another approach without this dependency. If it is essential, '
+    'save partial work and report the exact blocker to the coordinator. Do not bypass approval.'
+)
 
 
 def download_and_install(manager, session, packages, ctx):
@@ -127,13 +137,6 @@ class PackageBudgetContext:
         return getattr(self.parent_context, name)
 
 
-PACKAGE_FALLBACK = (
-    'Do not repeat an unanswered or declined package request. Continue with the standard library, '
-    'already available packages, or another approach without this dependency. If it is essential, '
-    'save partial work and report the exact blocker to the coordinator. Do not bypass approval.'
-)
-
-
 def request_package(args, ctx, *, manager=None, session=None):
     if ctx is not None and getattr(ctx, 'batch_deadline', None) is not None:
         cutoff = ctx.batch_deadline - getattr(ctx, 'package_reserve_seconds', 0)
@@ -157,7 +160,7 @@ def _request_package(args, ctx, *, manager=None, session=None):
             raise ValueError('Provide packages and reason only.')
         packages = validate_requests(args['packages'])
         reason = args['reason']
-        if not isinstance(reason, str) or not reason.strip() or len(reason) > 1000:
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > MAX_PACKAGE_REASON_CHARS:
             raise ValueError('Provide a reason of 1–1000 characters.')
         if ctx.cancel_event.is_set():
             return {'status': 'cancelled'}

@@ -1,13 +1,15 @@
 /* Read-only knowledge browser. All database text is rendered as text, not HTML. */
 (() => {
     "use strict";
+    const PAGE_SIZE = 30;
+    const SEARCH_DEBOUNCE_MS = 220;
     const $ = id => document.getElementById(id);
     const dialog = $("memory-graph-dialog");
     if (!dialog) return;
     const open = $("memory-graph-open"), query = $("kg-query"), type = $("kg-type");
     const list = $("kg-entities"), detail = $("kg-detail"), status = $("kg-list-status");
     const prev = $("kg-prev"), next = $("kg-next"), back = $("kg-back"), page = $("kg-page");
-    const limit = 30;
+    const limit = PAGE_SIZE;
     let offset = 0, selected = null, listEpoch = 0, detailEpoch = 0, timer = null, trail = [];
     function node(tag, text = "", className = "") {
         const el = document.createElement(tag);
@@ -168,7 +170,7 @@
         clearTimeout(timer); ++listEpoch; ++detailEpoch;
         prev.disabled = next.disabled = true;
         status.textContent = "Searching…";
-        timer = setTimeout(() => loadList(true), 220);
+        timer = setTimeout(() => loadList(true), SEARCH_DEBOUNCE_MS);
     });
     type.addEventListener("change", () => { clearTimeout(timer); loadList(true); });
     $("kg-refresh").addEventListener("click", () => { clearTimeout(timer); loadList(true); });

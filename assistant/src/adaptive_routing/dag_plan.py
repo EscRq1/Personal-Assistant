@@ -14,6 +14,13 @@ from adaptive_routing.task_plan import (
     BUDGETS, GLOBAL_TOOL_BUDGET, PHASE_CAPS, cap_stage_budgets,
 )
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MAX_NODE_TASK_CHARS = 16000
+MAX_NODE_LIST_ITEMS = 32
+MAX_REQUIREMENT_CHARS = 2000
+MIN_DAG_STAGES = 2
+MAX_DAG_STAGES = 4
+
 STAGES = ("exploration", "implementation", "execution_testing", "delivery")
 DECOMPOSITION_STAGE = "decomposition"
 ALL_STAGES = STAGES + (DECOMPOSITION_STAGE,)
@@ -55,6 +62,41 @@ COMPLEXITY_WEIGHT = {"low": 1, "medium": 2, "high": 3}
 IMPORTANCE_WEIGHT = {"low": 1, "medium": 4, "high": 7}
 
 
+DAG_STAGE_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "properties": {
+        "id": {"type": "string", "enum": list(STAGES)},
+        "title": {"type": "string"},
+        "phase": {"type": "string", "enum": list(PHASE_CAPS)},
+        "priority": {"type": "integer", "enum": list(BUDGETS)},
+    }, "required": ["id", "title", "phase", "priority"],
+}
+
+DAG_SCHEMA = {
+    "type": "object",
+    "description": "Declare stages first, then nodes. The backend assigns all tool budgets and controls decomposition.",
+    "properties": {
+        "stages": {"type": "array", "minItems": MIN_DAG_STAGES, "maxItems": MAX_DAG_STAGES, "items": DAG_STAGE_SCHEMA},
+        "nodes": {"type": "array", "minItems": 1, "maxItems": MAX_NODES_PER_STAGE * len(STAGES), "items": {
+            "type": "object", "additionalProperties": False,
+            "properties": {
+                "id": {"type": "string", "pattern": "^" + ID_RE.pattern + "$"},
+                "stage": {"type": "string", "enum": list(STAGES)},
+                "task": {"type": "string", "minLength": 1, "maxLength": MAX_NODE_TASK_CHARS, "pattern": "\\S"},
+                "predecessors": {"type": "array", "items": {"type": "string", "pattern": "^" + ID_RE.pattern + "$"}, "uniqueItems": True},
+                "flags": {"type": "array", "minItems": 1, "maxItems": 16,
+                          "items": {"type": "string", "enum": sorted(FLAGS)}, "uniqueItems": True},
+                "complexity": {"type": "string", "enum": sorted(COMPLEXITY)},
+                "importance": {"type": "string", "enum": sorted(IMPORTANCE)},
+                "requirements": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["id", "stage", "task", "flags", "predecessors"],
+        }},
+    },
+    "required": ["stages", "nodes"], "additionalProperties": False,
+}
+
+
 def canonical_stage(value, *, decomposition=False):
     if decomposition and isinstance(value, str) and value.strip().lower() == DECOMPOSITION_STAGE:
         return DECOMPOSITION_STAGE
@@ -63,20 +105,20 @@ def canonical_stage(value, *, decomposition=False):
     return STAGE_ALIASES[value.strip().lower()]
 
 
-def _text(value, label, maximum=16000):
+def _text(value, label, maximum=MAX_NODE_TASK_CHARS):
     if not isinstance(value, str) or not value.strip() or len(value) > maximum:
         raise ValueError(f"{label} must be a nonempty string of at most {maximum} characters")
     return value.strip()
 
 
-def _strings(value, label, maximum=32):
+def _strings(value, label, maximum=MAX_NODE_LIST_ITEMS):
     if value is None:
         return []
     if not isinstance(value, list) or len(value) > maximum:
         raise ValueError(f"{label} must be a list of at most {maximum} strings")
     result = []
     for item in value:
-        if not isinstance(item, str) or not item.strip() or len(item) > 2000:
+        if not isinstance(item, str) or not item.strip() or len(item) > MAX_REQUIREMENT_CHARS:
             raise ValueError(f"{label} contains an invalid string")
         result.append(item.strip())
     return list(dict.fromkeys(result))
@@ -763,7 +805,7 @@ def build_dag(raw, *, global_tool_budget=DAG_GLOBAL_TOOL_BUDGET, stage_budgets=N
         if set(item) & {"status", "attempts", "retries", "decompositions", "result", "parent_id", "remaining_budget", "stage_budget", "checkpoint", "score"}:
             raise ValueError("Runtime DAG fields are backend-owned")
     if explicit_stages:
-        if not isinstance(stage_specs, list) or not 2 <= len(stage_specs) <= 4:
+        if not isinstance(stage_specs, list) or not MIN_DAG_STAGES <= len(stage_specs) <= MAX_DAG_STAGES:
             raise ValueError("DAG stages must contain 2–4 stage declarations")
         ids = [item.get("id") for item in stage_specs if isinstance(item, dict)]
         if len(ids) != len(stage_specs) or len(set(ids)) != len(ids) or any(i not in STAGES for i in ids):
@@ -787,38 +829,3 @@ def build_dag(raw, *, global_tool_budget=DAG_GLOBAL_TOOL_BUDGET, stage_budgets=N
 def stages_for_task():
     return [{"id": stage, "title": stage, "phase": PHASE_FOR_STAGE[stage],
              "priority": PRIORITY_FOR_STAGE[stage]} for stage in STAGES]
-
-
-DAG_STAGE_SCHEMA = {
-    "type": "object", "additionalProperties": False,
-    "properties": {
-        "id": {"type": "string", "enum": list(STAGES)},
-        "title": {"type": "string"},
-        "phase": {"type": "string", "enum": list(PHASE_CAPS)},
-        "priority": {"type": "integer", "enum": list(BUDGETS)},
-    }, "required": ["id", "title", "phase", "priority"],
-}
-
-DAG_SCHEMA = {
-    "type": "object",
-    "description": "Declare stages first, then nodes. The backend assigns all tool budgets and controls decomposition.",
-    "properties": {
-        "stages": {"type": "array", "minItems": 2, "maxItems": 4, "items": DAG_STAGE_SCHEMA},
-        "nodes": {"type": "array", "minItems": 1, "maxItems": MAX_NODES_PER_STAGE * len(STAGES), "items": {
-            "type": "object", "additionalProperties": False,
-            "properties": {
-                "id": {"type": "string", "pattern": "^" + ID_RE.pattern + "$"},
-                "stage": {"type": "string", "enum": list(STAGES)},
-                "task": {"type": "string", "minLength": 1, "maxLength": 16000, "pattern": "\\S"},
-                "predecessors": {"type": "array", "items": {"type": "string", "pattern": "^" + ID_RE.pattern + "$"}, "uniqueItems": True},
-                "flags": {"type": "array", "minItems": 1, "maxItems": 16,
-                          "items": {"type": "string", "enum": sorted(FLAGS)}, "uniqueItems": True},
-                "complexity": {"type": "string", "enum": sorted(COMPLEXITY)},
-                "importance": {"type": "string", "enum": sorted(IMPORTANCE)},
-                "requirements": {"type": "array", "items": {"type": "string"}},
-            },
-            "required": ["id", "stage", "task", "flags", "predecessors"],
-        }},
-    },
-    "required": ["stages", "nodes"], "additionalProperties": False,
-}

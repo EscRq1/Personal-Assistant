@@ -44,6 +44,14 @@ from sandbox.tools import sandbox_exec as execute_sandbox_tool
 from sandbox.tools import sandbox_install as install_sandbox_packages
 from swarm.live_swarm import LiveSwarm, CONTROL_NAMES, live_tools, close_swarm
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MAX_FINAL_REJECTIONS = 3
+MAX_STOP_REASON_CHARS = 2000
+WEB_RESULT_LIMIT = 5
+DEFAULT_MEMORY_TOKENS = 10000
+WEB_COMPRESSION_THRESHOLD_TOKENS = 8000
+WEB_COMPRESSION_MAX_TOKENS = 4096
+
 # Request-scoped context propagated through asyncio.to_thread().
 _execution_context = ContextVar("execution_context", default=None)
 
@@ -206,8 +214,6 @@ class Controller:
         self.tool_controller = ToolController(self)
 
         
-    
-
     # ============================================================
     # Blocking LLM / tool execution helpers
     # ============================================================
@@ -636,7 +642,6 @@ class Controller:
         # ========================================================
 
 
-
         messages = []
         
         if system_prompt:
@@ -984,7 +989,7 @@ class Controller:
                     _task_result_log(ctx, call, result)
                     messages.append({"role": "tool", "tool_call_id": call["id"],
                                      "content": json.dumps(result)})
-                if final_rejections >= 3:
+                if final_rejections >= MAX_FINAL_REJECTIONS:
                     raise RuntimeError("Assistant repeatedly returned tool calls in final reporting.")
                 iteration += 1
                 continue
@@ -1038,7 +1043,7 @@ class Controller:
                         arguments = json.loads(fn.get("arguments") or "{}")
                         name = fn["name"]
                         if name == "cancel_task":
-                            if not control.active_stage() or not isinstance(arguments, dict) or set(arguments) != {"reason"} or not isinstance(arguments["reason"], str) or not arguments["reason"].strip() or len(arguments["reason"]) > 2000:
+                            if not control.active_stage() or not isinstance(arguments, dict) or set(arguments) != {"reason"} or not isinstance(arguments["reason"], str) or not arguments["reason"].strip() or len(arguments["reason"]) > MAX_STOP_REASON_CHARS:
                                 raise ValueError("Active task and cancellation reason required")
                             if control.cancel_requested_revision == control.revision:
                                 raise ValueError("Cancellation already requested; wait for a user update")
@@ -1565,7 +1570,7 @@ class Controller:
 
         raw_evidence = web_lookup(
             request,
-            max_results=5,
+            max_results=WEB_RESULT_LIMIT,
             page_chars=8000,
             total_chars=30000,
         )
@@ -1594,7 +1599,7 @@ class Controller:
             ensure_ascii=False,
         )
     
-    def memory_call(self, request: str, max_memory_tokens: int = 10000) -> str:
+    def memory_call(self, request: str, max_memory_tokens: int = DEFAULT_MEMORY_TOKENS) -> str:
         """Explicit recall uses the same layered CPU retrieval controller."""
         ctx = _execution_context.get()
         if not has_tool_access(ctx, "memory"):
@@ -1670,7 +1675,6 @@ class Controller:
             args,
             _execution_context.get(),
         )
-
 
 
 class ToolController:
@@ -1933,7 +1937,7 @@ class ToolController:
         # Below trigger → leave it alone.
 
 
-        if token_estimate <= 8000:
+        if token_estimate <= WEB_COMPRESSION_THRESHOLD_TOKENS:
             return results
 
         print(
@@ -1960,7 +1964,7 @@ class ToolController:
             prompt=summary_prompt,
             ctx=ctx,
             system_prompt=model_prompts.COMPRESS_WEB,
-            max_tokens=4096,
+            max_tokens=WEB_COMPRESSION_MAX_TOKENS,
             thinking=False,
         ).strip()
 
@@ -2163,8 +2167,6 @@ class ExecutionContext:
         self.sandbox_context_id = None
 
 
-
-
         self.active_model = None
         self.llm_phase = ""
         # Stage events and generated output share one request-scoped FIFO.
@@ -2187,7 +2189,6 @@ class ExecutionContext:
         self.adaptive_routing = True
 
         
-
     def take_updates(self):
         # Call only at a safe boundary, after physical inference/tools finish.
         with self.update_lock:

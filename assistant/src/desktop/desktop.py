@@ -25,6 +25,18 @@ from .models import (
 )
 from .state import Tracker, annotate, changed_box, fingerprint
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+PIXEL_DIFF_THRESHOLD = 24
+STALE_FRAME_PIXEL_THRESHOLD = 12
+STALE_FRAME_CHANGE_RATIO = 0.08
+STALE_TARGET_CHANGE_RATIO = 0.035
+STABILITY_PIXEL_THRESHOLD = 10
+STABILITY_CHANGE_RATIO = 0.001
+STABILITY_QUIET_FRAMES = 2
+ACTION_VISUAL_CHANGE_RATIO = 0.0005
+STABILITY_MIN_SECONDS = 0.45
+STABILITY_MAX_SECONDS = 1.25
+
 
 class DesktopError(Exception):
     def __init__(self, status: int, message: str):
@@ -138,7 +150,7 @@ class X11Backend:
         self.input.press(key)
 
 
-def changed(first, second, threshold=24):
+def changed(first, second, threshold=PIXEL_DIFF_THRESHOLD):
     """Fraction of pixels with a significant change in any RGB channel."""
     if first.size != second.size:
         return 1.0
@@ -426,7 +438,7 @@ class Desktop:
         now = self._window()
         if live.size != self.screen.size or now.identity != self.window.identity:
             raise DesktopError(409, "Focus or geometry changed. No input sent. Observe again.")
-        if changed(preview(self.screen), preview(live), 12) > 0.08:
+        if changed(preview(self.screen), preview(live), STALE_FRAME_PIXEL_THRESHOLD) > STALE_FRAME_CHANGE_RATIO:
             raise DesktopError(409, "Screen changed. No input sent. Observe again.")
         points = []
         if action.kind in ("click", "move", "scroll"):
@@ -440,7 +452,7 @@ class Desktop:
             points = [(p.x, p.y) for p in (action.path[0], action.path[-1])]
         for x, y in points:
             box = (max(0, x - 32), max(0, y - 20), min(live.width, x + 33), min(live.height, y + 21))
-            if changed(self.screen.crop(box), live.crop(box)) > 0.035:
+            if changed(self.screen.crop(box), live.crop(box)) > STALE_TARGET_CHANGE_RATIO:
                 raise DesktopError(409, "Target changed. No input sent. Observe again.")
         return live
 
@@ -453,14 +465,14 @@ class Desktop:
             self._wait(0.085)
             image = self.backend.capture()
             current = preview(image)
-            quiet = quiet + 1 if changed(previous, current, 10) < 0.001 else 0
+            quiet = quiet + 1 if changed(previous, current, STABILITY_PIXEL_THRESHOLD) < STABILITY_CHANGE_RATIO else 0
             delta = changed(base, current, 10)
             elapsed = time.monotonic() - start
-            stable = quiet >= 2 and (delta > 0.0005 or elapsed >= 0.45)
-            if stable or elapsed >= 1.25:
+            stable = quiet >= STABILITY_QUIET_FRAMES and (delta > ACTION_VISUAL_CHANGE_RATIO or elapsed >= STABILITY_MIN_SECONDS)
+            if stable or elapsed >= STABILITY_MAX_SECONDS:
                 return image, {
                     "settled": stable,
-                    "visual_change": delta > 0.0005,
+                    "visual_change": delta > ACTION_VISUAL_CHANGE_RATIO,
                     "sample_ms": round(1000 * elapsed),
                 }
             previous = current

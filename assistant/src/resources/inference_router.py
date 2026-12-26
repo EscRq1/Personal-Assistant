@@ -7,6 +7,12 @@ import time
 from pathlib import Path
 import sys
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MODEL_PROBE_TIMEOUT_SECONDS = 5
+DRAIN_WAIT_SECONDS = 1.5
+SLOT_PROBE_TIMEOUT_SECONDS = 0.5
+BASALT_MODELS_TIMEOUT_SECONDS = 3
+
 # Support both direct script execution and package imports.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -64,7 +70,7 @@ class NativeRouter(RouterProcess):
     def _get(self, endpoint):
         if not self.running():
             raise RuntimeError(f"{self.name} exited unexpectedly")
-        response = self.http.get(self.url + endpoint, timeout=5)
+        response = self.http.get(self.url + endpoint, timeout=MODEL_PROBE_TIMEOUT_SECONDS)
         response.raise_for_status()
         return response.json()
 
@@ -98,12 +104,12 @@ class NativeRouter(RouterProcess):
         if cancel is not None and cancel.is_set() and not self.running():
             raise InterruptedError("Load cancelled")
 
-    def wait_drained(self, timeout=1.5):
+    def wait_drained(self, timeout=DRAIN_WAIT_SECONDS):
         # Only used for a cancelled foreground request without a worker pool.
         deadline = time.monotonic() + timeout
         while self.running() and time.monotonic() < deadline:
             try:
-                response = self.http.get(self.url + "/slots", timeout=0.5)
+                response = self.http.get(self.url + "/slots", timeout=SLOT_PROBE_TIMEOUT_SECONDS)
                 response.raise_for_status()
                 slots = response.json()
                 if (isinstance(slots, list) and slots
@@ -165,7 +171,7 @@ class BasaltRouterManager(NativeRouter):
                       "--lazy", "--max-loaded-models", "1", "--model-cache-mib", "0"])
 
     def _ready(self):
-        response = self.http.get(self.url + "/v1/models", timeout=3)
+        response = self.http.get(self.url + "/v1/models", timeout=BASALT_MODELS_TIMEOUT_SECONDS)
         if response.status_code == 503:
             return False
         response.raise_for_status()

@@ -2,6 +2,11 @@
 import copy
 import re
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MIN_PLAN_STAGES = 2
+MAX_PLAN_STAGES = 6
+MAX_STAGE_TITLE_CHARS = 500
+
 GLOBAL_TOOL_BUDGET = 100
 BUDGETS = {0: 30, 1: 18, 2: 10, 3: 5}
 PHASE_CAPS = {"explore": 18, "implement": 30, "verify": 10, "finalize": 5,
@@ -16,7 +21,7 @@ STAGE_SCHEMA = {
                      "description": "0=30, 1=18, 2=10, 3=5 calls; phase caps also apply"},
     }, "required": ["id", "title", "phase", "priority"],
 }
-PLAN_SCHEMA = {"type": "array", "items": STAGE_SCHEMA, "minItems": 2, "maxItems": 6}
+PLAN_SCHEMA = {"type": "array", "items": STAGE_SCHEMA, "minItems": MIN_PLAN_STAGES, "maxItems": MAX_PLAN_STAGES}
 
 
 def cap_stage_budgets(stages, maximum=GLOBAL_TOOL_BUDGET):
@@ -35,8 +40,8 @@ def cap_stage_budgets(stages, maximum=GLOBAL_TOOL_BUDGET):
     return stages
 
 
-def make_stages(specs, *, minimum=2, maximum=GLOBAL_TOOL_BUDGET):
-    if not isinstance(specs, list) or not minimum <= len(specs) <= 6:
+def make_stages(specs, *, minimum=MIN_PLAN_STAGES, maximum=GLOBAL_TOOL_BUDGET):
+    if not isinstance(specs, list) or not minimum <= len(specs) <= MAX_PLAN_STAGES:
         raise ValueError(f"Provide {minimum}–6 major stages")
     result = []
     ids = set()
@@ -46,7 +51,7 @@ def make_stages(specs, *, minimum=2, maximum=GLOBAL_TOOL_BUDGET):
         ident, title, phase, priority = (spec[k] for k in ("id", "title", "phase", "priority"))
         if not isinstance(ident, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,40}", ident) or ident in ids:
             raise ValueError("Stage IDs must be unique short identifiers")
-        if not isinstance(title, str) or not title.strip() or len(title) > 500:
+        if not isinstance(title, str) or not title.strip() or len(title) > MAX_STAGE_TITLE_CHARS:
             raise ValueError("Invalid stage title")
         if not isinstance(phase, str) or phase not in PHASE_CAPS or type(priority) is not int or priority not in BUDGETS:
             raise ValueError("Invalid stage phase or priority")

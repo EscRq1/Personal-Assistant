@@ -2,9 +2,16 @@
 import threading
 from swarm.agent_workspace import checkpoint
 
-BRIEF = {"type": "string", "maxLength": 6000,
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MAX_SHARED_CONTEXT_CHARS = 6000
+MAX_PEER_MESSAGE_CHARS = 640
+MAX_MESSAGES_PER_SENDER = 8
+MAX_PENDING_MESSAGES = 4
+MESSAGE_PAGE_SIZE = 6
+
+BRIEF = {"type": "string", "maxLength": MAX_SHARED_CONTEXT_CHARS,
          "description": "Briefing for workers in this dispatch only."}
-TEXT = {"type": "string", "minLength": 1, "maxLength": 640}
+TEXT = {"type": "string", "minLength": 1, "maxLength": MAX_PEER_MESSAGE_CHARS}
 TASK = {"type": "string", "pattern": "^agent[1-9][0-9]*$"}
 
 
@@ -124,9 +131,9 @@ class WorkerChat:
                 raise ValueError("Choose another active task ID from active_peers")
             if action == "peer_assignment":
                 return {"task_id": target, "task": self.active[target][0]}
-            if not isinstance(text, str) or not text.strip() or len(text) > 640:
+            if not isinstance(text, str) or not text.strip() or len(text) > MAX_PEER_MESSAGE_CHARS:
                 raise ValueError("Use 1–640 characters")
-            if self.sent[sender] >= 8 or len(self.inbox[target]) >= 4:
+            if self.sent[sender] >= MAX_MESSAGES_PER_SENDER or len(self.inbox[target]) >= MAX_PENDING_MESSAGES:
                 raise ValueError("Peer message limit reached. Continue independently.")
             msg = {"id": len(self.log)+1, "from": sender, "to": target,
                    "text": text.strip(), "delivery": "queued"}
@@ -154,5 +161,5 @@ class WorkerChat:
             if name is not None and (not isinstance(name, str) or name not in self.sent):
                 raise ValueError("Unknown task ID")
             rows = [m.copy() for m in self.log[after:] if name is None or name in (m["from"], m["to"])]
-            return {"messages": rows[:6], "next_after": rows[5]["id"] if len(rows) > 6 else None,
+            return {"messages": rows[:MESSAGE_PAGE_SIZE], "next_after": rows[MESSAGE_PAGE_SIZE - 1]["id"] if len(rows) > MESSAGE_PAGE_SIZE else None,
                     "latest_id": len(self.log)}

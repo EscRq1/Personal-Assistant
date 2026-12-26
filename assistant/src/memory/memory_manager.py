@@ -22,6 +22,25 @@ from memory.rag_gates import (
     CONTEXTUAL_FOLLOWUP_ANCHORS,
 )
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MIN_LEXICAL_TERM_CHARS = 2
+LEXICAL_CANDIDATE_LIMIT = 30
+VECTOR_CANDIDATE_LIMIT = 30
+FUSION_CANDIDATE_LIMIT = 40
+EPISODIC_MIN_CANDIDATES = 20
+EPISODIC_FUSION_LIMIT = 30
+RRF_RANK_CONSTANT = 60.0
+RRF_LEXICAL_WEIGHT = 1.15
+MIN_MEMORY_DOCUMENT_CHARS = 15
+MIN_PROFILE_VALUE_CHARS = 2
+PROFILE_MIN_CONFIDENCE = 0.6
+PROFILE_UPDATE_COOLDOWN_SECONDS = 180
+DEFAULT_RAW_CANDIDATES = 20
+DEFAULT_RERANKED_RESULTS = 8
+DEFAULT_RAW_CONTEXT_CHARS = 12000
+DEFAULT_CONVERSATION_LIMIT = 5
+DEFAULT_TURNS_PER_CONVERSATION = 6
+
 init(autoreset=True)
 
 MAXIMUM_TOKENS = 2048
@@ -526,7 +545,7 @@ class MemoryManager:
             r"[A-Za-z0-9_][A-Za-z0-9_+.#-]*",
             query or "",
         )
-        terms = [term for term in terms if len(term) >= 2]
+        terms = [term for term in terms if len(term) >= MIN_LEXICAL_TERM_CHARS]
         if not terms:
             return ""
 
@@ -542,7 +561,7 @@ class MemoryManager:
     def _lexical_candidates(
         self,
         query: str,
-        limit: int = 30,
+        limit: int = LEXICAL_CANDIDATE_LIMIT,
     ) -> list[dict]:
         match_query = self._lexical_query(query)
         if not match_query:
@@ -581,9 +600,9 @@ class MemoryManager:
     def _hybrid_candidates(
         self,
         query: str,
-        vector_limit: int = 30,
-        lexical_limit: int = 30,
-        fusion_limit: int = 40,
+        vector_limit: int = VECTOR_CANDIDATE_LIMIT,
+        lexical_limit: int = LEXICAL_CANDIDATE_LIMIT,
+        fusion_limit: int = FUSION_CANDIDATE_LIMIT,
         exclude_chat_id: str | None = None,
     ) -> list[dict]:
         """Hybrid vector + lexical retrieval with Reciprocal Rank Fusion."""
@@ -621,7 +640,7 @@ class MemoryManager:
                             "rrf": 0.0,
                         },
                     )
-                    fused[turn_id]["rrf"] += 1.0 / (60.0 + rank)
+                    fused[turn_id]["rrf"] += 1.0 / (RRF_RANK_CONSTANT + rank)
 
         except Exception as exc:
             print(
@@ -651,7 +670,7 @@ class MemoryManager:
                 },
             )
             # Slightly favor lexical matches for exact technical terms.
-            fused[turn_id]["rrf"] += 1.15 / (60.0 + rank)
+            fused[turn_id]["rrf"] += RRF_LEXICAL_WEIGHT / (RRF_RANK_CONSTANT + rank)
 
         return sorted(
             fused.values(),
@@ -1149,7 +1168,7 @@ class MemoryManager:
                 else ""
             ) or ""
 
-            if len(document) < 15:
+            if len(document) < MIN_MEMORY_DOCUMENT_CHARS:
                 ids_to_delete.append(
                     chat_id
                 )
@@ -1189,10 +1208,10 @@ class MemoryManager:
         if field not in ALLOWED_PROFILE_FIELDS:
             return False
 
-        if len(value) < 2 or value.endswith("?"):
+        if len(value) < MIN_PROFILE_VALUE_CHARS or value.endswith("?"):
             return False
 
-        if confidence < 0.6:
+        if confidence < PROFILE_MIN_CONFIDENCE:
             return False
 
         if value.lower().strip() in FEEDBACK_ONLY:
@@ -1209,7 +1228,7 @@ class MemoryManager:
 
         if (
             last_field_update
-            and now - last_field_update < 180
+            and now - last_field_update < PROFILE_UPDATE_COOLDOWN_SECONDS
             and existing
             and float(confidence)
                 < float(
@@ -1417,7 +1436,7 @@ class MemoryManager:
     # Context retrieval
     # ============================================================
 
-    def get_raw_context(self, query, k=20, top_n=8, max_chars=12000,
+    def get_raw_context(self, query, k=DEFAULT_RAW_CANDIDATES, top_n=DEFAULT_RERANKED_RESULTS, max_chars=DEFAULT_RAW_CONTEXT_CHARS,
                         exclude_chat_id=None, ctx=None):
         """Compatibility entry point for the unified layered controller."""
         return self.retrieval.automatic(query, top_n=top_n, max_chars=max_chars,
@@ -1426,8 +1445,8 @@ class MemoryManager:
     def get_memory_candidates_detailed(
         self,
         query: str,
-        conversation_limit: int = 5,
-        turns_per_conversation: int = 6,
+        conversation_limit: int = DEFAULT_CONVERSATION_LIMIT,
+        turns_per_conversation: int = DEFAULT_TURNS_PER_CONVERSATION,
         exclude_chat_id: str | None = None,
     ) -> list[dict]:
         """
@@ -1445,14 +1464,14 @@ class MemoryManager:
             candidates = self._hybrid_candidates(
                 query=query,
                 vector_limit=max(
-                    20,
+                    EPISODIC_MIN_CANDIDATES,
                     conversation_limit * turns_per_conversation,
                 ),
                 lexical_limit=max(
-                    20,
+                    EPISODIC_MIN_CANDIDATES,
                     conversation_limit * turns_per_conversation,
                 ),
-                fusion_limit=30,
+                fusion_limit=EPISODIC_FUSION_LIMIT,
                 exclude_chat_id=exclude_chat_id,
             )
 
@@ -1544,8 +1563,8 @@ class MemoryManager:
     def get_memory_candidates(
         self,
         query: str,
-        conversation_limit: int = 5,
-        turns_per_conversation: int = 6,
+        conversation_limit: int = DEFAULT_CONVERSATION_LIMIT,
+        turns_per_conversation: int = DEFAULT_TURNS_PER_CONVERSATION,
         exclude_chat_id: str | None = None,
     ) -> list[str]:
         """
@@ -1561,7 +1580,6 @@ class MemoryManager:
             )
             if candidate.get("text")
         ]
-
 
 
 memory_manager = MemoryManager()

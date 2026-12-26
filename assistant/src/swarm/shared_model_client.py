@@ -18,6 +18,10 @@ from urllib.parse import urlsplit
 from resources.reasoning_capabilities import apply_effort_policy
 from adaptive_routing.agent_control import estimate_prompt_tokens
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+CONNECT_TIMEOUT_SECONDS = 5
+MAX_SLOT_INDEX_EXCLUSIVE = 16
+
 _clients = set()
 _registry_lock = threading.Lock()
 
@@ -118,7 +122,7 @@ class SharedModelClient:
             if parts.scheme not in {"http", "https"} or not parts.hostname:
                 raise ValueError("Router URL must be http(s)")
             connection_type = http.client.HTTPSConnection if parts.scheme == "https" else http.client.HTTPConnection
-            connection = connection_type(parts.hostname, parts.port, timeout=5)
+            connection = connection_type(parts.hostname, parts.port, timeout=CONNECT_TIMEOUT_SECONDS)
             # A cancellation must not cause http.client.send() to reconnect
             # after close() has closed the explicitly registered socket.
             connection.auto_open = False
@@ -172,7 +176,7 @@ class SharedModelClient:
                     reasoning.append(delta.get("reasoning_content") or delta.get("reasoning") or "")
                     for item in delta.get("tool_calls") or []:
                         index = item.get("index", 0)
-                        if type(index) is not int or not 0 <= index < 16:
+                        if type(index) is not int or not 0 <= index < MAX_SLOT_INDEX_EXCLUSIVE:
                             raise ValueError("Invalid shared tool index")
                         call = calls.setdefault(index, {"id": "", "type": "function",
                             "function": {"name": "", "arguments": ""}})

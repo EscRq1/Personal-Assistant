@@ -26,6 +26,10 @@ from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import Request, ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MAX_ATTACHMENT_NAME_BYTES = 255
+MAX_MANUAL_WHEEL_NAME_BYTES = 200
+
 log = logging.getLogger(__name__)
 MAX_FILES = 20 * 1024
 MAX_FILE_BYTES = 32 * 1024 * 1024
@@ -40,7 +44,6 @@ MAX_PACKAGE_BODY_BYTES = (
     MAX_CACHE_BYTES
     + 8 * 1024 * 1024 
 )
-
 
 
 class UploadError(Exception):
@@ -439,7 +442,7 @@ def collect_manual_wheels(
         if (
             not isinstance(name, str)
             or not name
-            or len(name.encode("utf-8")) > 255
+            or len(name.encode("utf-8")) > MAX_ATTACHMENT_NAME_BYTES
             or not WHEEL_NAME.fullmatch(name)
         ):
             raise UploadError(
@@ -482,7 +485,7 @@ def collect_manual_wheels(
 
 def filename_for_upload(name: str | None) -> str:
     # Filename is a label, never a client-selected host path.
-    if not isinstance(name, str) or not name or len(name.encode('utf-8')) > 200:
+    if not isinstance(name, str) or not name or len(name.encode('utf-8')) > MAX_MANUAL_WHEEL_NAME_BYTES:
         raise UploadError('An attachment has an empty or excessively long filename.')
     if name in {'.', '..'} or any(ch in name for ch in ('/', '\\', ':')) or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
         raise UploadError('Attachment filenames must be plain names, without paths or control characters.')

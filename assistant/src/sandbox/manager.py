@@ -18,6 +18,10 @@ from .result import ExecutionResult
 from .session import SandboxSession, SessionState
 from .workspace import WorkspaceManager, remove_tree
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+LOCK_POLL_SECONDS = 0.05
+AUDIT_DB_TIMEOUT_SECONDS = 1
+
 log = logging.getLogger(__name__)
 
 
@@ -156,7 +160,7 @@ class SandboxManager:
         seconds = self.config.timeout(timeout)
         lock = self._session_lock(session)
         event = cancel_event if cancel_event is not None else threading.Event()
-        while not lock.acquire(timeout=0.05):
+        while not lock.acquire(timeout=LOCK_POLL_SECONDS):
             if event.is_set():
                 return ExecutionResult("", "", None, 0, cancelled=True)
         try:
@@ -209,7 +213,7 @@ class SandboxManager:
                                       min(self.config.package_install_timeout, self.config.max_timeout))
         event = cancel_event if cancel_event is not None else threading.Event()
         lock = self._session_lock(session)
-        while not lock.acquire(timeout=0.05):
+        while not lock.acquire(timeout=LOCK_POLL_SECONDS):
             if event.is_set():
                 return ExecutionResult("", "", None, 0, cancelled=True)
         start = time.monotonic()
@@ -299,7 +303,7 @@ class SandboxManager:
 
         lock = self._session_lock(session)
 
-        while not lock.acquire(timeout=0.05):
+        while not lock.acquire(timeout=LOCK_POLL_SECONDS):
             if event.is_set():
                 return ExecutionResult(
                     "",
@@ -494,8 +498,6 @@ class SandboxManager:
         return sid
 
 
-    
-        
     def reconcile(self) -> list[str]:
         """Explicit startup operation, before accepting work; never removes workspaces."""
         with self._lock:
@@ -514,7 +516,7 @@ class SandboxManager:
         if not self.config.audit_enabled:
             return
         try:
-            with sqlite3.connect(self.base_dir / "audit.sqlite3", timeout=1) as db:
+            with sqlite3.connect(self.base_dir / "audit.sqlite3", timeout=AUDIT_DB_TIMEOUT_SECONDS) as db:
                 db.execute("CREATE TABLE IF NOT EXISTS executions (session_id TEXT, timestamp REAL, command TEXT, "
                            "duration_ms INTEGER, exit_code INTEGER, timed_out INTEGER, stdout_truncated INTEGER, "
                            "stderr_truncated INTEGER, caller TEXT, cancelled INTEGER, error TEXT)")

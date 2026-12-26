@@ -10,6 +10,9 @@ from sandbox import SandboxManager
 from sandbox.result import cap_text
 from sandbox.package_cache import PackageError, validate_requests
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MAX_APPROVAL_TOKEN_CHARS = 256
+
 log = logging.getLogger(__name__)
 _manager: SandboxManager | None = None
 _manager_lock = threading.Lock()
@@ -19,6 +22,54 @@ MANUAL_APPROVAL_TTL_SECONDS = 15 * 60
 
 _manual_approvals_lock = threading.Lock()
 _manual_approvals: dict[str, dict[str, Any]] = {}
+
+
+SANDBOX_EXEC_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "sandbox_exec",
+        "description": (
+            "Run Bash in a fresh non-root container without network or host access. Only /workspace "
+            "persists across calls, including imported files and outputs. Shell state, /tmp and processes "
+            "expire. Use rg, sed, Git or Python for bounded reads, edits and checks. Default timeout 30s. "
+            "Use request_package for dependencies, then python -m pytest in the workspace environment. TeX "
+            "Live: latex-compile --outdir /workspace/output /workspace/document.tex runs XeLaTeX with "
+            "repeat passes. Optional --engine pdflatex or lualatex. Check logs on failure. Tesseract OCR "
+            "is installed."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "Bash command in /workspace."},
+                "timeout": {"type": "integer", "minimum": 1, "maximum": 300},
+            },
+            "required": ["command"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+SANDBOX_INSTALL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "sandbox_install",
+        "description": (
+            "Install cached Python wheels offline into /workspace/.venv until reset. Accepts package "
+            "names, extras and version constraints. For uncached requirements use request_package if "
+            "available. Default timeout 120s."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "packages": {"type": "array", "minItems": 1, "maxItems": 20,
+                             "items": {"type": "string", "maxLength": 200}},
+                "timeout": {"type": "integer", "minimum": 1, "maximum": 300},
+            },
+            "required": ["packages"],
+            "additionalProperties": False,
+        },
+    },
+}
 
 
 def _purge_manual_approvals_locked(now: float) -> None:
@@ -62,7 +113,7 @@ def claim_manual_package_approval(
     if (
         not isinstance(token, str)
         or not token
-        or len(token) > 256
+        or len(token) > MAX_APPROVAL_TOKEN_CHARS
         or not isinstance(session_id, str)
         or not session_id
     ):
@@ -125,54 +176,6 @@ class ToolContext(Protocol):
     cancel_event: threading.Event
     chat_id: str | None
     sandbox_context_id: str | None
-
-
-SANDBOX_EXEC_SCHEMA: dict[str, Any] = {
-    "type": "function",
-    "function": {
-        "name": "sandbox_exec",
-        "description": (
-            "Run Bash in a fresh non-root container without network or host access. Only /workspace "
-            "persists across calls, including imported files and outputs. Shell state, /tmp and processes "
-            "expire. Use rg, sed, Git or Python for bounded reads, edits and checks. Default timeout 30s. "
-            "Use request_package for dependencies, then python -m pytest in the workspace environment. TeX "
-            "Live: latex-compile --outdir /workspace/output /workspace/document.tex runs XeLaTeX with "
-            "repeat passes. Optional --engine pdflatex or lualatex. Check logs on failure. Tesseract OCR "
-            "is installed."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "command": {"type": "string", "description": "Bash command in /workspace."},
-                "timeout": {"type": "integer", "minimum": 1, "maximum": 300},
-            },
-            "required": ["command"],
-            "additionalProperties": False,
-        },
-    },
-}
-
-SANDBOX_INSTALL_SCHEMA: dict[str, Any] = {
-    "type": "function",
-    "function": {
-        "name": "sandbox_install",
-        "description": (
-            "Install cached Python wheels offline into /workspace/.venv until reset. Accepts package "
-            "names, extras and version constraints. For uncached requirements use request_package if "
-            "available. Default timeout 120s."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "packages": {"type": "array", "minItems": 1, "maxItems": 20,
-                             "items": {"type": "string", "maxLength": 200}},
-                "timeout": {"type": "integer", "minimum": 1, "maximum": 300},
-            },
-            "required": ["packages"],
-            "additionalProperties": False,
-        },
-    },
-}
 
 
 def get_manager() -> SandboxManager:

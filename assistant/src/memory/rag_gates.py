@@ -1,4 +1,17 @@
 import re
+
+# Module policy and limits (preserve defaults unless intentionally tuning).
+SOCIAL_SHORT_WORDS = 4
+SOCIAL_FUZZY_THRESHOLD = 0.88
+SOCIAL_REMAINDER_WORDS = 3
+EXPLICIT_MEMORY_THRESHOLD = 0.55
+FOLLOWUP_STRONG_THRESHOLD = 0.80
+FOLLOWUP_MEMORY_CEILING = 0.75
+PROFILE_TOPIC_THRESHOLD = 0.45
+PROFILE_ROUTE_MEMORY_THRESHOLD = 0.25
+PROFILE_ROUTE_FOLLOWUP_THRESHOLD = 0.50
+MEMORY_INTENT_THRESHOLD = 0.55
+MEMORY_SOCIAL_MARGIN = 0.08
 try:
     from rapidfuzz import fuzz
 except ImportError:
@@ -224,7 +237,6 @@ def normalize_query(text: str) -> str:
     return text.strip()
 
 
-
 def has_phrase(query, anchor):
     return bool(re.search(r"(?<!\w)" + re.escape(anchor) + r"(?!\w)", query))
 
@@ -325,8 +337,8 @@ class RAGGate:
             return True
 
         words = query.split()
-        if len(words) <= 4:
-            return self._fuzzy_social_score(query) >= 0.88
+        if len(words) <= SOCIAL_SHORT_WORDS:
+            return self._fuzzy_social_score(query) >= SOCIAL_FUZZY_THRESHOLD
 
         # Allow short variants such as "hi there" / "hey man" but don't
         # classify "hey, what did we decide about X" as trivial.
@@ -348,7 +360,7 @@ class RAGGate:
 
         if any(query.startswith(prefix) for prefix in trivial_prefixes):
             remainder = query.split(" ", 1)[1] if " " in query else ""
-            return len(remainder.split()) <= 3
+            return len(remainder.split()) <= SOCIAL_REMAINDER_WORDS
 
         return False
 
@@ -378,7 +390,7 @@ class RAGGate:
         # Stage 0: hard trivial/social stop.
         # --------------------------------------------------------
         fuzzy_social = self._fuzzy_social_score(query)
-        if self._is_trivial_social(query) and not (self._explicit_rag_score(query) or self._explicit_memory_score(query) >= 0.55 or personal_fact(query)):
+        if self._is_trivial_social(query) and not (self._explicit_rag_score(query) or self._explicit_memory_score(query) >= EXPLICIT_MEMORY_THRESHOLD or personal_fact(query)):
             return {
                 **base,
                 "route": "none",
@@ -422,8 +434,8 @@ class RAGGate:
         # Qwen already receives the current chat turns.
         # --------------------------------------------------------
         if (
-            followup >= 0.80
-            and memory < 0.75
+            followup >= FOLLOWUP_STRONG_THRESHOLD
+            and memory < FOLLOWUP_MEMORY_CEILING
             and not personal
         ):
             return {
@@ -445,9 +457,9 @@ class RAGGate:
         # Generic questions like "what is a master's degree?" are not.
         # --------------------------------------------------------
         if (
-            (profile_topic >= 0.45 and personal or personal_fact(query))
+            (profile_topic >= PROFILE_TOPIC_THRESHOLD and personal or personal_fact(query))
             and personal
-            and (memory >= 0.25 or followup >= 0.50 or personal_fact(query)
+            and (memory >= PROFILE_ROUTE_MEMORY_THRESHOLD or followup >= PROFILE_ROUTE_FOLLOWUP_THRESHOLD or personal_fact(query)
                  or any(has_phrase(query, a) for a in ("my", "our", "mine")))
         ):
             confidence = max(
@@ -474,8 +486,8 @@ class RAGGate:
         # Explicit historical-language requests.
         # --------------------------------------------------------
         if (
-            memory >= 0.55
-            and memory > fuzzy_social + 0.08
+            memory >= MEMORY_INTENT_THRESHOLD
+            and memory > fuzzy_social + MEMORY_SOCIAL_MARGIN
         ):
             return {
                 **base,
@@ -506,4 +518,3 @@ class RAGGate:
             "explicit_rag": explicit_rag,
             "profile_topic": profile_topic,
         }
-

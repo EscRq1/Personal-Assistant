@@ -3,6 +3,9 @@
 import subprocess
 from pathlib import Path
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+WINDOW_QUERY_TIMEOUT_SECONDS = 5
+
 
 def inventory(display):
     from Xlib import X, error
@@ -85,6 +88,6 @@ def launch(app, allowed):
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        timeout=5,
+        timeout=WINDOW_QUERY_TIMEOUT_SECONDS,
         check=True,
     )

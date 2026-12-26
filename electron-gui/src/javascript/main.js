@@ -3,6 +3,10 @@ const path = require('path');
 const { pathToFileURL } = require('url');
 const http = require('node:http');
 
+const API_PORT = 5000;
+const REQUEST_TIMEOUT_MS = 300000;
+
+
 let win = null;
 let shutdownStarted = false;
 let allowQuit = false;
@@ -36,7 +40,7 @@ function postJson(pathname, payload = {}, transport = net, method = "POST") {
             method,
             protocol: 'http:',
             hostname: '127.0.0.1',
-            port: 5000,
+            port: API_PORT,
             path: pathname,
         });
 
@@ -48,7 +52,7 @@ function postJson(pathname, payload = {}, transport = net, method = "POST") {
             finished = true;
             request.abort();
             reject(new Error(`Python request timed out: ${pathname}`));
-        }, 300000);
+        }, REQUEST_TIMEOUT_MS);
 
         const finish = (callback, value) => {
             if (finished) return;

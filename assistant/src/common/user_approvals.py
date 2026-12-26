@@ -4,12 +4,10 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+# Module policy and limits (preserve defaults unless intentionally tuning).
+MAX_APPROVAL_REASON_CHARS = 1000
+
 APPROVAL_SECONDS = 300
-
-
-def has_desktop_access(ctx):
-    return bool(ctx is not None and getattr(ctx, 'desktop_access', False)
-                and not ctx.cancel_event.is_set())
 
 
 TOOL_ACCESS = {
@@ -17,6 +15,34 @@ TOOL_ACCESS = {
     "memory": ({"memory_call"}, "ask_memory_access"),
     "desktop": ({"desktop_act", "desktop_observe"}, "ask_desktop_access"),
 }
+
+ASK_DESKTOP_SCHEMA = {
+    'type': 'function', 'function': {
+        'name': 'ask_desktop_access',
+        'description': "Request permission to view and control the desktop this turn, only if not already granted.",
+        'parameters': {'type': 'object', 'properties': {
+            'reason': {'type': 'string', 'description': "Describe the intended desktop actions to the user."}
+        }, 'required': ['reason'], 'additionalProperties': False},
+    },
+}
+
+def access_schema(kind):
+    return {"type": "function", "function": {
+        "name": TOOL_ACCESS[kind][1],
+        "description": f"Request {kind} access for this turn, only if not already granted.",
+        "parameters": {"type": "object", "properties": {
+            "reason": {"type": "string", "description": "Tell the user why access is needed."}
+        }, "required": ["reason"], "additionalProperties": False},
+    }}
+
+ASK_WEB_SCHEMA = access_schema("web")
+
+ASK_MEMORY_SCHEMA = access_schema("memory")
+
+
+def has_desktop_access(ctx):
+    return bool(ctx is not None and getattr(ctx, 'desktop_access', False)
+                and not ctx.cancel_event.is_set())
 
 
 def has_tool_access(ctx, kind):
@@ -129,19 +155,9 @@ class ApprovalBroker:
 
 approvals = ApprovalBroker()
 
-ASK_DESKTOP_SCHEMA = {
-    'type': 'function', 'function': {
-        'name': 'ask_desktop_access',
-        'description': "Request permission to view and control the desktop this turn, only if not already granted.",
-        'parameters': {'type': 'object', 'properties': {
-            'reason': {'type': 'string', 'description': "Describe the intended desktop actions to the user."}
-        }, 'required': ['reason'], 'additionalProperties': False},
-    },
-}
-
 
 def ask_desktop_access(ctx, reason):
-    if not isinstance(reason, str) or not reason.strip() or len(reason) > 1000:
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > MAX_APPROVAL_REASON_CHARS:
         return {'error': 'invalid_arguments', 'message': 'Provide a reason of 1–1000 characters.'}
     if has_desktop_access(ctx):
         return {'status': 'approved', 'scope': 'current_turn'}
@@ -153,22 +169,8 @@ def ask_desktop_access(ctx, reason):
             else 'Desktop access was not granted. Do not use desktop tools.'}
 
 
-def access_schema(kind):
-    return {"type": "function", "function": {
-        "name": TOOL_ACCESS[kind][1],
-        "description": f"Request {kind} access for this turn, only if not already granted.",
-        "parameters": {"type": "object", "properties": {
-            "reason": {"type": "string", "description": "Tell the user why access is needed."}
-        }, "required": ["reason"], "additionalProperties": False},
-    }}
-
-
-ASK_WEB_SCHEMA = access_schema("web")
-ASK_MEMORY_SCHEMA = access_schema("memory")
-
-
 def ask_tool_access(ctx, kind, reason):
-    if kind not in TOOL_ACCESS or not isinstance(reason, str) or not reason.strip() or len(reason) > 1000:
+    if kind not in TOOL_ACCESS or not isinstance(reason, str) or not reason.strip() or len(reason) > MAX_APPROVAL_REASON_CHARS:
         return {"error": "invalid_arguments", "message": "Provide a reason of 1–1000 characters."}
     if has_tool_access(ctx, kind):
         return {"status": "approved", "scope": "current_turn"}
