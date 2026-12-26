@@ -140,8 +140,11 @@ class KnowledgeGraph:
                     PRIMARY KEY(entity_id,normalized,chat_id));
                 CREATE INDEX IF NOT EXISTS alias_name ON entity_alias(normalized);
                 CREATE TABLE IF NOT EXISTS finalized_chat(
-                    chat_id TEXT PRIMARY KEY, hashes TEXT NOT NULL);
+                    chat_id TEXT PRIMARY KEY, hashes TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'complete');
             """)
+            if "status" not in {row[1] for row in db.execute("PRAGMA table_info(finalized_chat)")}:
+                db.execute("ALTER TABLE finalized_chat ADD COLUMN status TEXT NOT NULL DEFAULT 'complete'")
 
     @contextmanager
     def connect(self):
@@ -168,7 +171,7 @@ class KnowledgeGraph:
         db.execute("""DELETE FROM entity WHERE NOT EXISTS (SELECT 1 FROM assertion
                      WHERE subject=entity.id OR target=entity.id)""")
 
-    def commit(self, chat_id, turns, batches, observed_at, *, replace_chat=False):
+    def commit(self, chat_id, turns, batches, observed_at, *, replace_chat=False, partial=False):
         # Validation is repeated at the commit boundary; extraction cannot
         # introduce assertion sources outside this exact conversation.
         for batch in batches:
@@ -199,8 +202,14 @@ class KnowledgeGraph:
                                (ident, chat_id, a["turn"], a["role"], a["quote"], observed_at,
                                 int(a.get("replace", False)), float(a.get("confidence", 0.7))))
             self._cleanup(db)
-            db.execute("INSERT OR REPLACE INTO finalized_chat VALUES (?,?)",
-                       (chat_id, json.dumps(turn_hashes(turns))))
+            # A later append cannot relabel a previously bounded extraction
+            # as exhaustive; a full replacement can clear the old status.
+            previous = db.execute("SELECT status FROM finalized_chat WHERE chat_id=?", (chat_id,)).fetchone()
+            status = "partial" if partial or (not replace_chat and previous and previous["status"] == "partial") else "complete"
+            db.execute("INSERT OR REPLACE INTO finalized_chat(chat_id,hashes,status) VALUES (?,?,?)",
+                       (chat_id, json.dumps(turn_hashes(turns)), status))
+            if partial:
+                print(f"[OBSERVER GRAPH] chat {chat_id}: checkpointed partial validated extraction")
 
     def delete_chat(self, chat_id):
         with self.connect() as db:

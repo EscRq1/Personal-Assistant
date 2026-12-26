@@ -3,6 +3,7 @@ import json
 import sys
 import tempfile
 import threading
+import sqlite3
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "assistant/src"))
 from memory.knowledge_graph import KnowledgeGraph, validate_batch
-from memory.observer_graph import finalize_graph, TOOLS
+from memory.observer_graph import finalize_graph, TOOLS, chunks, source_passages, prepare_batch
 from memory.layered_retrieval import MemoryRetrievalController, route_query
 from memory.preparation import prepare_turn
 from resources.background_model_manager import BackgroundModelManager
@@ -96,6 +97,171 @@ class GraphTests(unittest.TestCase):
         model.side_effect = [message("submit_knowledge", b3), message("finish_finalization", {"no_knowledge": False})]
         finalize_graph(self.graph, "chat", turns, "2026-03", model)
         self.assertEqual([r["object"] for r in self.graph.search("Workstation", history=True)], [32])
+
+    def test_source_ids_resolve_exact_quotes_and_reject_fabricated_ids(self):
+        turns = [turn(4, "My Workstation has 64 GB RAM", "It has 128 GB RAM")]
+        batch = property_batch(4, 64, "unused", aliases=["fabricated"])
+        a = batch["assertions"][0]
+        for k in ("quote", "turn", "role"):
+            a.pop(k)
+        a["source_id"] = "s1"
+        batch["assertions"] += [dict(a, source_id="s999", value=1024),
+                                dict(a, source_id="s2", value=128, replace=True)]
+        result, rejected, omitted = prepare_batch(batch, turns, source_passages(turns), {})
+        self.assertEqual(len(result["assertions"]), 1)
+        self.assertEqual(result["assertions"][0]["quote"], "My Workstation has 64 GB RAM")
+        self.assertEqual(result["assertions"][0]["role"], "user")
+        self.assertEqual(result["assertions"][0]["turn"], 4)
+        self.assertEqual([r["index"] for r in rejected], [1, 2])
+        self.assertEqual(omitted, 1)
+        self.graph.commit("source_ids", turns, [result], "2026")
+        self.assertEqual(self.graph.search("Workstation")[0]["object"], 64)
+
+    def test_source_passages_never_span_truncated_middle(self):
+        turns = [turn(7, "prefix " * 800 + "MIDDLE" + " suffix" * 800)]
+        block = next(chunks(turns))
+        passages = source_passages(block)
+        self.assertGreater(len(passages), 2)
+        for passage in passages.values():
+            self.assertIn(passage["text"], turns[0]["turn"][0]["content"])
+            self.assertLessEqual(len(passage["text"]), 450)
+            self.assertNotIn("MIDDLE", passage["text"])
+            self.assertNotIn("omitted", passage["text"])
+
+    def test_partial_submission_and_multi_lookup_recover(self):
+        turns = [turn(1, "My Workstation has 64 GB RAM")]
+        archive = property_batch(1, 32, "Workstation has 32 GB RAM")
+        self.graph.commit("old", [turn(1, "Workstation has 32 GB RAM")], [archive], "2025")
+        canonical = self.graph.lookup("Workstation")[0]["id"]
+        batch = {"entities": [], "assertions": [
+            {"subject": canonical, "predicate": "ram_gb", "kind": "property", "value": 64, "source_id": "s1"},
+            {"subject": canonical, "predicate": "unknown", "kind": "property", "value": 1, "source_id": "s99"}]}
+        calls = [message("lookup_entities", {"query": "Workstation"})["tool_calls"][0] for _ in range(5)]
+        model = Mock(side_effect=[{"content": "", "tool_calls": calls},
+                                  message("submit_knowledge", batch),
+                                  message("finish_finalization", {"no_knowledge": False})])
+        finalize_graph(self.graph, "new", turns, "2026", model)
+        result = json.loads(model.call_args_list[2].args[0][-2]["content"])
+        self.assertEqual(result["accepted"], 1)
+        self.assertEqual(result["rejected"][0]["index"], 1)
+        self.assertEqual({r["object"] for r in self.graph.search("Workstation")}, {32, 64})
+        self.assertFalse(self.graph.pending("new", turns)[0])
+
+    def test_wholly_invalid_attempt_cannot_be_silently_finalized_empty(self):
+        turns = [turn(1, "My Workstation has 64 GB RAM")]
+        b = property_batch(1, 64, "invented quote")
+        model = Mock(side_effect=[message("submit_knowledge", b)] +
+                     [message("finish_finalization", {"no_knowledge": True})] * 5)
+        with self.assertRaises(RuntimeError):
+            finalize_graph(self.graph, "chat", turns, "2026", model)
+        self.assertEqual(self.graph.pending("chat", turns)[0], turns)
+
+    def test_round_convergence_keeps_verified_claims_and_marks_partial(self):
+        turns = [turn(1, "My Workstation has 64 GB RAM")]
+        b = property_batch(1, 64, "Workstation has 64 GB RAM")
+        model = Mock(side_effect=[message("submit_knowledge", b)] * 4)
+        finalize_graph(self.graph, "chat", turns, "2026", model)
+        self.assertEqual(model.call_count, 4)
+        with self.graph.connect() as db:
+            self.assertEqual(db.execute("SELECT status FROM finalized_chat").fetchone()[0], "partial")
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM support").fetchone()[0], 1)
+        self.assertFalse(self.graph.pending("chat", turns)[0])
+
+    def test_reuse_local_id_or_exact_name_across_batches(self):
+        turns = [turn(1, "My Workstation has 64 GB RAM and runs Linux")]
+        b = property_batch(1, 64, "Workstation has 64 GB RAM")
+        second = {"entities": [], "assertions": [
+            {"subject": "pc", "predicate": "os", "kind": "property", "value": "Linux", "source_id": "s1"},
+            {"subject": "Workstation", "predicate": "ram_gb", "kind": "property", "value": 64, "source_id": "s1"}]}
+        model = Mock(side_effect=[message("submit_knowledge", b),
+                                  message("submit_knowledge", second),
+                                  message("finish_finalization", {"no_knowledge": False})])
+        finalize_graph(self.graph, "chat", turns, "2026", model)
+        self.assertEqual({r["object"] for r in self.graph.search("Workstation")}, {64, "Linux"})
+
+    def test_retry_once_after_no_accepted_assertions(self):
+        turns = [turn(1, "My Workstation has 64 GB RAM")]
+        bad = property_batch(1, 64, "invented")
+        good = property_batch(1, 64, "Workstation has 64 GB RAM")
+        model = Mock(side_effect=[message("submit_knowledge", bad)] * 3 +
+                     [message("submit_knowledge", good), message("finish_finalization", {"no_knowledge": False})])
+        finalize_graph(self.graph, "chat", turns, "2026", model)
+        self.assertEqual(model.call_count, 5)
+        self.assertIn("Recovery attempt", model.call_args_list[3].args[0][0]["content"])
+        self.assertEqual(self.graph.search("Workstation")[0]["object"], 64)
+
+    def test_read_rounds_bounded_and_cached(self):
+        turns = [turn(1, "My Workstation has 64 GB RAM")]
+        b = property_batch(1, 64, "Workstation has 64 GB RAM")
+        model = Mock(side_effect=[message("lookup_entities", {"query": "Workstation"})] * 4 +
+                     [message("submit_knowledge", b), message("finish_finalization", {"no_knowledge": False})])
+        from unittest.mock import patch
+        with patch.object(self.graph, "lookup", wraps=self.graph.lookup) as lookup:
+            finalize_graph(self.graph, "chat", turns, "2026", model)
+            lookup.assert_called_once()
+        results = [json.loads(m["content"]) for m in model.call_args_list[-1].args[0] if m["role"] == "tool"]
+        self.assertTrue(any(isinstance(r, dict) and r.get("status") == "lookup_closed" for r in results))
+
+    def test_oversized_parallel_batch_defers_overflow_with_valid_receipts(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        turns = [turn(1, "My Workstation has 64 GB RAM")]
+        b = property_batch(1, 64, "Workstation has 64 GB RAM")
+        calls = [message("lookup_entities", {"query": f"entity number {i}"})["tool_calls"][0]
+                 for i in range(10)]
+        responses = iter([{"content": "", "tool_calls": calls},
+                          message("submit_knowledge", b),
+                          message("finish_finalization", {"no_knowledge": False})])
+        snapshots = []
+        def complete(messages, tools):
+            snapshots.append(deepcopy(messages))
+            return next(responses)
+        with patch.object(self.graph, "lookup", wraps=self.graph.lookup) as lookup:
+            finalize_graph(self.graph, "chat", turns, "2026", complete)
+            self.assertEqual(lookup.call_count, 8)
+        transcript = snapshots[1]
+        advertised = transcript[-11]["tool_calls"]
+        receipts = transcript[-10:]
+        self.assertEqual([c["id"] for c in advertised], [r["tool_call_id"] for r in receipts])
+        self.assertEqual(len(set(r["tool_call_id"] for r in receipts)), 10)
+        for receipt in receipts[-2:]:
+            self.assertEqual(json.loads(receipt["content"])["status"], "deferred")
+            self.assertFalse(json.loads(receipt["content"])["executed"])
+        self.assertEqual(self.graph.search("Workstation")[0]["object"], 64)
+
+    def test_extreme_parallel_batch_rejected_without_admitting_tool_message(self):
+        turns = [turn(1, "My Workstation has 64 GB RAM")]
+        b = property_batch(1, 64, "Workstation has 64 GB RAM")
+        calls = [message("lookup_entities", {"query": "Workstation"})["tool_calls"][0]
+                 for _ in range(65)]
+        model = Mock(side_effect=[{"content": "", "tool_calls": calls}, message("submit_knowledge", b),
+                                  message("finish_finalization", {"no_knowledge": False})])
+        finalize_graph(self.graph, "chat", turns, "2026", model)
+        self.assertFalse(any(len(m.get("tool_calls", [])) > 8 for m in model.call_args_list[-1].args[0]))
+        self.assertTrue(self.graph.search("Workstation"))
+
+    def test_existing_checkpoint_table_upgrades_without_data_loss(self):
+        old_path = Path(self.tmp.name)/"old.db"
+        with sqlite3.connect(old_path) as db:
+            db.execute("CREATE TABLE finalized_chat(chat_id TEXT PRIMARY KEY, hashes TEXT NOT NULL)")
+            db.execute("INSERT INTO finalized_chat VALUES ('legacy', '[]')")
+        graph = KnowledgeGraph(old_path)
+        with graph.connect() as db:
+            self.assertEqual(tuple(db.execute("SELECT * FROM finalized_chat").fetchone()), ("legacy", "[]", "complete"))
+
+    def test_json_fallback_can_repair_unknown_source(self):
+        turns = [turn(1, "My Workstation has 64 GB RAM")]
+        b = property_batch(1, 64, "unused")
+        a = b["assertions"][0]
+        for k in ("quote", "turn", "role"):
+            a.pop(k)
+        a["source_id"] = "s9"
+        bad = json.dumps(b)
+        a["source_id"] = "s1"
+        model = Mock(side_effect=[{"content": bad}, {"content": json.dumps(b)}])
+        finalize_graph(self.graph, "chat", turns, "2026", model)
+        self.assertEqual(model.call_count, 2)
+        self.assertEqual(self.graph.search("Workstation")[0]["object"], 64)
 
     def test_failed_finalization_stays_pending_without_partial_graph(self):
         turns = [turn(1, "My Workstation has 64 GB RAM")]

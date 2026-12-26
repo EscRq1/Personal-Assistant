@@ -92,15 +92,50 @@ model used for chat finalization receives a separate bounded toolkit:
 `lookup_entities`, `inspect_entity`, `submit_knowledge`, `resolve_conflict`,
 `finish_finalization`. Main assistant and workers do not receive these tools.
 Backend validates arguments, local entity references, types, source quotes and
-correction permissions. Source-backed aliases are searchable; ambiguous matches
+correction permissions. Observer receives numbered verbatim source passages
+(up to 450 characters each) and cites a source_id rather than retyping quotes.
+The backend resolves exact turn/role/quote into the original storage format.
+Legacy explicit quotes still require exact validation. Known IDs returned by
+lookup_entities may be referenced directly. Invalid assertions in a mixed
+batch are rejected individually with their index and error; valid claims
+are staged, and unsupported optional aliases are omitted and counted.
+The Observer may repair rejected claims or explicitly finish with the valid
+subset. A wholly invalid submission consumes the existing correction budget.
+At most eight tool calls execute per response. For batches of up to 64 calls,
+overflow receives explicit non-executed deferred tool receipts (without
+spending the correction budget); the conversation retains a matched response
+for every tool ID. Larger responses are not admitted or executed, and the
+Observer is prompted for a smaller batch within the existing round budget.
+JSON fallback has bounded repairs.
+Each chunk permits lookup/inspection only during its first three inference
+rounds; identical read requests are cached. Local IDs from accepted batches
+remain available for later submissions. An undeclared reference can resolve
+by exact canonical name only when unambiguous within the known catalog.
+Duplicate claims are tracked by typed canonical endpoints, value, predicate
+and exact provenance, independent of model-local IDs or confidence changes.
+After three rounds without new assertions, or the hard round/correction cap,
+the backend may seal the validated subset (only when there is at least one
+accepted assertion). A fresh extraction-only recovery is attempted once if
+the budget ends with no valid knowledge. If that also fails, the chat stays
+pending; unknown/malformed tool errors still fail safely. The tool schema
+does not change within a chunk. Automatic bounded completion is logged
+and persisted in finalized_chat.status=partial; ordinary completion is
+complete. The existing SQLite checkpoint table is upgraded in place, and
+previous finalized hashes remain intact. Partial checkpoints are skipped by
+normal incremental migration, not automatically re-extracted. An append
+preserves previous partial status; a full changed-prefix rewrite can clear it.
+This flag denotes bounded extraction, not semantic verification or guaranteed
+coverage of all possible facts. Source-backed aliases are searchable; ambiguous matches
 remain separate. One batch can contain up to 40 entities and 80 assertions.
 A small chat is typically one extraction chunk; long chats are partitioned
-into bounded excerpts, each with at most eight rounds and two correction
-opportunities. Trivial chats skip extraction. If native tool calling is not
+into bounded excerpts, each with at most twelve rounds and two correction
+opportunities (a single five-round fresh recovery attempt is available when
+no valid claim was produced). Trivial chats skip extraction. If native tool calling is not
 available, an exact JSON batch is accepted only after identical validation.
 No arbitrary commands, direct database writes or unrestricted graph tools.
-All graph proposals for a chat are committed atomically only after extraction
-succeeds; failure preserves pending finalization. Chat title and profile phases
+All accepted graph proposals for a chat are committed atomically after each
+chunk has a valid outcome (including explicitly recorded bounded subsets);
+a wholly failed chunk preserves pending finalization. Chat title and profile phases
 checkpoint independently so graph retries do not repeat completed phases.
 
 Incremental finalization extracts only appended turns if the recorded content
