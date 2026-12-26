@@ -18,7 +18,8 @@
     function label(value) { return String(value || "").replace(/_/g, " "); }
     function showStats(stats = {}) {
         $("kg-stats").replaceChildren(...[
-            ["entities", "Entities"], ["assertions", "Assertions"], ["sources", "Evidence records"], ["chats", "Processed chats"]
+            ["entities", stats.raw_entities !== undefined ? "Entities (" + stats.raw_entities + " raw)" : "Entities"],
+            ["assertions", stats.raw_assertions !== undefined ? "Assertions (" + stats.raw_assertions + " raw)" : "Assertions"], ["sources", "Evidence records"], ["chats", "Processed chats"]
         ].map(([key, title]) => {
             const el = node("div", "", "kg-stat");
             el.append(node("strong", Number(stats[key] || 0).toLocaleString()), node("span", title));
@@ -118,6 +119,9 @@
                 return loadList();
             }
             status.textContent = result.total.toLocaleString() + (result.total === 1 ? " matching entity" : " matching entities");
+            const reviews = Number(result.stats.maintenance_pending || 0);
+            const scans = Number(result.stats.maintenance_scan_pending || 0);
+            if (reviews || scans) status.textContent += " · " + reviews + " pending reviews, " + scans + " records awaiting scan (on quit)";
             page.textContent = result.total ? (offset + 1) + "–" + (offset + result.entities.length) : "0";
             prev.disabled = offset === 0;
             next.disabled = !result.has_more;

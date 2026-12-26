@@ -6,6 +6,7 @@ import sqlite3
 import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
+from memory import graph_maintenance
 
 MAX_ENTITIES = 40
 MAX_ASSERTIONS = 80
@@ -143,6 +144,7 @@ class KnowledgeGraph:
                     chat_id TEXT PRIMARY KEY, hashes TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'complete');
             """)
+            db.executescript(graph_maintenance.SCHEMA)
             if "status" not in {row[1] for row in db.execute("PRAGMA table_info(finalized_chat)")}:
                 db.execute("ALTER TABLE finalized_chat ADD COLUMN status TEXT NOT NULL DEFAULT 'complete'")
 
@@ -208,6 +210,7 @@ class KnowledgeGraph:
             status = "partial" if partial or (not replace_chat and previous and previous["status"] == "partial") else "complete"
             db.execute("INSERT OR REPLACE INTO finalized_chat(chat_id,hashes,status) VALUES (?,?,?)",
                        (chat_id, json.dumps(turn_hashes(turns)), status))
+            graph_maintenance.graph_changed(db)
             if partial:
                 print(f"[OBSERVER GRAPH] chat {chat_id}: checkpointed partial validated extraction")
 
@@ -217,6 +220,7 @@ class KnowledgeGraph:
             db.execute("DELETE FROM entity_alias WHERE chat_id=?", (chat_id,))
             db.execute("DELETE FROM finalized_chat WHERE chat_id=?", (chat_id,))
             self._cleanup(db)
+            graph_maintenance.graph_changed(db)
 
     def reconcile(self, chat_ids):
         with self.connect() as db:
@@ -234,13 +238,13 @@ class KnowledgeGraph:
         conditions = " OR ".join("instr(normalized,?)>0" for _ in tokens)
         with self.connect() as db:
             rows = [dict(r) for r in db.execute(
-                f"SELECT id,name,normalized,type FROM entity WHERE {conditions} LIMIT 100", tokens)]
+                f"SELECT id,name,normalized,type FROM graph_entity WHERE {conditions} LIMIT 100", tokens)]
             aliases = [dict(r) for r in db.execute(f"""SELECT entity_id,normalized,alias
-                FROM entity_alias WHERE {conditions} LIMIT 100""", tokens)]
+                FROM graph_alias WHERE {conditions} LIMIT 100""", tokens)]
             existing = {r["id"]: r for r in rows}
             for alias in aliases:
                 if alias["entity_id"] not in existing:
-                    row = db.execute("SELECT id,name,normalized,type FROM entity WHERE id=?", (alias["entity_id"],)).fetchone()
+                    row = db.execute("SELECT id,name,normalized,type FROM graph_entity WHERE id=?", (alias["entity_id"],)).fetchone()
                     if row:
                         existing[row["id"]] = dict(row)
                 if alias["entity_id"] in existing:
@@ -266,23 +270,27 @@ class KnowledgeGraph:
             params.append(entity_type)
         if q:
             conditions.append("""(instr(e.normalized,?)>0 OR EXISTS (
-                SELECT 1 FROM entity_alias ea WHERE ea.entity_id=e.id AND instr(ea.normalized,?)>0
-                ) OR EXISTS (SELECT 1 FROM assertion a WHERE
+                SELECT 1 FROM graph_alias ea WHERE ea.entity_id=e.id AND instr(ea.normalized,?)>0
+                ) OR EXISTS (SELECT 1 FROM graph_assertion a WHERE
                     (a.subject=e.id OR a.target=e.id) AND (
                     instr(replace(a.predicate,'_',' '),?)>0 OR instr(lower(coalesce(a.value,'')),?)>0)))""")
             params.extend((q, q, q.replace("_", " "), q))
         where = " WHERE " + " AND ".join(conditions) if conditions else ""
         with self.connect() as db:
-            total = db.execute("SELECT COUNT(*) FROM entity e" + where, params).fetchone()[0]
+            total = db.execute("SELECT COUNT(*) FROM graph_entity e" + where, params).fetchone()[0]
             items = [dict(row) for row in db.execute("""SELECT e.id,e.name,e.type,
-                (SELECT COUNT(*) FROM assertion a WHERE a.subject=e.id OR a.target=e.id) AS assertion_count
-                FROM entity e""" + where + " ORDER BY e.normalized,e.type,e.id LIMIT ? OFFSET ?",
+                (SELECT COUNT(*) FROM graph_assertion a WHERE a.subject=e.id OR a.target=e.id) AS assertion_count
+                FROM graph_entity e""" + where + " ORDER BY e.normalized,e.type,e.id LIMIT ? OFFSET ?",
                 [*params, limit, offset])]
-            types = [dict(row) for row in db.execute("SELECT type,COUNT(*) AS count FROM entity GROUP BY type ORDER BY type")]
+            types = [dict(row) for row in db.execute("SELECT type,COUNT(*) AS count FROM graph_entity GROUP BY type ORDER BY type")]
             stats = {"entities": sum(t["count"] for t in types),
-                     "assertions": db.execute("SELECT COUNT(*) FROM assertion").fetchone()[0],
-                     "sources": db.execute("SELECT COUNT(*) FROM support").fetchone()[0],
-                     "chats": db.execute("SELECT COUNT(*) FROM finalized_chat").fetchone()[0]}
+                     "assertions": db.execute("SELECT COUNT(*) FROM graph_assertion").fetchone()[0],
+                     "sources": db.execute("SELECT COUNT(*) FROM graph_support").fetchone()[0],
+                     "chats": db.execute("SELECT COUNT(*) FROM finalized_chat").fetchone()[0],
+                     "raw_entities": db.execute("SELECT COUNT(*) FROM entity").fetchone()[0],
+                     "raw_assertions": db.execute("SELECT COUNT(*) FROM assertion").fetchone()[0],
+                     "maintenance_pending": db.execute("SELECT COUNT(*) FROM maintenance_review WHERE state='pending'").fetchone()[0],
+                     "maintenance_scan_pending": db.execute("SELECT COUNT(*) FROM maintenance_record WHERE notProcessed=1").fetchone()[0]}
         return {"entities": items, "types": types, "stats": stats, "total": total,
                 "offset": offset, "limit": limit, "has_more": offset + len(items) < total}
 
@@ -290,14 +298,17 @@ class KnowledgeGraph:
         if not isinstance(entity_id, str) or not re.fullmatch(r"[0-9a-f]{32}", entity_id):
             raise ValueError("Invalid entity ID")
         with self.connect() as db:
+            mapped = db.execute("SELECT canonical_id FROM maintenance_entity_map WHERE id=?", (entity_id,)).fetchone()
+            if mapped:
+                entity_id = mapped[0]
             row = db.execute("""SELECT e.id,e.name,e.type,
-                (SELECT COUNT(*) FROM assertion a WHERE a.subject=e.id OR a.target=e.id) AS assertion_count
-                FROM entity e WHERE e.id=?""", (entity_id,)).fetchone()
+                (SELECT COUNT(*) FROM graph_assertion a WHERE a.subject=e.id OR a.target=e.id) AS assertion_count
+                FROM graph_entity e WHERE e.id=?""", (entity_id,)).fetchone()
             if not row:
                 return None
             entity = dict(row)
             entity["aliases"] = [r[0] for r in db.execute(
-                "SELECT DISTINCT alias FROM entity_alias WHERE entity_id=? ORDER BY alias LIMIT 50", (entity_id,))]
+                "SELECT DISTINCT alias FROM graph_alias WHERE entity_id=? ORDER BY alias LIMIT 50", (entity_id,))]
         assertions = self.inspect([entity_id], history=True, limit=80, include_ids=True)
         return {"entity": entity, "assertions": assertions,
                 "truncated": len(assertions) < entity["assertion_count"]}
@@ -306,13 +317,15 @@ class KnowledgeGraph:
         ids = list(dict.fromkeys(entity_ids))[:12]
         if not ids:
             return []
-        marks = ",".join("?" for _ in ids)
         with self.connect() as db:
+            mapping = dict(db.execute("SELECT id,canonical_id FROM maintenance_entity_map"))
+            ids = list(dict.fromkeys(mapping.get(ident, ident) for ident in ids))
+            marks = ",".join("?" for _ in ids)
             rows = [dict(r) for r in db.execute(f"""
                 SELECT a.*, e.name subject_name, t.name target_name,
                        s.chat_id,s.turn,s.role,s.quote,s.observed_at,s.replaces,s.confidence
-                FROM assertion a JOIN entity e ON e.id=a.subject
-                LEFT JOIN entity t ON t.id=a.target JOIN support s ON s.assertion_id=a.id
+                FROM graph_assertion a JOIN graph_entity e ON e.id=a.subject
+                LEFT JOIN graph_entity t ON t.id=a.target JOIN graph_support s ON s.assertion_id=a.id
                 WHERE (a.subject IN ({marks}) OR a.target IN ({marks}))
                 AND (? IS NULL OR s.chat_id<>?)
                 ORDER BY s.observed_at DESC,s.turn DESC,s.chat_id DESC
@@ -356,7 +369,7 @@ class KnowledgeGraph:
         if words and len(ids) < 6:
             conditions = " OR ".join("(instr(a.predicate,?)>0 OR (a.kind='procedure' AND instr(lower(a.value),?)>0))" for _ in words)
             with self.connect() as db:
-                extra = db.execute(f"""SELECT DISTINCT a.subject FROM assertion a
+                extra = db.execute(f"""SELECT DISTINCT a.subject FROM graph_assertion a
                     WHERE ({conditions}) LIMIT 6""", [v for w in words for v in (w,w)])
                 ids.extend(r[0] for r in extra)
         # Bounded one-hop neighborhood; no unrestricted graph expansion.

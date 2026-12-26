@@ -86,9 +86,8 @@ Exact personal fact recall can skip neural reranking. When episodic retrieval
 is needed, the existing hybrid candidate generator runs, with at most 24
 candidates passed to CPU Ettin. Explicit `memory_call` uses this same
 controller instead of switching to Observer. Long prompts use a bounded
-query excerpt rather than disabling RAG. Memory injection is bounded by
-separate token budgets (semantic 1800, procedure 900, episodic 3000 maximum;
-explicit caller total max 10000). Archived source IDs and role labels are
+query excerpt rather than disabling RAG. Memory injection uses an adaptive route-specific combined budget (see below);
+explicit caller total remains capped at 10000 approximate tokens. Archived source IDs and role labels are
 retained. Assistant-sourced assertions are reports, not verified results.
 Graph/property retrieval uses bounded lexical matching and one-hop expansion,
 not neural entity linking or arbitrary graph traversal.
@@ -100,6 +99,44 @@ otherwise the assistant must obtain current-turn approval. Turning Extended
 RAG off does not revoke an explicit grant. Personal memory, current chat
 and notebook remain available under existing rules. No Observer calls are
 made on this recall path.
+
+### Adaptive memory injection
+
+Routing still selects which layers are retrieved; the packing controller now
+allocates a combined **additional retrieval** budget based on the selected
+route and the actual layers with results. The existing profile, notebook,
+working chat and task state are not removed or charged against this budget.
+
+| Automatic route | Combined approximate token ceiling |
+|---|---:|
+| Direct / working | 0 |
+| Personal | 512 |
+| Structured | 1,280 |
+| Graph-miss episodic fallback on a cheap route | 1,500 |
+| Layered | 3,000 |
+| Layered procedural | 4,000 |
+| Layered historical | 4,500 |
+| Deep recall | 5,700 |
+
+Initial allocation weights are semantic/procedure/history 45/20/35,
+historical 30/10/60, and procedural 30/35/35; absent layers receive zero.
+Unused headroom can move between layers. Automatic history retains its
+existing maximum 3,000 approximate tokens, character-based cap and six
+records. Explicit recall respects the caller's 0–10,000 token budget.
+All budgets are estimates, not the provider tokenizer's exact count.
+The controller retains full JSON records, truncates long text with a flag,
+and logs the initial allocation, total packed estimate and duplicate counts.
+
+Exact duplicate episodes are folded with bounded alternate source references.
+A graph-sourced turn is omitted only when all its role-labelled message
+contents are exactly covered by already packed graph source quotes from
+that chat. A matching fragment does not suppress a longer turn. The graph's
+logical turn number and FTS positional turn index are deliberately not
+treated as identical. Historical recall preserves repeated source chronology.
+Observer-approved current profile/graph equivalences may suppress identical
+active graph facts in non-historical, non-procedural automatic recall;
+explicit/deep recall keeps the original graph evidence. The raw archive,
+profile fields and user notebook are never deleted or rewritten by packing.
 
 ### Routing diagnostics
 
@@ -219,12 +256,105 @@ A detail response is bounded to 80 assertions and four source records each.
 It is a graph directory, not a graphical node editor; deletion continues
 through existing chat deletion.
 
+## Shutdown-only Observer maintenance
+
+Normal chat finalization continues to extract source-backed knowledge,
+including when defer Observer is disabled. **Redundancy review is a distinct
+pipeline, not a fourth per-chat extraction operation.** Electron's existing
+normal quit request runs: persist active chat → finalize pending chats →
+prune → review pending graph redundancy → close the inference router.
+Startup recovers ordinary chat finalization only. Terminal termination/SIGKILL
+cannot execute a reliable finalizer; the queue is made durable before this
+can happen, rather than relying on a signal handler.
+
+### Detection, decisions and durable work
+
+There is one shared graph, not separate graph databases per conversation.
+The backend fingerprints raw entities, aliases, connected assertions and
+source evidence; claim fingerprints include their source supports.
+`maintenance_record.notProcessed` stores unscanned changed records in the
+same SQLite transaction as graph writes/deletions. On quit, the current
+profile values are fingerprinted too. Existing databases receive these
+tables and views automatically; no Chroma or SQLite rebuild is required.
+
+The deterministic candidate selector compares compatible entity types and
+same-subject claims using lexical names/aliases, local graph context and
+cached semantic embeddings. It reuses Chroma's ONNX MiniLM-L6-v2 CPU
+embedding model (one instance per maintenance pass), not a new LLM,
+Ettin reranking or a GPU inference-router slot. At most 256 new/changed
+embedding inputs are processed per quit, batched by 32; cached vectors
+are retained in SQLite. Lexical detection remains available if embeddings
+fail, and unembedded records remain eligible for later passes.
+Candidate selection keeps up to three neighboring proposals per record;
+similarity thresholds are provisional (entity lexical 0.85/cosine 0.84,
+claim lexical 0.88/cosine 0.86, profile lexical 0.90/cosine 0.86).
+Profile overlap considers user-supported properties only; assertions are
+subject/kind-compatible, and properties must retain the same predicate
+to avoid changing correction semantics. Numeric conflicts and different
+correction values are not eligible for equivalence.
+
+Each candidate pair has a stable ID, endpoint content versions, score,
+state, reason and last-review time in `maintenance_review`.
+The status view exposes `notProcessed` (pending=true, distinct/equivalent=false).
+Previously reviewed identical pairs are not sent back to the Observer.
+Changed endpoints reopen only the affected pair; deleted endpoints remove
+orphaned proposals. A profile-value change invalidates its suppression
+immediately and reopens its review at the next shutdown scan.
+Unchanged completed scans skip further candidate work; an unfinished
+embedding/review backlog is resumed on subsequent normal quits.
+
+The Observer receives bounded pairs with names, types, claims and actual
+source excerpts through the separate, static `resolve_redundancy` toolkit.
+It decides `equivalent` or `distinct` and records a reason. Uncertainty
+must be distinct, not an automatic merge. The backend validates offered IDs,
+versions, argument shape, type and numeric/correction constraints; fabricated
+or stale decisions do not execute. A shutdown reviews at most 24 proposals
+in four-pair requests (six requests, with no unbounded repair loop).
+Completed decisions commit transactionally, failed/omitted decisions stay
+pending and rotate behind other outstanding proposals. Newly exposed claim
+candidates after entity consolidation may be queued for the next shutdown.
+If shutdown fails or is killed before scanning, dirty records are durable;
+if killed during scanning/review, SQLite rolls back incomplete transactions.
+Completed decisions survive. A forced app termination does not start
+Observer maintenance at next startup; the next normal quit tries again.
+
+### Source-preserving restructuring
+
+The backend builds a canonical graph projection using reviewed entity
+equivalences and assertion equivalences, with a deterministic canonical
+representative and alias navigation from old names/IDs. Exact equivalent
+claims after entity normalization collapse automatically. Distinct reviews
+block transitive merging; contradictory decisions reopen the blocked pair.
+The projection is rebuilt atomically as decisions or sources change.
+Raw entities, claims, aliases, supporting quotes, correction timestamps,
+and the original archived turns remain intact. Invalidation restores
+separate visible records while a changed pair waits for review. Existing
+provenance deletion/cleanup continues to work. The model cannot issue
+arbitrary deletion, mutate Chroma, rewrite a notebook, or fabricate evidence.
+
+The graph browser displays canonical and raw entity/assertion counts plus
+pending review and scan counts. Terminal diagnostics include
+`[GRAPH MAINTENANCE]` discovery, accepted decision IDs, queue counts and
+`notProcessed`; raw private prompt/evidence is not printed by the new logs.
+The full decision audit is retained in SQLite. Stage/agent routing, main
+tool schemas, existing RAG gates, CPU Ettin and one-hop graph traversal
+are unchanged. Multi-hop extraction/traversal policy is intentionally
+deferred.
+
+Current scaling limits: fingerprints and within-type/subject candidate
+comparisons scan the SQLite graph; the embeddings and Observer review
+budgets are bounded but extremely large graphs will eventually benefit
+from incremental nearest-neighbor indexing and more selective snapshots.
+This design prioritizes recoverability and preservation of evidence;
+actual semantic thresholds and shutdown duration need workstation validation.
+
 ## Verification
 
 Run:
 ```bash
 python -m unittest discover -s tests -p 'test_layered_memory.py' -v
 python -m unittest discover -s tests -p 'test_chat_finalization.py' -v
+python -m unittest discover -s tests -p 'test_graph_maintenance.py' -v
 ```
 
 Tests use temporary SQLite files, scripted Observer responses, CPU reranker
@@ -233,8 +363,12 @@ They cover deduplication, corrections, source deletion, incremental and edited
 chats, invalid sources, atomic retry, no-extraction chats, retrieval routing,
 negative reranking, fallback, model residency and cancellation. The existing
 engine tests exercise CPU reranking without switching GPU residency when
-their dependencies are available. Live Strata/llama/Basalt inference and real
-Ettin CPU latency remain unverified in the patch-build environment.
+their dependencies are available. Maintenance tests cover restart durability, no-op and changed fingerprints,
+equivalence projection/provenance, constraint conflicts, embedding backlog,
+invalid/stale decisions, profile overlap and adaptive packing. Live
+Observer semantic decisions and shutdown duration remain unverified in the
+patch-build environment. The user has already verified Ettin CPU retrieval
+on the workstation (~2.5 seconds for the full initial RAG pipeline).
 
 On the workstation, enable Extended RAG (Memory retrieval tool may stay off), send a memory-related prompt while
 a large assistant is cold, compare loader and [CPU MEMORY] logs, and confirm

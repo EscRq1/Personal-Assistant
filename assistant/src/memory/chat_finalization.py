@@ -57,6 +57,25 @@ def process_pending_chats(assistant, extract_turns, build_summary_transcript, *,
     return failed
 
 
+def process_pending_graphs(assistant, *, embed_factory=None):
+    """Separate shutdown maintenance; never called from chat finalization/startup."""
+    from memory.graph_maintenance import resolve_pending_graphs
+    with assistant.finalize_lock:
+        try:
+            if embed_factory is None:
+                from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
+                # Same model/cache as Chroma's default embedding function,
+                # with one resident CPU instance for this maintenance pass.
+                embed_factory = lambda: ONNXMiniLM_L6_V2(preferred_providers=["CPUExecutionProvider"])
+            embedding = embed_factory()
+            embed = lambda texts: embedding(input=texts)
+        except Exception:
+            logging.exception("Graph maintenance embedder unavailable; lexical fallback")
+            embed = None
+        return resolve_pending_graphs(assistant.memory.graph, assistant.memory.profile_cache,
+                                      assistant.llm.graph_observer_completion, embed)
+
+
 def persist_session(assistant, chat_id, get_current_chat_turns, serialize_turns, normalize_pin_value, bind_saved_chat):
     """Persist the current runtime transcript without finalizing the session."""
 

@@ -2227,7 +2227,8 @@ async def shutdown_session(
       3) generate the final summary once
       4) update the profile once
       5) prune memory
-      6) terminate llama-router
+      6) resolve pending graph redundancy (independent of defer toggle)
+      7) terminate active inference router
     """
 
     if not await stop_active_generation(timeout=8.0):
@@ -2264,24 +2265,20 @@ async def shutdown_session(
 
     failed = await asyncio.to_thread(process_pending_chats)
 
+    prune_error = None
     try:
-        await asyncio.to_thread(
-            assistant.memory.prune_memories
-        )
+        await asyncio.to_thread(assistant.memory.prune_memories)
     except Exception as exc:
-        print(
-            f"[Shutdown]: "
-            f"Memory pruning failed: {exc}"
-        )
+        prune_error = str(exc)
+        logging.exception("Shutdown memory pruning failed")
 
-        return JSONResponse(
-            content={
-                "status": "partial",
-                "save": payload,
-                "prune_error": str(exc),
-            },
-            status_code=500,
-        )
+    # Separate shutdown-only maintenance. It runs regardless of defer_observer.
+    # Do not prevent the user from quitting if review/embedding fails.
+    maintenance = {"pending": None}
+    try:
+        maintenance = await asyncio.to_thread(chat_finalization.process_pending_graphs, assistant)
+    except Exception:
+        logging.exception("Shutdown graph maintenance remains pending")
 
     print(
         f"{Fore.CYAN}"
@@ -2296,11 +2293,13 @@ async def shutdown_session(
 
     return JSONResponse(
         content={
-            "status": "partial" if failed else "success",
+            "status": "partial" if failed or prune_error else "success",
             "save": payload,
             "observer_pending": failed,
+            "prune_error": prune_error,
+            "graph_maintenance": maintenance,
         },
-        status_code=500 if failed else status_code,
+        status_code=500 if failed or prune_error else status_code,
     )
 
 

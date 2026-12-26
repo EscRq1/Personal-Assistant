@@ -309,7 +309,7 @@ The cache publisher refuses to overwrite an existing directory. To refresh the c
 
 ### Memory and chat-saving policies
 
-See [Layered memory architecture](docs/Layered_Memory.md) for the retrieval controller, Observer graph tools and CPU model service.
+See [Layered memory architecture](docs/Layered_Memory.md) for adaptive memory packing, Observer graph extraction and shutdown-only redundancy maintenance, and the CPU model service.
 
 - **Extended RAG** controls automatic prompt-time graph/hybrid/RRF search and CPU Ettin INT8 reranking. See [model setup and tuning](docs/Layered_Memory.md#cpu-resident-models).
   **Memory retrieval tool** separately grants per-turn explicit `memory_call` access

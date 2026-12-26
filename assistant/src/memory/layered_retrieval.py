@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from tools.estimate_tokens import estimate_tokens
 from resources.ettin_reranker import relevance_threshold
+from memory.graph_maintenance import profile_redundant_ids
 
 HISTORICAL = re.compile(r"\b(previous(?:ly)?|earlier|past|histor(?:y|ical)|last (?:time|week|month|year)|used to|changed|before|remember|recall|we discussed|we talked about|what did we|how did we|what have we)\b", re.I)
 PROCEDURAL = re.compile(r"\b(how (?:to|did|do we|can we)|fix|solve|solution|workflow|patch|debug|implement|configure|setup|procedure)\b", re.I)
@@ -39,11 +40,11 @@ def route_query(query, basic, *, explicit=False, entity_match=False):
     if basic.get("use_rag") and (historical or procedural or basic.get("reason") == "memory_intent"):
         return RetrievalRoute("layered", True, True, procedural, historical)
     if entity_match or basic.get("reason") == "personal_profile_topic":
-        return RetrievalRoute("structured", True)
+        return RetrievalRoute("structured", True, False, procedural, historical)
     if basic.get("use_rag"):
         return RetrievalRoute("layered", True, True, procedural, historical)
     if PERSONAL.search(query) and not procedural:
-        return RetrievalRoute("personal", True)
+        return RetrievalRoute("personal", True, False, procedural, historical)
     return RetrievalRoute("direct")
 
 
@@ -58,7 +59,10 @@ def pack(rows, token_budget):
         record = dict(row)
         # A single long historical turn should not exclude all other evidence.
         if "text" in record:
-            record["text"] = str(record["text"])[:6000]
+            original = str(record["text"])
+            record["text"] = original[:6000]
+            if len(original) > 6000:
+                record["truncated"] = True
         if "sources" in record:
             record["sources"] = record["sources"][:2]
         cost = estimate_tokens(json.dumps(record, ensure_ascii=False))
@@ -73,6 +77,107 @@ def pack(rows, token_budget):
         out.append(record)
         used += cost
     return out, used
+
+
+@dataclass(frozen=True)
+class MemoryBudget:
+    total: int
+    knowledge: int
+    procedures: int
+    history: int
+
+
+def adaptive_budget(route, facts, episodes, *, max_chars=12000):
+    """Bound extra retrieved context, not the existing profile/notebook/live chat."""
+    if route.mode in {"direct", "working"}:
+        return MemoryBudget(0, 0, 0, 0)
+    if route.mode == "personal":
+        total = 512
+    elif route.mode == "structured":
+        total = 1280
+    elif route.mode == "deep_recall":
+        total = 5700
+    elif route.historical:
+        total = 4500
+    elif route.procedural:
+        total = 4000
+    else:
+        total = 3000
+    # A graph miss can invoke episodic fallback even on a cheap route.
+    if episodes and route.mode in {"personal", "structured"}:
+        total = max(total, 1500)
+    available = [any(r["kind"] != "procedure" for r in facts),
+                 any(r["kind"] == "procedure" for r in facts), bool(episodes)]
+    if not any(available):
+        return MemoryBudget(total, 0, 0, 0)
+    weights = [45, 20, 35] if not route.historical else [30, 10, 60]
+    if route.procedural:
+        weights = [30, 35, 35]
+    denominator = sum(w for w, present in zip(weights, available) if present)
+    parts = [total*w//denominator if present else 0 for w, present in zip(weights, available)]
+    parts[2] = min(parts[2], max(0, min(3000, max_chars//4)))
+    return MemoryBudget(total, *parts)
+
+
+def unique_episodes(episodes, graph_records, *, historical=False):
+    """Drop exact duplicates only, never remove a turn for one matching excerpt.
+
+    The turn index is positional in FTS/Chroma but logical in graph provenance;
+    use exact chat ID, role and verbatim message coverage instead of comparing
+    those incompatible indices.
+    """
+    if historical:
+        return episodes, 0
+    quotes = set()
+    for row in graph_records:
+        for source in row.get("sources", []):
+            quote = source.get("quote", "").strip()
+            if quote:
+                quotes.add((str(source.get("chat_id")), source.get("role"), quote))
+    seen, result = {}, []
+    for row in episodes:
+        content = str(row.get("text", "")).strip()
+        # Full exact text only. Retain different wording or partial overlap.
+        if content in seen:
+            # Keep alternate provenance for identical retrieved text, without
+            # duplicating the whole episode in the prompt.
+            previous = seen[content]
+            source = {k: row[k] for k in ("chat_id","turn_id","turn_index") if k in row}
+            if source and len(previous.get("also_from", [])) < 3:
+                previous.setdefault("also_from", []).append(source)
+            continue
+        parts = re.split(r"(?m)^(User|Assistant):[ 	]*", content)
+        covered = (len(parts) >= 3 and not parts[0].strip() and
+                   all((str(row.get("chat_id")), parts[i].lower(), parts[i+1].strip()) in quotes
+                       for i in range(1, len(parts), 2)))
+        if covered:
+            continue
+        selected = dict(row)
+        seen[content] = selected
+        result.append(selected)
+    return result, len(episodes)-len(result)
+
+
+def _pack_adaptive(budget, facts, episodes, *, historical=False, max_chars=12000):
+    # Allocate spare graph/procedure headroom to the remaining structured
+    # records; history stays within its independent character-derived cap.
+    knowledge_rows = [r for r in facts if r["kind"] != "procedure"]
+    procedure_rows = [r for r in facts if r["kind"] == "procedure"]
+    knowledge, kt = pack(knowledge_rows, budget.knowledge)
+    procedural, pt = pack(procedure_rows, budget.procedures + max(0, budget.knowledge-kt))
+    knowledge, kt = pack(knowledge_rows, budget.knowledge + max(0, budget.procedures-pt))
+    episode_rows, removed = unique_episodes(episodes, knowledge+procedural, historical=historical)
+    history, ht = pack(episode_rows[:6], min(max(0, min(3000, max_chars//4)),
+        budget.history + max(0, budget.knowledge + budget.procedures - kt - pt)))
+    # When episodes are absent or short, transfer unused total budget to
+    # structured facts while staying below the combined ceiling.
+    spare = max(0, budget.total-kt-pt-ht)
+    if spare and len(knowledge) < len(knowledge_rows):
+        knowledge, kt = pack(knowledge_rows, kt+spare)
+    spare = max(0, budget.total-kt-pt-ht)
+    if spare and len(procedural) < len(procedure_rows):
+        procedural, pt = pack(procedure_rows, pt+spare)
+    return knowledge, kt, procedural, pt, history, ht, removed
 
 
 class MemoryRetrievalController:
@@ -169,15 +274,30 @@ class MemoryRetrievalController:
     def automatic(self, query, *, top_n=8, max_chars=12000, exclude_chat_id=None, ctx=None):
         route, facts, episodes, mode = self.retrieve(query, top_n=top_n,
                                                       exclude_chat_id=exclude_chat_id, ctx=ctx)
-        knowledge, knowledge_tokens = pack([r for r in facts if r["kind"] != "procedure"], 1800)
-        procedural, procedure_tokens = pack([r for r in facts if r["kind"] == "procedure"], 900)
-        history, history_tokens = pack(episodes, max(1, min(3000, max_chars//4)))
-        print(f"[RAG PACK] knowledge={len(knowledge)} ({knowledge_tokens} tokens) "
-              f"procedures={len(procedural)} ({procedure_tokens} tokens) history={len(history)} ({history_tokens} tokens)", flush=True)
+        profile_summary = self.manager.get_profile_summary(include_alternatives=False)
+        removed_profile = 0
+        # Profile is always injected; only approved, current exact-equivalence
+        # links may suppress redundant graph facts, never historical recall.
+        if facts and profile_summary and not route.historical and not route.procedural and route.mode != "deep_recall":
+            try:
+                profile = getattr(self.manager, "profile_cache", {})
+                redundant = profile_redundant_ids(self.manager.graph, profile) if profile else set()
+                filtered = [r for r in facts if r.get("id") not in redundant or r.get("status") != "active"]
+                removed_profile = len(facts)-len(filtered)
+                facts = filtered
+            except Exception:
+                # Failure to inspect maintenance links must not lose knowledge.
+                pass
+        budget = adaptive_budget(route, facts, episodes, max_chars=max_chars)
+        knowledge, knowledge_tokens, procedural, procedure_tokens, history, history_tokens, removed = _pack_adaptive(
+            budget, facts, episodes, historical=route.historical, max_chars=max_chars)
+        print(f"[RAG PACK] budget={budget.total} initial_allocation={budget.knowledge}/{budget.procedures}/{budget.history} actual={knowledge_tokens+procedure_tokens+history_tokens} "
+              f"knowledge={len(knowledge)} ({knowledge_tokens} tokens) procedures={len(procedural)} ({procedure_tokens} tokens) "
+              f"history={len(history)} ({history_tokens} tokens) profile_duplicates={removed_profile} episode_duplicates={removed}", flush=True)
         return {"history": [json.dumps(r, ensure_ascii=False) for r in history],
                 "knowledge": json.dumps(knowledge, ensure_ascii=False) if knowledge else "",
                 "procedural": json.dumps(procedural, ensure_ascii=False) if procedural else "",
-                "profile_summary": self.manager.get_profile_summary(include_alternatives=False),
+                "profile_summary": profile_summary,
                 "route": route.mode, "selection_mode": mode}
 
     def explicit(self, query, *, max_memory_tokens=10000, ctx=None, exclude_chat_id=None):
@@ -189,9 +309,14 @@ class MemoryRetrievalController:
         if cancelled(ctx):
             return {"error": "Request cancelled."}
         knowledge, used = pack(facts, budget//2 if episodes else budget)
-        memories, n = pack(episodes, budget-used)
-        print(f"[RAG PACK] source=explicit knowledge={len(knowledge)} history={len(memories)} estimated_tokens={used+n}", flush=True)
+        episode_rows, removed = unique_episodes(episodes, knowledge, historical=route.historical)
+        memories, n = pack(episode_rows, budget-used)
+        # Reallocate spare episode budget without exceeding the caller ceiling.
+        knowledge, used = pack(facts, budget-n)
+        print(f"[RAG PACK] source=explicit budget={budget} knowledge={len(knowledge)} history={len(memories)} estimated_tokens={used+n} episode_duplicates={removed}", flush=True)
         return {"query": query_excerpt(query), "found": bool(knowledge or memories),
                 "selection_mode": mode, "route": route.mode, "knowledge": knowledge,
                 "memories": memories, "estimated_tokens": used+n,
-                "truncated": len(knowledge)<len(facts) or len(memories)<len(episodes)}
+                "truncated": len(knowledge)<len(facts) or len(memories)<len(episode_rows)
+                    or any(r.get("truncated") for r in knowledge+memories),
+                "duplicates_removed": removed}
