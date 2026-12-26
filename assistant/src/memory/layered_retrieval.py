@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from tools.estimate_tokens import estimate_tokens
 from resources.ettin_reranker import relevance_threshold
 from memory.graph_maintenance import profile_redundant_ids
+from memory.graph_traversal import GraphTraversal
 
 HISTORICAL = re.compile(r"\b(previous(?:ly)?|earlier|past|histor(?:y|ical)|last (?:time|week|month|year)|used to|changed|before|remember|recall|we discussed|we talked about|what did we|how did we|what have we)\b", re.I)
 PROCEDURAL = re.compile(r"\b(how (?:to|did|do we|can we)|fix|solve|solution|workflow|patch|debug|implement|configure|setup|procedure)\b", re.I)
@@ -254,11 +255,20 @@ class MemoryRetrievalController:
               f"historical={route.historical} procedural={route.procedural} entity_matches={len(matches)} "
               f"best_entity_score={max((r['score'] for r in matches), default=0)} entity_threshold=10", flush=True)
         try:
-            facts = self.manager.graph.search(query, exclude_chat_id=exclude_chat_id,
-                                              history=route.historical) if route.graph else []
+            facts = GraphTraversal(
+                self.manager.graph, query, route, matches=matches,
+                exclude_chat_id=exclude_chat_id,
+                embed=getattr(self.manager, "graph_query_embedding", None),
+                cancel=ctx.cancel_event if ctx is not None else None,
+            ).run() if route.graph and not cancelled(ctx) else []
         except Exception as exc:
-            print(f"[MEMORY] Graph recall unavailable: {exc}")
-            facts = []
+            print(f"[MEMORY] Adaptive graph recall unavailable: {exc}")
+            try:
+                facts = self.manager.graph.search(query, exclude_chat_id=exclude_chat_id,
+                    history=route.historical) if route.graph and not cancelled(ctx) else []
+            except Exception as fallback_exc:
+                print(f"[MEMORY] Graph fallback unavailable: {fallback_exc}")
+                facts = []
         # Structured lookup can miss aliases/implicit relationships; use
         # historical recall when the gate asked for memory and graph found none.
         needs_history = route.episodic or (route.graph and not facts and basic.get("use_rag"))

@@ -45,6 +45,8 @@ CREATE TABLE IF NOT EXISTS maintenance_entity_map(
 CREATE TABLE IF NOT EXISTS maintenance_assertion_map(
     id TEXT PRIMARY KEY REFERENCES assertion(id) ON DELETE CASCADE,
     canonical_id TEXT NOT NULL REFERENCES assertion(id) ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS maintenance_entity_canonical ON maintenance_entity_map(canonical_id);
+CREATE INDEX IF NOT EXISTS maintenance_assertion_canonical ON maintenance_assertion_map(canonical_id);
 CREATE VIEW IF NOT EXISTS graph_entity AS
     SELECT e.* FROM entity e LEFT JOIN maintenance_entity_map m ON m.id=e.id
     WHERE m.id IS NULL OR m.id=m.canonical_id;

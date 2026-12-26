@@ -5,6 +5,8 @@ import time
 import sqlite3
 import hashlib
 import re
+import threading
+from pathlib import Path
 
 
 from resources.background_model_manager import background_models
@@ -102,6 +104,8 @@ class MemoryManager:
         self.rag_gate = RAGGate()
         self.graph = KnowledgeGraph(os.path.join(self.persist_directory, "knowledge_graph.sqlite3"))
         self.retrieval = MemoryRetrievalController(self, background_models)
+        self._graph_embed_lock = threading.Lock()
+        self._graph_embedder = None
 
         # Ensure semantic intent anchors exist.
         self._ensure_intent_anchors()
@@ -111,6 +115,19 @@ class MemoryManager:
         self._ensure_turn_index()
         # Repair source deletion after an interrupted archive operation.
         self.graph.reconcile(self.history.get(include=[]).get("ids") or [])
+
+    def graph_query_embedding(self, query):
+        """Reuse locally cached CPU MiniLM weights; never download on recall."""
+        from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
+        model_path = Path(ONNXMiniLM_L6_V2.DOWNLOAD_PATH) / "onnx"
+        required = ("model.onnx", "config.json", "tokenizer.json", "tokenizer_config.json",
+                    "special_tokens_map.json", "vocab.txt")
+        if not all((model_path / name).is_file() for name in required):
+            return None
+        with self._graph_embed_lock:
+            if self._graph_embedder is None:
+                self._graph_embedder = ONNXMiniLM_L6_V2(preferred_providers=["CPUExecutionProvider"])
+            return self._graph_embedder(input=[query])[0]
 
     def write_to_notebook(self, notes: str):
         token_count = len(notes) / 4

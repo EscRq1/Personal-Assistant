@@ -89,8 +89,9 @@ controller instead of switching to Observer. Long prompts use a bounded
 query excerpt rather than disabling RAG. Memory injection uses an adaptive route-specific combined budget (see below);
 explicit caller total remains capped at 10000 approximate tokens. Archived source IDs and role labels are
 retained. Assistant-sourced assertions are reports, not verified results.
-Graph/property retrieval uses bounded lexical matching and one-hop expansion,
-not neural entity linking or arbitrary graph traversal.
+Graph/property retrieval uses the backend adaptive traversal controller described
+below. It expands canonical, source-backed relationships within route-specific
+limits; no LLM chooses the traversal or switches model residency.
 
 The Extended RAG setting controls **automatic** prompt-time graph and
 historical recall independently of the Memory retrieval tool setting.
@@ -99,6 +100,87 @@ otherwise the assistant must obtain current-turn approval. Turning Extended
 RAG off does not revoke an explicit grant. Personal memory, current chat
 and notebook remain available under existing rules. No Observer calls are
 made on this recall path.
+
+### Adaptive graph traversal
+
+The memory controller passes its chosen route, lexical seed matches, historical
+flag, excluded live chat and cancellation event to `memory/graph_traversal.py`.
+The subsystem runs on CPU, in a consistent SQLite read transaction. It does
+not alter the graph, call Observer, change tool schemas, or invoke a GPU model.
+Both automatic RAG and explicit `memory_call` use this same traversal.
+The browser/Observer's existing `lookup`, `inspect` and `search` methods
+remain available; a traversal exception falls back to bounded legacy search.
+
+| Policy | Max relationship hops | Seeds | Neighbors per entity | Visited entities | Returned assertions | Expansion score floor |
+|---|---:|---:|---:|---:|---:|---:|
+| Direct / working | 0 | 0 | 0 | 0 | 0 | — |
+| Personal | 1 | 2 | 3 | 6 | 8 | 0.34 |
+| Structured | 1 | 3 | 4 | 12 | 12 | 0.32 |
+| Layered | 2 | 4 | 4 | 24 | 20 | 0.27 |
+| Historical | 2 | 4 | 4 | 24 | 20 | 0.26 |
+| Procedural | 3 | 4 | 4 | 32 | 20 | 0.25 |
+| Deep / explicit | 3 | 6 | 5 | 40 | 20 | 0.24 |
+
+These are ceilings, not a requirement to use all hops. Historical/procedural
+flags specialize ordinary routes; deep recall retains its own policy. The
+initial values are centralized in `POLICIES` for later tuning.
+
+1. Exact canonical names/aliases seed the traversal. When an exact match
+   exists, weak names and generic predicate matches do not introduce unrelated
+   roots. Otherwise weaker lexical matches and sourced predicate/procedure
+   matches can fill the bounded seed pool.
+2. The frontier processes shallow paths first and higher scores first within
+   each depth. Incoming and outgoing relationships may be followed; properties
+   and procedures are terminal records rather than graph edges. A seed property
+   costs zero hops. A relationship costs one hop.
+3. For every visited entity, SQL selects at most 64 incident assertions,
+   prioritizing matching predicate/object/neighbor fields. Each assertion
+   retains up to four distinct eligible supports; current-chat evidence is
+   excluded, including from edges and correction cutoffs. Current queries
+   suppress superseded properties; historical queries retain historical status.
+   Canonical aliases, cycles and duplicate outgoing neighbors cannot multiply
+   the number of expansions.
+4. Rank candidates using query/predicate or property-value overlap (25%),
+   neighbor name/alias overlap (20%), parent path relevance (15%), source
+   confidence/role (5%) and cached entity embedding similarity (35%). Without
+   a usable vector, normalize the lexical/evidence weights over their 65%
+   total. A depth penalty of 0.035 per relationship hop and a hub penalty up
+   to 0.10 discourage distant and broad unrelated neighborhoods. These scores
+   are heuristics, not probabilities. Expansion also requires topical
+   relevance of at least 0.35. Rank all admitted results before final selection;
+   do not terminate only because early results fill the result cap.
+5. A precise single-seed personal/structured query whose active property covers
+   the meaningful query terms can finish at depth zero without expanding
+   neighbors. Otherwise stop when no eligible frontier remains, the visit cap
+   is reached, or the request is cancelled. The existing token packer still
+   enforces the independent per-layer injection budgets.
+6. Deeper records carry `graph_depth` and compact `graph_path` entries
+   with relationship assertion IDs, direction as stored (subject/predicate/
+   object), and source chat/turn/role. Each returned claim retains its own
+   original source quotes. Path metadata is included in token estimates.
+
+For routes permitting two or more hops, an existing maintenance embedding
+cache can enable one CPU MiniLM query embedding per recall. A lazily retained
+CPU ONNX session uses the existing Chroma model files only if the expected
+local files are present; failed/unavailable embedding falls back to lexical
+retrieval. No embedding job or graph maintenance is triggered by recall.
+Cached vectors are checked against the exact current maintenance embedding
+text (including bounded alias and incident-claim context), and dimensions/
+finite values are validated; missing or stale entries are ignored. Up to
+three cached raw members of a canonical entity may contribute. This enables
+gradual semantic coverage as the Observer maintenance backlog clears,
+without waiting for full graph embedding. It adds one CPU session when
+semantic traversal is first used, not a new GPU-resident model. The existing
+Ettin reranking path remains dedicated to episodic candidates.
+
+Terminal logs include `[GRAPH TRAVERSAL]` with policy, hop/seed/fanout/visit
+caps, actual visited depth and result depth, candidate counts, pruning,
+cache hits/stale/fallback counts, threshold, termination reason, and elapsed
+time. Private query strings and source text are not printed. Legacy search
+fallback is logged explicitly. These initial policies need tuning from real
+retrieval quality and latency; SQL candidate output is bounded, but query
+planning/scan cost still depends on graph size. The canonical-map indexes
+are added in place when SQLite opens the graph. No chat re-migration is needed.
 
 ### Adaptive memory injection
 
@@ -337,9 +419,9 @@ pending review and scan counts. Terminal diagnostics include
 `[GRAPH MAINTENANCE]` discovery, accepted decision IDs, queue counts and
 `notProcessed`; raw private prompt/evidence is not printed by the new logs.
 The full decision audit is retained in SQLite. Stage/agent routing, main
-tool schemas, existing RAG gates, CPU Ettin and one-hop graph traversal
-are unchanged. Multi-hop extraction/traversal policy is intentionally
-deferred.
+tool schemas, existing RAG gates and CPU Ettin are unchanged. The graph
+browser and Observer retain their original single-neighborhood inspection API;
+prompt recall and explicit memory recall now use adaptive traversal.
 
 Current scaling limits: fingerprints and within-type/subject candidate
 comparisons scan the SQLite graph; the embeddings and Observer review
@@ -355,6 +437,7 @@ Run:
 python -m unittest discover -s tests -p 'test_layered_memory.py' -v
 python -m unittest discover -s tests -p 'test_chat_finalization.py' -v
 python -m unittest discover -s tests -p 'test_graph_maintenance.py' -v
+python -m unittest discover -s tests -p 'test_graph_traversal.py' -v
 ```
 
 Tests use temporary SQLite files, scripted Observer responses, CPU reranker

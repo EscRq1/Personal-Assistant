@@ -332,6 +332,12 @@ class RetrievalTests(unittest.TestCase):
         manager.rag_gate.evaluate_basic.return_value = {"use_rag": True, "route": "memory"}
         bg = Mock()
         bg.rerank.return_value = [{"index": 0, "relevance_score": 9.0}]
+        # Router tests isolate the graph retrieval implementation; real SQLite
+        # traversal and fallback behavior have their own dedicated tests.
+        traversal = patch("memory.layered_retrieval.GraphTraversal")
+        mock = traversal.start()
+        self.addCleanup(traversal.stop)
+        mock.return_value.run.side_effect = lambda: graph.search.return_value
         return manager, bg, MemoryRetrievalController(manager, bg)
 
     def test_direct_and_working_skip_heavy_recall(self):
