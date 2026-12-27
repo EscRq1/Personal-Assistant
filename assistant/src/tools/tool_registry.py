@@ -26,7 +26,9 @@ TOOLS = [
         "function": {
             "name": "web_call",
             "description": (
-                "Search the public web for current or verifiable facts. Check source quality and dates."
+                "Search the public web for current or verifiable facts. Check source quality and dates. "
+                "Prefer direct web_call if you need results now: CPU explorer research costs more inference time. "
+                "Delegate an explorer only when you have independent useful work to do now and need the findings later in this task."
             ),
             "parameters": {
                 "type": "object",
@@ -50,7 +52,9 @@ TOOLS = [
             "description": (
                 "Retrieve missing or ambiguous details from prior conversations. Use visible context and "
                 "supplied memories first. For earlier turns in this chat use search_current_chat. If "
-                "results are incomplete, narrow the request or raise the budget."
+                "results are incomplete, narrow the request or raise the budget. Prefer direct memory_call if you need results now; "
+                "explorer research costs more inference time. Delegate an explorer only when you can do independent useful work now "
+                "and need the findings later in this task."
             ),
             "parameters": {
                 "type": "object",

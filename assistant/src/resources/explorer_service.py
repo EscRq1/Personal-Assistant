@@ -1,4 +1,4 @@
-"""One CPU-only LFM3 server, shared by four independently reserved sequences.
+"""One CPU-only LFM3 server, shared by two independently reserved sequences.
 
 The server is started lazily if operator paths are configured; otherwise connect
 to an operator-managed localhost llama-server. Never use the assistant router.
@@ -13,6 +13,8 @@ import threading
 import time
 from types import SimpleNamespace
 
+
+from swarm.agent_config import EXPLORER_SLOT_COUNT
 
 HTTP_PROBE_SECONDS = 3
 POLL_SECONDS = 0.25
@@ -41,12 +43,20 @@ def server_environment(binary):
     return env
 
 
+class ExplorerGenerationLimit(ValueError):
+    pass
+
+
+class ExplorerContextLimit(ValueError):
+    pass
+
+
 class ExplorerService:
     def __init__(self):
         self.lock = threading.RLock()
         self.process = None
         self.config = None
-        self.slots = [threading.Lock() for _ in range(4)]
+        self.slots = [threading.Lock() for _ in range(EXPLORER_SLOT_COUNT)]
 
     @staticmethod
     def _url(config, path):
@@ -63,10 +73,10 @@ class ExplorerService:
     def _probe(self, config):
         rows = self._get(config, "/slots")
         if not isinstance(rows, list) or len(rows) != config.slots:
-            raise RuntimeError("Explorer server must expose exactly four slots")
+            raise RuntimeError("Explorer server must expose exactly two slots")
         if {r.get("id") for r in rows} != set(range(config.slots)) or any(
                 r.get("n_ctx") != config.context_size for r in rows):
-            raise RuntimeError("Explorer server must report 32768 context tokens per slot")
+            raise RuntimeError(f"Explorer server must report {config.context_size} context tokens per slot")
         models = self._get(config, "/v1/models")
         if not any(r.get("id") == config.model_alias for r in models.get("data", [])):
             raise RuntimeError("Explorer server does not advertise configured LFM3 alias")
@@ -115,8 +125,11 @@ class ExplorerService:
                 raise InterruptedError("Explorer startup cancelled")
             raise TimeoutError("Explorer CPU server did not become ready")
 
-    def complete(self, config, slot, messages, tools, cancel):
+    def complete(self, config, slot, messages, tools, cancel, *, max_tokens=None):
         import requests
+        if not 0 <= slot < EXPLORER_SLOT_COUNT:
+            raise ValueError("Invalid explorer CPU slot")
+        max_tokens = config.max_report_tokens if max_tokens is None else max_tokens
         self.ensure(config, cancel)
         with self.slots[slot]:
             if cancel.is_set():
@@ -133,16 +146,20 @@ class ExplorerService:
                 cancel.wait(POLL_SECONDS)
             if cancel.is_set():
                 raise InterruptedError("Explorer cancelled")
-            payload = {"model": config.model_alias, "messages": messages, "tools": tools,
-                       "tool_choice": "auto", "parallel_tool_calls": False,
+            # Keep template options identical in token counting and inference,
+            # and identical across both explorer phases for prefix reuse.
+            template_args = {"messages": messages, "tools": tools, "tool_choice": "auto",
+                             "parallel_tool_calls": False,
+                             "chat_template_kwargs": {"enable_thinking": config.enable_thinking}}
+            payload = {"model": config.model_alias, **template_args,
                        "id_slot": slot, "cache_prompt": True, "stream": False,
-                       "temperature": 0.1, "top_k": 50, "max_tokens": config.max_report_tokens}
+                       "temperature": 0.1, "top_k": 50, "max_tokens": max_tokens}
             with requests.Session() as session:
                 session.trust_env = False
                 # Count the actual rendered prompt including tool schemas.
                 # Fail closed if this engine cannot safely count its template.
                 rendered = session.post(self._url(config, "/apply-template"),
-                    json={"messages": messages, "tools": tools, "tool_choice": "auto"},
+                    json=template_args,
                     timeout=HTTP_PROBE_SECONDS, allow_redirects=False)
                 rendered.raise_for_status()
                 prompt = rendered.json()["prompt"]
@@ -150,18 +167,25 @@ class ExplorerService:
                     json={"content": prompt, "add_special": True, "parse_special": True},
                     timeout=HTTP_PROBE_SECONDS, allow_redirects=False)
                 tokens.raise_for_status()
-                if len(tokens.json()["tokens"]) + config.max_report_tokens + TEMPLATE_TOKEN_MARGIN > config.context_size:
-                    raise ValueError("Explorer prompt exceeds 32K context with output reserve")
+                if len(tokens.json()["tokens"]) + max(max_tokens, config.max_report_tokens) + TEMPLATE_TOKEN_MARGIN > config.context_size:
+                    raise ExplorerContextLimit(f"Explorer prompt exceeds {config.context_size // 1024}K context with output reserve")
                 if cancel.is_set():
                     raise InterruptedError("Explorer cancelled")
                 response = session.post(self._url(config, "/v1/chat/completions"), json=payload,
                                         timeout=(HTTP_PROBE_SECONDS, config.request_timeout), allow_redirects=False)
                 response.raise_for_status()
-                choice = response.json()["choices"][0]
+                body = response.json()
+                choice = body["choices"][0]
+                usage = body.get("usage") or {}
+                details = usage.get("completion_tokens_details") or {}
+                print(f"[EXPLORER INFERENCE] slot={slot} thinking_requested={config.enable_thinking} "
+                      f"max_tokens={max_tokens} generated={usage.get('completion_tokens', 'unknown')} "
+                      f"reasoning_tokens={details.get('reasoning_tokens', 'unknown')} "
+                      f"finish={choice.get('finish_reason', 'unknown')}", flush=True)
             if cancel.is_set():
                 raise InterruptedError("Explorer cancelled")
             if choice.get("finish_reason") == "length":
-                raise ValueError("Explorer generation limit reached; incomplete call not executed")
+                raise ExplorerGenerationLimit("Explorer generation limit reached; incomplete call not executed")
             return choice["message"]
 
     def close(self):
@@ -188,8 +212,8 @@ class ExplorerClient:
         self.spec = SimpleNamespace(slot=slot, context_size=config.context_size)
         self.service = service or explorer_service
 
-    def complete(self, messages, tools, cancel):
-        return self.service.complete(self.config, self.spec.slot, messages, tools, cancel)
+    def complete(self, messages, tools, cancel, *, max_tokens=None):
+        return self.service.complete(self.config, self.spec.slot, messages, tools, cancel, max_tokens=max_tokens)
 
     def close(self):
         # Cancellation is cooperative; never shut down a shared model on behalf

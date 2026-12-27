@@ -48,7 +48,7 @@ Paths below are relative to `assistant/src/` unless indicated.
 | `sandbox/uploads.py`: MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES, MAX_BODY_BYTES, image bounds | Backend multipart/upload limits |
 | `sandbox/package_cache.py`, `package_requests.py`, `tools.py` | Package limits, manual approval TTL, schemas |
 | `swarm/agent_config.py`: WorkerSpec, SharedModelConfig, AgentConfig, OrchestratorConfig | Agent JSON defaults and validation; prefer JSON |
-| `swarm/worker_types.py`: STANDARD_CONTEXT_SIZE, FORKED_CONTEXT_SIZE, EXPLORER_CONTEXT_SIZE | Required logical worker context sizes (64K/128K/32K) |
+| `swarm/worker_types.py`: STANDARD_CONTEXT_SIZE, FORKED_CONTEXT_SIZE, EXPLORER_CONTEXT_SIZE | Required logical worker context sizes (64K/128K/64K) |
 | `swarm/agent_protocol.py`: TASK_SCHEMA, CHECK_SCHEMA, FINISH_SCHEMA, FILE_CHECK_SCRIPT, text/check caps | Assignment/check/result validation and model schemas |
 | `swarm/agent_orchestrator.py`, `agent_workspace.py`, `live_swarm.py`, `agent_runtime.py` | Result previews, journal truncation, progress, recovery, dispatch and inspection |
 | `swarm/worker_chat.py`: brief/message limits, page size | Peer messages and shared briefings |
@@ -97,13 +97,16 @@ Persist options with `./setup.sh --configure-only`. The launcher uses CLI > envi
 | `--explorer-model GGUF` | model_path | empty / external |
 | `--explorer-model-alias NAME` | model_alias | LFM3-1.7B |
 | `--explorer-port PORT` | port | 8099 |
-| `--explorer-slots 4` | slots | 4 (fixed) |
-| `--explorer-context-size 32768` | context_size | 32768 (fixed) |
+| `--explorer-slots 2` | slots | 2 (fixed) |
+| `--explorer-context-size 65536` | context_size | 65536 (fixed) |
 | `--explorer-threads N` | threads | 8 |
 | `--explorer-threads-batch N` | threads_batch | 12 |
+| `--explorer-enable-thinking true\|false` | enable_thinking | false (template request, model dependent) |
 | `--explorer-max-iterations N` | max_iterations | 12 |
 | `--explorer-max-tool-calls N` | max_tool_calls | 8 |
-| `--explorer-max-report-tokens N` | max_report_tokens | 2048 |
+| `--explorer-max-retrieval-tokens N` | max_retrieval_tokens | 1024 |
+| `--explorer-max-report-attempts N` | max_report_attempts | 3 (1–5) |
+| `--explorer-max-report-tokens N` | max_report_tokens | 4096 |
 | `--explorer-request-timeout SECONDS` | request_timeout | 120 |
 | `--explorer-startup-timeout SECONDS` | startup_timeout | 90 |
 | `--explorer-speculation off\|dflash2` | speculation | off |

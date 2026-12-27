@@ -14,13 +14,14 @@ from swarm.agent_config import AgentConfig, ExplorerConfig, WorkerSpec
 from swarm.agent_protocol import assignment
 from swarm.agent_orchestrator import WorkerPool
 from swarm.agent_runtime import ProgressReporter
-from swarm.explorer_runtime import run_explorer, validate_report, retrieve
-from resources.explorer_service import ExplorerService, server_command
+from swarm.explorer_runtime import (run_explorer, validate_report, retrieve, index_evidence,
+                                  evidence_record, ReportValidationError, MAX_PASSAGE_CHARS)
+from resources.explorer_service import ExplorerService, ExplorerGenerationLimit, server_command
 
 QUOTE = "The installed version is 1.7B."
 SOURCE = {"kind": "web", "url": "https://example.org", "text": QUOTE}
 REPORT = {"status": "completed", "summary": "Version verified.",
-          "facts": [{"question_id": "q1", "finding": "Version 1.7B", "evidence_id": "e1", "quote": QUOTE}],
+          "facts": [{"question_id": "q1", "finding": "Version 1.7B", "evidence_id": "e1", "passage_id": "e1:p1"}],
           "unanswered": {}}
 
 
@@ -31,26 +32,106 @@ def call(name, args):
 class ExplorerTests(unittest.TestCase):
     def test_config_cpu_command(self):
         cfg = AgentConfig.load()
-        self.assertEqual((cfg.explorers.slots, cfg.explorers.context_size, cfg.shared_model.slots), (4, 32768, 9))
+        self.assertEqual((cfg.explorers.slots, cfg.explorers.context_size, cfg.shared_model.slots), (2, 65536, 9))
         command = server_command(cfg.explorers, "llama-server", "lfm.gguf")
         self.assertEqual(command[command.index("-c") + 1], "131072")
-        self.assertEqual(command[command.index("-np") + 1], "4")
+        self.assertEqual(command[command.index("-np") + 1], "2")
         self.assertEqual(command[command.index("-ngl") + 1], "0")
-        for invalid in ({"slots": 5}, {"context_size": 131072}, {"port": -1}):
+        for invalid in ({"slots": 5}, {"context_size": 32768}, {"context_size": 131072}, {"port": -1}):
             with self.assertRaises(ValueError):
                 ExplorerConfig.load(invalid)
 
-    def test_acceptance_rejects_fake_quote_and_missing_questions(self):
-        self.assertEqual(validate_report(REPORT, {"q1": "Version?"}, {"e1": SOURCE})["verification_status"], "passed")
-        for bad in (dict(REPORT, facts=[dict(REPORT["facts"][0], quote="Fabricated evidence")]),
+    def test_acceptance_rejects_fake_passages_and_missing_questions(self):
+        self.assertEqual(validate_report(REPORT, {"q1": "Version?"}, {"e1": index_evidence("e1", SOURCE)})["verification_status"], "passed")
+        for bad in (dict(REPORT, facts=[dict(REPORT["facts"][0], passage_id="e2:p1")]),
+                    dict(REPORT, facts=[dict(REPORT["facts"][0], quote="Fabricated evidence")]),
                     dict(REPORT, facts=[dict(REPORT["facts"][0], evidence_id="fake")]),
                     dict(REPORT, facts=[])):
             with self.assertRaises(ValueError):
-                validate_report(bad, {"q1": "Version?"}, {"e1": SOURCE})
+                validate_report(bad, {"q1": "Version?"}, {"e1": index_evidence("e1", SOURCE)})
         with self.assertRaises(ValueError):
-            validate_report(REPORT, {"q1": "Version?", "q2": "Other?"}, {"e1": SOURCE})
+            validate_report(REPORT, {"q1": "Version?", "q2": "Other?"}, {"e1": index_evidence("e1", SOURCE)})
         partial = dict(REPORT, status="partial", unanswered={"q2": "No result"})
-        self.assertEqual(validate_report(partial, {"q1": "Version?", "q2": "Other?"}, {"e1": SOURCE})["status"], "partial")
+        self.assertEqual(validate_report(partial, {"q1": "Version?", "q2": "Other?"}, {"e1": index_evidence("e1", SOURCE)})["status"], "partial")
+
+    def test_passage_ids_exact_offsets_and_compaction(self):
+        original = "Alpha " * 180 + "\nUnicode evidence: café. " + "Z" * 730
+        source = index_evidence("e7", {**SOURCE, "text": original})
+        shown = evidence_record("e7", source)
+        self.assertNotIn("text", shown)
+        self.assertGreater(len(shown["passages"]), 2)
+        self.assertEqual("".join(p["text"] for p in shown["passages"]), original)
+        for passage, span in zip(shown["passages"], source["passages"]):
+            self.assertEqual(passage["id"], span["id"])
+            self.assertEqual(passage["text"], original[span["start"]:span["end"]])
+            self.assertLessEqual(len(passage["text"]), MAX_PASSAGE_CHARS)
+        compact = evidence_record("e7", source, max_chars=600)
+        self.assertEqual(compact["passages"], shown["passages"][:len(compact["passages"])])
+        chosen = shown["passages"][-1]
+        report = dict(REPORT, facts=[dict(REPORT["facts"][0], evidence_id="e7", passage_id=chosen["id"])])
+        resolved = validate_report(report, {"q1": "Version?"}, {"e7": source})
+        self.assertEqual(resolved["facts"][0]["quote"], chosen["text"])
+
+    def test_invalid_passage_preserves_valid_findings_and_exposes_specific_error(self):
+        questions = {"q1": "Version?", "q2": "Backend?"}
+        evidence = {"e1": index_evidence("e1", SOURCE),
+                    "e2": index_evidence("e2", {**SOURCE, "text": "CUDA is a supported backend."})}
+        second = {"question_id": "q2", "finding": "CUDA supported", "evidence_id": "e2", "passage_id": "e1:p1"}
+        first = dict(REPORT, facts=[REPORT["facts"][0], second])
+        with self.assertRaises(ReportValidationError) as rejected:
+            validate_report(first, questions, evidence)
+        error = rejected.exception
+        self.assertEqual(error.errors[0]["index"], 1)
+        self.assertEqual(error.errors[0]["question_id"], "q2")
+        self.assertIn("e2:p1", error.errors[0]["reason"])
+        self.assertEqual(len(error.retained), 1)
+        fixed = dict(REPORT, facts=[dict(second, passage_id="e2:p1")])
+        accepted = validate_report(fixed, questions, evidence, error.retained)
+        self.assertEqual(accepted["status"], "completed")
+        self.assertEqual([f["quote"] for f in accepted["facts"]], [QUOTE, "CUDA is a supported backend."])
+        # An accidental resend of the retained row is safe and remains bounded.
+        accepted = validate_report(dict(fixed, facts=[REPORT["facts"][0], *fixed["facts"]]),
+                                   questions, evidence, error.retained)
+        self.assertEqual(len(accepted["facts"]), 2)
+
+    def test_runtime_partial_repair_and_exhaustion(self):
+        cfg = ExplorerConfig(max_tool_calls=1)
+        ctx = SimpleNamespace(cancel_event=threading.Event(), web_access=True, memory_access=False)
+        task = assignment({"task": "Find version and backend", "iterations": 4,
+                           "research_questions": ["Version?", "Backend?"]}, 12, 4)
+        second = {"question_id": "q2", "finding": "CUDA supported", "evidence_id": "e2", "passage_id": "wrong"}
+        first = dict(REPORT, facts=[REPORT["facts"][0], second])
+        fixed = dict(REPORT, facts=[dict(second, passage_id="e2:p1")])
+        rows = [SOURCE, {**SOURCE, "text": "CUDA is a supported backend."}]
+        for recover in (True, False):
+            client = Mock()
+            snapshots = []
+            responses = iter([call("web_call", {"request": "version and backend"}), call("finish_exploration", first)] +
+                             ([call("finish_exploration", fixed)] if recover else
+                              [call("finish_exploration", dict(REPORT, facts=[second]))]*2))
+            def complete(messages, tools, cancel, **kwargs):
+                snapshots.append(json.loads(json.dumps(messages)))
+                return next(responses)
+            client.complete.side_effect = complete
+            with tempfile.TemporaryDirectory() as directory, patch("swarm.explorer_runtime.retrieve", return_value=rows) as lookup:
+                result = run_explorer(Mock(), ctx, ctx.cancel_event, "agent1", task, Path(directory),
+                                      client, ProgressReporter(ctx, "batch"), cfg)
+                lookup.assert_called_once()
+                self.assertEqual(result["budget"]["tool_calls_used"], 1)
+                self.assertEqual(result["budget"]["report_attempts_used"], 2 if recover else 3)
+                self.assertEqual(result["report_history"][0]["retained_count"], 1)
+                self.assertEqual(result["facts"][0]["quote"], QUOTE)
+                self.assertEqual(len(result["facts"]), 2 if recover else 1)
+                self.assertEqual(result["status"], "completed" if recover else "partial")
+                if not recover:
+                    self.assertIn("q2", result["unanswered"])
+                    self.assertNotIn("q1", result["unanswered"])
+                    self.assertEqual(result["verification_status"], "partial")
+                    self.assertIn("validation incomplete", result["result"])
+                reply = next(json.loads(m["content"]) for m in snapshots[2] if m["role"] == "tool" and "retained_findings" in m["content"])
+                self.assertEqual(reply["retained_findings"], REPORT["facts"])
+                self.assertEqual(reply["uncovered_questions"], ["q2"])
+                self.assertEqual(reply["rejected"][0]["index"], 1)
 
     def test_runtime_last_call_and_acceptance_repair(self):
         cfg = ExplorerConfig(max_tool_calls=1, max_iterations=4)
@@ -65,12 +146,148 @@ class ExplorerTests(unittest.TestCase):
             result = run_explorer(Mock(), ctx, ctx.cancel_event, "agent1", task, Path(directory), client, progress, cfg)
             self.assertEqual(result["status"], "completed", result)
             self.assertEqual(result["budget"]["tool_calls_used"], 1)
-            self.assertEqual(json.loads((Path(directory)/"evidence.json").read_text())["e1"], SOURCE)
+            self.assertEqual(json.loads((Path(directory)/"evidence.json").read_text())["e1"], index_evidence("e1", SOURCE))
+            self.assertEqual(result["facts"][0]["quote"], QUOTE)
             self.assertTrue((Path(directory)/"acceptance.json").exists())
             lookup.assert_called_once()
         for args in client.complete.call_args_list:
             self.assertEqual({t["function"]["name"] for t in args.args[1]},
-                             {"web_call", "memory_call", "finish_exploration"})
+                             {"web_call", "memory_call", "begin_report", "finish_exploration"})
+
+    def test_eight_retrieval_calls_and_separate_report_reserve(self):
+        cfg = ExplorerConfig()
+        ctx = SimpleNamespace(cancel_event=threading.Event(), web_access=True, memory_access=False)
+        task = assignment({"task": "Find version", "iterations": 4, "research_questions": ["Version?"]}, 12, 4)
+        client = Mock()
+        client.complete.side_effect = [call("web_call", {"request": f"query {i}"}) for i in range(8)] + [
+            call("web_call", {"request": "ninth"}),
+            call("finish_exploration", dict(REPORT, facts=[dict(REPORT["facts"][0], evidence_id="fake")])),
+            call("finish_exploration", REPORT)]
+        progress = ProgressReporter(ctx, "batch")
+        with tempfile.TemporaryDirectory() as directory, patch("swarm.explorer_runtime.retrieve", return_value=[SOURCE]) as lookup:
+            result = run_explorer(Mock(), ctx, ctx.cancel_event, "agent1", task, Path(directory), client, progress, cfg)
+            self.assertEqual(result["status"], "completed", result)
+            self.assertEqual(lookup.call_count, 8)
+            self.assertEqual(result["budget"]["tool_calls_used"], 8)
+            self.assertEqual(result["budget"]["report_attempts_used"], 3)
+            self.assertEqual(result["budget"]["retrieval_rounds_used"], 8)
+            self.assertIn("stage_gate", result["report_history"][0]["reason"])
+            self.assertEqual([r["accepted"] for r in result["report_history"]], [False, False, True])
+            self.assertEqual(progress.snapshot("agent1")["budget"], result["budget"])
+            self.assertEqual([c.kwargs["max_tokens"] for c in client.complete.call_args_list],
+                             [1024]*8 + [4096]*3)
+            self.assertTrue(all(c.args[1] is client.complete.call_args_list[0].args[1]
+                                for c in client.complete.call_args_list))
+
+    def test_explicit_reporting_transition_does_not_spend_tool_or_report_quota(self):
+        cfg = ExplorerConfig()
+        ctx = SimpleNamespace(cancel_event=threading.Event(), web_access=True, memory_access=False)
+        task = assignment({"task": "Find version", "iterations": 4, "research_questions": ["Version?"]}, 12, 4)
+        client = Mock()
+        transcript = []
+        responses = iter([call("web_call", {"request": "version"}),
+                          call("begin_report", {"unexpected": True}),
+                          call("begin_report", {}),
+                          call("begin_report", {}),
+                          call("finish_exploration", REPORT)])
+        def complete(messages, tools, cancel, **kwargs):
+            transcript.append(json.loads(json.dumps(messages)))
+            return next(responses)
+        client.complete.side_effect = complete
+        with tempfile.TemporaryDirectory() as directory, patch("swarm.explorer_runtime.retrieve", return_value=[SOURCE]) as lookup:
+            result = run_explorer(Mock(), ctx, ctx.cancel_event, "agent1", task, Path(directory), client,
+                                  ProgressReporter(ctx, "batch"), cfg)
+            self.assertEqual(result["status"], "completed", result)
+            lookup.assert_called_once()
+            self.assertEqual(result["budget"]["tool_calls_used"], 1)
+            self.assertEqual(result["budget"]["retrieval_rounds_used"], 3)
+            self.assertEqual(result["budget"]["report_attempts_used"], 2)
+            self.assertEqual(result["budget"]["close_reason"], "model requested reporting")
+            self.assertIn("stage_gate", result["report_history"][0]["reason"])
+            self.assertEqual([c.kwargs["max_tokens"] for c in client.complete.call_args_list],
+                             [1024, 1024, 1024, 4096, 4096])
+            self.assertEqual(transcript[3][-2]["role"], "tool")
+            self.assertEqual(transcript[3][-1]["role"], "user")
+            transition = json.loads(transcript[3][-2]["content"])
+            self.assertEqual(transition["budget"]["report_attempts_used"], 0)
+            self.assertEqual(transition["budget"]["tool_calls_used"], 1)
+            self.assertTrue(transition["reporting"])
+            self.assertTrue(all(c.args[1] is client.complete.call_args_list[0].args[1]
+                                for c in client.complete.call_args_list))
+
+    def test_first_truncation_with_evidence_enters_report_immediately(self):
+        cfg = ExplorerConfig()
+        ctx = SimpleNamespace(cancel_event=threading.Event(), web_access=True, memory_access=False)
+        task = assignment({"task": "Find version", "iterations": 4, "research_questions": ["Version?"]}, 12, 4)
+        client = Mock()
+        client.complete.side_effect = [call("web_call", {"request": "version"}),
+                                       ExplorerGenerationLimit("truncated"), call("finish_exploration", REPORT)]
+        with tempfile.TemporaryDirectory() as directory, patch("swarm.explorer_runtime.retrieve", return_value=[SOURCE]) as lookup:
+            result = run_explorer(Mock(), ctx, ctx.cancel_event, "agent1", task, Path(directory), client,
+                                  ProgressReporter(ctx, "batch"), cfg)
+            self.assertEqual(result["status"], "completed", result)
+            lookup.assert_called_once()
+            self.assertEqual(result["budget"]["close_reason"], "generation limit with evidence")
+            self.assertEqual(result["retrieval_generation_limits"], 1)
+            self.assertEqual(result["budget"]["report_attempts_used"], 1)
+            self.assertEqual([c.kwargs["max_tokens"] for c in client.complete.call_args_list], [1024, 1024, 4096])
+
+    def test_no_evidence_truncation_allows_one_repair_then_reports(self):
+        cfg = ExplorerConfig()
+        ctx = SimpleNamespace(cancel_event=threading.Event(), web_access=True, memory_access=False)
+        task = assignment({"task": "Find version", "iterations": 4, "research_questions": ["Version?"]}, 12, 4)
+        client = Mock()
+        partial = {"status": "blocked", "summary": "No evidence.", "facts": [],
+                   "unanswered": {"q1": "No successfully executed retrieval"}}
+        client.complete.side_effect = [ExplorerGenerationLimit("truncated"), ExplorerGenerationLimit("truncated"),
+                                       call("finish_exploration", partial)]
+        with tempfile.TemporaryDirectory() as directory, patch("swarm.explorer_runtime.retrieve") as lookup:
+            result = run_explorer(Mock(), ctx, ctx.cancel_event, "agent1", task, Path(directory), client,
+                                  ProgressReporter(ctx, "batch"), cfg)
+            lookup.assert_not_called()
+            self.assertEqual(result["status"], "blocked")
+            self.assertEqual(result["budget"]["close_reason"], "repeated generation limits without evidence")
+            self.assertEqual(result["budget"]["tool_calls_used"], 0)
+            self.assertEqual(result["budget"]["report_attempts_used"], 1)
+            self.assertEqual([c.kwargs["max_tokens"] for c in client.complete.call_args_list], [1024, 1024, 4096])
+
+    def test_report_truncation_and_bounded_failure(self):
+        cfg = ExplorerConfig(max_tool_calls=1)
+        ctx = SimpleNamespace(cancel_event=threading.Event(), web_access=True, memory_access=False)
+        task = assignment({"task": "Find version", "iterations": 2, "research_questions": ["Version?"]}, 12, 4)
+        for last, status in ((call("finish_exploration", REPORT), "completed"),
+                             (call("memory_call", {"request": "blocked"}), "partial")):
+            client = Mock()
+            client.complete.side_effect = [call("web_call", {"request": "version"}),
+                                           ExplorerGenerationLimit("truncated"), {"content": "plain text"}, last]
+            with tempfile.TemporaryDirectory() as directory, patch("swarm.explorer_runtime.retrieve", return_value=[SOURCE]) as lookup:
+                result = run_explorer(Mock(), ctx, ctx.cancel_event, "agent1", task,
+                                      Path(directory), client, ProgressReporter(ctx, "batch"), cfg)
+                self.assertEqual(result["status"], status, result)
+                self.assertEqual(result["budget"]["report_attempts_used"], 3)
+                self.assertEqual(client.complete.call_count, 4)
+                lookup.assert_called_once()
+                if status == "partial":
+                    self.assertEqual(result["verification_status"], "not_verified")
+                    self.assertEqual(result["result"], "")
+
+    def test_convergence_closes_retrieval_but_preserves_report(self):
+        cfg = ExplorerConfig()
+        ctx = SimpleNamespace(cancel_event=threading.Event(), web_access=True, memory_access=False)
+        task = assignment({"task": "Find version", "iterations": 4, "research_questions": ["Version?"]}, 12, 4)
+        client = Mock()
+        partial = {"status": "partial", "summary": "No sources retrieved.", "facts": [],
+                   "unanswered": {"q1": "Lookup failed"}}
+        client.complete.side_effect = [call("web_call", {"request": str(i)}) for i in range(3)] + [
+            call("finish_exploration", partial)]
+        with tempfile.TemporaryDirectory() as directory, patch("swarm.explorer_runtime.retrieve", side_effect=ValueError("failure")) as lookup:
+            result = run_explorer(Mock(), ctx, ctx.cancel_event, "agent1", task,
+                                  Path(directory), client, ProgressReporter(ctx, "batch"), cfg)
+            self.assertEqual(result["budget"]["tool_calls_used"], 3)
+            self.assertEqual(result["budget"]["report_attempts_used"], 1)
+            self.assertEqual(result["budget"]["close_reason"], "consecutive unsuccessful actions")
+            self.assertEqual(result["result"], partial["summary"])
+            self.assertEqual(lookup.call_count, 3)
 
     def test_permission_denial_before_retrieval(self):
         ctx = SimpleNamespace(cancel_event=threading.Event(), web_access=False, memory_access=False)
@@ -82,14 +299,14 @@ class ExplorerTests(unittest.TestCase):
     def test_cpu_slot_probe_rejects_wrong_capacity(self):
         service = ExplorerService()
         cfg = ExplorerConfig()
-        rows = [{"id": i, "n_ctx": 32768, "is_processing": False} for i in range(4)]
+        rows = [{"id": i, "n_ctx": 65536, "is_processing": False} for i in range(2)]
         service._get = Mock(side_effect=[rows, {"data": [{"id": cfg.model_alias}]}])
         self.assertEqual(service._probe(cfg), rows)
-        service._get = Mock(return_value=[dict(r, n_ctx=8192) for r in rows])
-        with self.assertRaisesRegex(RuntimeError, "32768"):
+        service._get = Mock(return_value=[dict(r, n_ctx=32768) for r in rows])
+        with self.assertRaisesRegex(RuntimeError, "65536"):
             service._probe(cfg)
 
-    def test_four_concurrent_explorers_no_gpu_lease_or_snapshots(self):
+    def test_two_concurrent_explorers_no_gpu_lease_or_snapshots(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -109,24 +326,24 @@ class ExplorerTests(unittest.TestCase):
         pool._gpu_stack = Mock()
         pool._capture_candidate = Mock()
         pool.progress = ProgressReporter(pool.ctx, "batch")
-        pool.explorer_pool = ThreadPoolExecutor(4)
+        pool.explorer_pool = ThreadPoolExecutor(2)
         self.addCleanup(pool.explorer_pool.shutdown)
         gate = threading.Event()
         self.addCleanup(gate.set)
-        entered = threading.Barrier(5)
-        def complete(messages, tools, cancel):
+        entered = threading.Barrier(3)
+        def complete(messages, tools, cancel, **kwargs):
             if not any(m["role"] == "tool" for m in messages):
                 entered.wait(timeout=5)
                 gate.wait(5)
                 return call("web_call", {"request": "version"})
             return call("finish_exploration", REPORT)
         pool.slots = {f"explorer{i+1}": {"worker_type": "explorer", "task_id": None,
-            "client": SimpleNamespace(spec=SimpleNamespace(slot=i, context_size=32768), complete=complete)}
-            for i in range(4)}
+            "client": SimpleNamespace(spec=SimpleNamespace(slot=i, context_size=65536), complete=complete)}
+            for i in range(2)}
         job = {"task": "Find version", "iterations": 2, "research_questions": ["Version?"]}
         with patch("swarm.explorer_runtime.retrieve", return_value=[SOURCE]):
-            outcome = pool._dispatch_many({"worker_type": "explorer", "assignments": [job]*4})
-            self.assertEqual(len(outcome["accepted"]), 4)
+            outcome = pool._dispatch_many({"worker_type": "explorer", "assignments": [job]*2})
+            self.assertEqual(len(outcome["accepted"]), 2)
             entered.wait(timeout=5)
             with self.assertRaises(ValueError):
                 pool._dispatch({"worker_type": "explorer", "assignment": job})
@@ -143,8 +360,8 @@ class ExplorerTests(unittest.TestCase):
             pool.resources.shared_agent_batch.assert_not_called()
             with self.assertRaisesRegex(ValueError, "no workspace changes"):
                 pool._collect({"task_id": "agent1", "action": "integrate"})
-            result = pool._collect_many({"task_ids": ["agent1","agent2","agent3","agent4"], "action": "reference", "reason": "Research"})
-            self.assertEqual(len(result["results"]), 4)
+            result = pool._collect_many({"task_ids": ["agent1","agent2"], "action": "reference", "reason": "Research"})
+            self.assertEqual(len(result["results"]), 2)
             for entry in result["results"]:
                 self.assertEqual(entry["report"]["facts"][0]["source"]["url"], SOURCE["url"])
             self.assertTrue(all(s["task_id"] is None for s in pool.slots.values()))
@@ -167,7 +384,7 @@ class ExplorerTests(unittest.TestCase):
         pool.cancel = pool.ctx.cancel_event
         pool.tasks, pool.task_sequence = {}, 0
         pool.slots = {"explorer1": {"worker_type": "explorer", "task_id": None,
-            "client": SimpleNamespace(spec=SimpleNamespace(slot=0, context_size=32768))}}
+            "client": SimpleNamespace(spec=SimpleNamespace(slot=0, context_size=65536))}}
         sessions = Mock()
         @contextmanager
         def gpu_lease():
@@ -209,7 +426,7 @@ class ExplorerTests(unittest.TestCase):
         service = ExplorerService()
         cfg = ExplorerConfig()
         service.ensure = Mock()
-        service._probe = Mock(return_value=[{"id": i, "is_processing": False} for i in range(4)])
+        service._probe = Mock(return_value=[{"id": i, "is_processing": False} for i in range(2)])
         messages = [{"role": "user", "content": "Research"}]
         tools = []
         session = Mock()
@@ -220,13 +437,25 @@ class ExplorerTests(unittest.TestCase):
         session.post.side_effect = [rendered, tokenized, completion]
         with patch("requests.Session") as factory:
             factory.return_value.__enter__.return_value = session
-            result = service.complete(cfg, 2, messages, tools, threading.Event())
+            result = service.complete(cfg, 1, messages, tools, threading.Event())
             self.assertEqual(result["content"], "ok")
-            self.assertEqual(session.post.call_args.kwargs["json"]["id_slot"], 2)
-            tokenized.json.return_value = {"tokens": [0]*32768}
+            self.assertEqual(session.post.call_args.kwargs["json"]["id_slot"], 1)
+            self.assertEqual(session.post.call_args_list[0].kwargs["json"]["chat_template_kwargs"], {"enable_thinking": False})
+            self.assertEqual(session.post.call_args.kwargs["json"]["chat_template_kwargs"], {"enable_thinking": False})
+            session.post.side_effect = [rendered, tokenized, completion]
+            service.complete(ExplorerConfig(enable_thinking=True), 1, messages, tools, threading.Event())
+            self.assertEqual(session.post.call_args_list[-3].kwargs["json"]["chat_template_kwargs"], {"enable_thinking": True})
+            self.assertEqual(session.post.call_args.kwargs["json"]["chat_template_kwargs"], {"enable_thinking": True})
+            tokenized.json.return_value = {"tokens": [0]*40000}
+            session.post.side_effect = [rendered, tokenized, completion]
+            self.assertEqual(service.complete(cfg, 1, messages, tools, threading.Event())["content"], "ok")
+            tokenized.json.return_value = {"tokens": [0]*(65536 - cfg.max_report_tokens - 32)}
+            session.post.side_effect = [rendered, tokenized, completion]
+            self.assertEqual(service.complete(cfg, 1, messages, tools, threading.Event())["content"], "ok")
+            tokenized.json.return_value = {"tokens": [0]*(65536 - cfg.max_report_tokens - 31)}
             session.post.side_effect = [rendered, tokenized]
-            with self.assertRaisesRegex(ValueError, "exceeds 32K"):
-                service.complete(cfg, 2, messages, tools, threading.Event())
+            with self.assertRaisesRegex(ValueError, "exceeds 64K"):
+                service.complete(cfg, 1, messages, tools, threading.Event())
 
     def test_memory_does_not_trigger_gpu_drain(self):
         source = (Path(__file__).resolve().parents[1] / "assistant/src/assistant.py").read_text()

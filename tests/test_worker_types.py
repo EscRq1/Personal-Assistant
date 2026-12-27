@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "assistant/src"))
 from swarm.agent_config import AgentConfig, WorkerSpec
 from swarm.agent_orchestrator import WorkerPool, worker_control_tools
 from swarm.agent_protocol import assignment
-from swarm.worker_types import (FORKED, STANDARD, context_size_for, normalize_worker_type,
+from swarm.worker_types import (EXPLORER, FORKED, STANDARD, context_size_for, normalize_worker_type,
                           slot_context_size, validate_parent_messages)
 
 
@@ -28,6 +28,7 @@ class WorkerTypeTests(unittest.TestCase):
         self.assertIn("worker_type", batch["properties"])
         self.assertEqual(normalize_worker_type(None), STANDARD)
         self.assertEqual(context_size_for(STANDARD), 65536)
+        self.assertEqual(context_size_for(EXPLORER), 65536)
         self.assertEqual(context_size_for(FORKED), 131072)
         with self.assertRaises(ValueError):
             normalize_worker_type("fork")

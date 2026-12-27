@@ -58,6 +58,24 @@ class PromptContracts(unittest.TestCase):
             self.assertNotIn("summary", worker[name]["parameters"]["properties"])
             self.assertIn("summary", index(TOOLS)[name]["parameters"]["required"])
 
+    def test_explorers_are_for_overlapped_not_immediate_retrieval(self):
+        direct = index(TOOLS)
+        for name in ("web_call", "memory_call"):
+            description = direct[name]["description"]
+            self.assertIn("need results now", description)
+            self.assertIn("independent useful work", description)
+            self.assertIn("later in this task", description)
+        swarm = index(live_tools())
+        for name in ("delegate_worker", "delegate_workers"):
+            description = swarm[name]["description"]
+            self.assertIn("more expensive than direct web_call or memory_call", description)
+            self.assertIn("independent useful work", description)
+            self.assertIn("rather than immediately waiting", description)
+            self.assertIn("results are needed now",
+                          swarm[name]["parameters"]["properties"]["worker_type"]["description"])
+        self.assertIn("need facts immediately", prompts._MAIN_SUFFIX)
+        self.assertIn("need the findings later", prompts._MAIN_SUFFIX)
+
     def test_access_choices(self):
         for flags in itertools.product([False, True], repeat=3):
             ctx = SimpleNamespace(cancel_event=threading.Event(), extended_rag=True)

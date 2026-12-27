@@ -41,7 +41,9 @@ class ExplorerSetupTests(unittest.TestCase):
     def test_setup_persistence_and_precedence(self):
         result = self.run_script("setup.sh", "--configure-only", "--explorer-server", self.server,
                                  "--explorer-model", self.model, "--explorer-threads", 11,
-                                 "--explorer-max-tool-calls", 6, "--explorer-request-timeout", 180)
+                                 "--explorer-max-tool-calls", 6, "--explorer-request-timeout", 180,
+                                 "--explorer-slots", 2, "--explorer-context-size", 65536, "--explorer-enable-thinking", "true", "--explorer-max-report-attempts", 2,
+                                 "--explorer-max-retrieval-tokens", 768, "--explorer-max-report-tokens", 3072)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("ASSISTANT_EXPLORER_MODEL=" + str(self.model), self.saved.read_text())
         self.assertFalse((self.root / "xdg/personal-assistant/llama.paths").exists())
@@ -56,6 +58,13 @@ class ExplorerSetupTests(unittest.TestCase):
         self.assertEqual(resolved(result)["threads"], 11)
         self.assertEqual(resolved(result)["threads_batch"], 16)
         self.assertEqual(resolved(result)["max_tool_calls"], 6)
+        self.assertEqual(resolved(result)["slots"], 2)
+        self.assertEqual(resolved(result)["context_size"], 65536)
+        self.assertIs(resolved(result)["enable_thinking"], True)
+        self.assertIs(resolved(self.run_script("start.sh", *flags, "--explorer-enable-thinking", "false"))["enable_thinking"], False)
+        self.assertEqual(resolved(result)["max_report_attempts"], 2)
+        self.assertEqual(resolved(result)["max_retrieval_tokens"], 768)
+        self.assertEqual(resolved(result)["max_report_tokens"], 3072)
         env = dict(self.env, ASSISTANT_EXPLORER_THREADS="13")
         self.assertEqual(resolved(self.run_script("start.sh", *flags, env=env))["threads"], 13)
         self.assertEqual(resolved(self.run_script("start.sh", *flags, "--explorer-threads", 5,
@@ -67,7 +76,8 @@ class ExplorerSetupTests(unittest.TestCase):
                                  "--explorer-model", self.model)
         self.assertEqual(result.returncode, 0, result.stderr)
         original = self.saved.read_bytes()
-        for args in (("--explorer-slots", 5), ("--explorer-context-size", 8192),
+        for args in (("--explorer-enable-thinking", "invalid"), ("--explorer-slots", 4), ("--explorer-slots", 5),
+                     ("--explorer-max-report-attempts", 0), ("--explorer-max-report-attempts", 6), ("--explorer-context-size", 8192),
                      ("--explorer-port", 8080), ("--explorer-max-iterations", 1),
                      ("--explorer-model", self.root / "missing.gguf"),
                      ("--explorer-speculation", "dflash2")):

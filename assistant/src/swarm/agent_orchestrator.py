@@ -14,7 +14,7 @@ import uuid
 from contextlib import ExitStack
 from concurrent.futures import ThreadPoolExecutor, wait
 from copy import deepcopy
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from collections import deque
 from statistics import median
 
@@ -28,7 +28,7 @@ from swarm.swarm_telemetry import SwarmTelemetry
 from swarm.agent_workspace import checkpoint, copy_snapshot, manifest, merge_snapshot
 from sandbox.session import SessionState
 from resources.explorer_service import ExplorerClient
-from swarm.explorer_runtime import run_explorer
+from swarm.explorer_runtime import explorer_budget, run_explorer
 from common.user_approvals import has_tool_access
 
 # Module policy and limits (preserve defaults unless intentionally tuning).
@@ -36,6 +36,11 @@ MAX_CONTROL_REASON_CHARS = 2000
 MAX_SHARED_CONTEXT_CHARS = 6000
 MAX_INSPECT_BYTES = 12000
 MAX_REVIEW_REASON_CHARS = 4000
+EXPLORER_DELEGATION_GUIDANCE = (
+    "Explorer research is more expensive than direct web_call or memory_call because it adds CPU inference and reporting. "
+    "Use direct retrieval when results are needed now. Delegate explorers only when you have independent useful work "
+    "to do now and need their findings later in this task; continue that work rather than immediately waiting."
+)
 
 log = logging.getLogger(__name__)
 
@@ -51,19 +56,19 @@ def worker_control_tools(config):
     worker_id = {"type": "string", "description": "Idle slot such as worker1. Omit for automatic placement."}
     source_task = {"type": "string", "description": "Finished task in this swarm, e.g. agent1. Excludes resume_from."}
     worker_type = {"type": "string", "enum": list(WORKER_TYPES), "default": STANDARD,
-                   "description": "standard: 64k GPU slot; forked: 128k GPU slot with main transcript; explorer: separate 32k CPU research slot, web/memory only, no files."}
+                   "description": ("standard: 64k GPU slot; forked: 128k GPU slot with main transcript; explorer: separate 64k CPU research slot, web/memory only, no files. Explorer budgets are backend allocated; assignment iterations are ignored. " + EXPLORER_DELEGATION_GUIDANCE)}
     batch_item = deepcopy(task)
     batch_item["properties"].update(worker_id=worker_id, source_task=source_task, worker_type=worker_type)
     return [
         deepcopy(CHAT_TOOL),
         function("delegate_workers", "Start independent tasks together. After partial launch retry only the "
-                                     "assignments listed in unstarted_indices (zero-based).", {
+                                     "assignments listed in unstarted_indices (zero-based). " + EXPLORER_DELEGATION_GUIDANCE, {
                      "shared_context": BRIEF, "worker_type": worker_type,
                      "assignments": {"type": "array", "items": batch_item, "minItems": 1,
                                      "maxItems": max(1, min(config.max_agents, len(config.workers)) + (config.explorers.slots if config.explorers.enabled else 0))}},
                  ("assignments",)),
         function("delegate_worker", "Start one task from the current candidate or a saved snapshot. "
-                                    "Returns immediately. For explorer use research_questions, no file/command checks or resume_from.", {
+                                    "Returns immediately. For explorer use research_questions, no file/command checks or resume_from. " + EXPLORER_DELEGATION_GUIDANCE, {
                      "worker_id": worker_id, "shared_context": BRIEF,
                      "assignment": task, "source_task": source_task, "worker_type": worker_type},
                  ("assignment",)),
@@ -722,8 +727,8 @@ class WorkerPool(WorkerRuntime):
             if worker_type == EXPLORER:
                 if source is not None or task.resume_from or task.preflight or task.acceptance:
                     raise ValueError("Explorers are read-only: no sandbox checks, resume_from or source_task")
-                if task.iterations > self.config.explorers.max_iterations:
-                    raise ValueError("Explorer iteration budget exceeds configured ceiling")
+                task = replace(task, iterations=self.config.explorers.max_iterations +
+                               self.config.explorers.max_report_attempts)
                 if not any(has_tool_access(self.ctx, kind) for kind in ("web", "memory")):
                     raise ValueError("Grant web or memory access before delegating an explorer")
             elif task.research_questions:
@@ -856,7 +861,8 @@ class WorkerPool(WorkerRuntime):
                  "worker_type": EXPLORER, "context_size": context_size_for(EXPLORER),
                  "parent_message_count": 0}
         self.tasks[task_id] = entry
-        self.progress.set(task_id, "queued", 0, task.iterations, worker_type=entry["worker_type"])
+        self.progress.set(task_id, "queued", 0, task.iterations, worker_type=entry["worker_type"],
+                          budget=explorer_budget(self.config.explorers))
         with self._supervision_lock:
             self._watched_tasks[task_id] = entry
         try:
@@ -872,7 +878,8 @@ class WorkerPool(WorkerRuntime):
         entry["future"].add_done_callback(lambda future: self._notify("worker_done", task_id))
         return {"accepted": True, "task_id": task_id, "worker_id": worker_id,
                 "worker_type": EXPLORER, "context_size": context_size_for(EXPLORER),
-                "iterations": task.iterations, "source": "read_only_retrieval"}
+                "iterations": task.iterations, "budget": explorer_budget(self.config.explorers),
+                "source": "read_only_retrieval"}
 
     def _finished(self, task_id):
         if not isinstance(task_id, str) or task_id not in self.tasks:

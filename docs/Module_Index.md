@@ -141,5 +141,5 @@ Keep static configuration/schema declarations near imports or their small constr
 
 ### CPU explorer modules
 
-- `resources/explorer_service.py`: lazy resident CPU server, fixed four-slot capability probe, physical idle checks, rendered prompt token checks.
+- `resources/explorer_service.py`: lazy resident CPU server, fixed two-slot capability probe, physical idle checks, rendered prompt token checks.
 - `swarm/explorer_runtime.py`: permission-checked retrieval, bounded inference and convergence, structured report validation, evidence journals. Scheduled and collected by the existing LiveSwarm coordinator.

@@ -88,7 +88,7 @@ Only the implemented Strata Nano capability adapter recognizes `nano_worker_ctx`
 | --- | --- | --- |
 | `standard` | Worker policy, explicit assignment and optional shared briefing; no parent transcript | 64K |
 | `forked` | Backend-validated snapshot of the main messages plus the worker task/policy | 128K |
-| `explorer` | Explicit research assignment, questions and optional briefing; no parent transcript | 32K (separate CPU pool) |
+| `explorer` | Explicit research assignment, questions and optional briefing; no parent transcript | 64K (separate CPU pool) |
 
 The scheduler prefers the smallest adequate idle slot; a standard worker should not waste a scarce larger slot. Forked workers inherit the supplied conversation at dispatch, not live parent updates or another worker's messages. They have their own model rounds, completion contract and filesystem snapshot. This is transcript inheritance, not a cloned physical KV cache. The prototype DAG-specific fork modules are not wired into the current sequential DAG path.
 
@@ -106,7 +106,7 @@ Workers have their own convergence and health supervision; the planned main task
 
 ## CPU explorer workers
 
-Explorers are an independent read-only worker class inside the same LiveSwarm board, not a second orchestrator or a new main-task DAG executor. Four logical slots (`explorer1`–`explorer4`) each have exactly 32,768 tokens; the CPU engine uses 131,072 total context with four independent sequences. Standard/forked capacity and main context reservations are unchanged. Explorer-only swarms do not acquire the shared GPU lease. A mixed swarm attaches GPU slots lazily at the first standard/forked dispatch. All tasks still contribute to the existing per-swarm task/time limits.
+Explorers are an independent read-only worker class inside the same LiveSwarm board, not a second orchestrator or a new main-task DAG executor. Two logical slots (`explorer1`–`explorer2`) each have exactly 65,536 tokens; the CPU engine uses 131,072 total context with two independent sequences. Standard/forked capacity and main context reservations are unchanged. Explorer-only swarms do not acquire the shared GPU lease. A mixed swarm attaches GPU slots lazily at the first standard/forked dispatch. All tasks still contribute to the existing per-swarm task/time limits.
 
 ### Setup
 
@@ -126,12 +126,12 @@ The setup command saves paths in the per-user launcher.conf. Alternatively use e
 ```bash
 CUDA_VISIBLE_DEVICES="" llama-server -m /path/to/LFM3-1.7B-Q4_K_M.gguf \
   --alias LFM3-1.7B --host 127.0.0.1 --port 8099 -ngl 0 \
-  -c 131072 -np 4 --no-kv-unified --no-context-shift --slots --jinja -t 8 -tb 12
+  -c 131072 -np 2 --no-kv-unified --no-context-shift --slots --jinja -t 8 -tb 12
 curl http://127.0.0.1:8099/slots
 curl http://127.0.0.1:8099/v1/models
 ```
 
-The slot probe requires exactly IDs 0–3, each reporting `n_ctx=32768`, and the configured model alias. This port must belong exclusively to the explorer service; do not expose it publicly or point it at the main router. The externally managed process is not terminated on app closure. Set `explorers.enabled=false` to disable scheduling. Tune CPU threads in the explorers section (the defaults are 8 decode, 12 batch threads shared by the service). Four sequences share bandwidth; they are not four copies of the model. On a workstation offloading main-model experts to CPU RAM, measure contention before enabling four simultaneous researchers.
+The slot probe requires exactly IDs 0–1, each reporting `n_ctx=65536`, and the configured model alias. This port must belong exclusively to the explorer service; do not expose it publicly or point it at the main router. The externally managed process is not terminated on app closure. Set `explorers.enabled=false` to disable scheduling. Tune CPU threads in the explorers section (the defaults are 8 decode, 12 batch threads shared by the service). Two sequences share bandwidth; they are not two copies of the model. On a workstation offloading main-model experts to CPU RAM, measure contention during two simultaneous researchers.
 
 ### Launcher tuning and optional speculative decoding
 
@@ -141,11 +141,13 @@ All explorer launcher settings can be configured without touching the main infer
 ./setup.sh --configure-only \
   --explorer-threads 8 --explorer-threads-batch 12 \
   --explorer-max-iterations 12 --explorer-max-tool-calls 8 \
-  --explorer-max-report-tokens 2048 --explorer-request-timeout 120 \
+  --explorer-max-report-tokens 4096 --explorer-request-timeout 120 \
   --explorer-startup-timeout 90
 ```
 
-The fixed 4 × 32768 slot contract is enforced even if passed explicitly. `--explorer-enabled false` disables scheduling. Use `./start.sh --strata --check` to see the effective configuration; pass the same options to start.sh for one-run overrides. See the full [configuration table](Configuration.md#cpu-explorer-configuration).
+If an older launcher.conf explicitly sets four slots or 32K context, run `./setup.sh --configure-only --explorer-slots 2 --explorer-context-size 65536` before restarting. Stop any old external server with the former topology and relaunch with the new parameters.
+
+The fixed 2 × 65536 slot contract is enforced even if passed explicitly. `--explorer-enabled false` disables scheduling. Use `./start.sh --strata --check` to see the effective configuration; pass the same options to start.sh for one-run overrides. See the full [configuration table](Configuration.md#cpu-explorer-configuration).
 
 DFlash2 is experimental and disabled by default. With a compatible CPU llama-server build and a separately downloaded drafter:
 
@@ -155,9 +157,11 @@ DFlash2 is experimental and disabled by default. With a compatible CPU llama-ser
   --explorer-speculation dflash2 --explorer-draft-tokens 7
 ```
 
-The app-managed server checks that its help output advertises DFlash2 before launching, passes CPU-only target and draft layer settings, and retains the four-slot probe. This is not proof of real multi-slot speculative correctness or speed; test concurrent slot isolation, tool calls and main-model contention on the actual engine. No automatic single-slot fallback or claim of physical speedup is made. Disable with `./setup.sh --configure-only --explorer-speculation off`; the saved draft path is retained for future experiments.
+The app-managed server checks that its help output advertises DFlash2 before launching, passes CPU-only target and draft layer settings, and retains the two-slot probe. This is not proof of real multi-slot speculative correctness or speed; test concurrent slot isolation, tool calls and main-model contention on the actual engine. No automatic single-slot fallback or claim of physical speedup is made. Disable with `./setup.sh --configure-only --explorer-speculation off`; the saved draft path is retained for future experiments.
 
 ### Dispatch and acceptance
+
+Use direct web or memory calls when the assistant needs evidence immediately. Explorers add CPU inference and report synthesis, so their advantage is overlapping research with independent useful work already available to the main assistant. Delegate only when the findings are needed later in the same task, not when the next action depends on them. This is model-facing scheduling guidance, not a backend prohibition or a change to permission rules.
 
 Grant the normal web or memory permission first. A typical tool submission:
 
@@ -171,11 +175,15 @@ Grant the normal web or memory permission first. A typical tool submission:
 }
 ```
 
-Each worker runs its own inference and retrieval loop; it can call only `web_call`, `memory_call` and `finish_exploration`. Retrieval reuses the existing web fetcher or layered memory controller, with permission and cancellation checks. It never invokes Observer for online summaries, nor swaps the main model. Web content and memory are untrusted evidence; do not send private memory to public queries. No sandbox, workspace fork, peer messages, recursive delegation, file integration or snapshot continuation is available to explorers.
+Each worker runs its own inference and retrieval loop; it can call only `web_call`, `memory_call`, `begin_report` and `finish_exploration`. Retrieval reuses the existing web fetcher or layered memory controller, with permission and cancellation checks. It never invokes Observer for online summaries, nor swaps the main model. Web content and memory are untrusted evidence; do not send private memory to public queries. No sandbox, workspace fork, peer messages, recursive delegation, file integration or snapshot continuation is available to explorers.
 
-The default ceiling is 12 rounds, 8 retrieval calls, 2,048 output tokens per round. Duplicated queries and consecutive unsuccessful actions close retrieval and request final reporting. The same three schemas stay attached each round; actual rendered prompt tokens plus output reserve are checked before inference. The final round is reserved for submission, including at exact retrieval exhaustion. Invalid submissions get repair opportunities within the round budget.
+The backend allocates eight retrieval calls (web and memory combined), up to 12 retrieval decision rounds, and three independent report attempts, regardless of the explorer assignment's `iterations` value. The retrieval limit counts admitted calls including failed retrievals, not malformed arguments, repeated queries or rejected submissions. Retrieval generation is capped at 1,024 tokens and reporting at 4,096. During retrieval, the model should issue brief search calls or the zero-argument `begin_report` transition once ready to synthesize. The transition consumes one retrieval decision round, but no retrieval calls or report attempts; the next inference has the 4,096-token output allowance. A valid early report is still accepted for compatibility. At exact exhaustion, repeated queries, three consecutive unsuccessful actions, or context pressure, retrieval closes irreversibly; only `finish_exploration` is accepted. A truncated retrieval generation closes retrieval immediately if any evidence has been collected (not a claim that the evidence covers every question). With no evidence, one consecutive truncation repair is allowed before closing retrieval. No incomplete calls are executed. Further retrieval calls are rejected before execution and consume a report attempt, not retrieval quota. Invalid reports, truncated generations and plain-text responses during reporting also consume one attempt. The same four schemas stay attached throughout; the backend never changes tool selection or schema mid-task. Rendered prompt tokens plus the full report-output reserve are checked before inference. The serialized-prompt safety ceiling is 180,000 bytes; it is not a token count. Individual retrieval caps remain unchanged. If needed, context is rebuilt from shorter evidence excerpts while retaining original evidence and an archived transcript. The UI and journals separate admitted retrieval calls from report attempts. The runtime logs the reason for closing retrieval and the outcome of every report attempt. Unaccepted reports remain partial and never receive a fabricated research summary.
 
-The report contract contains a concise summary, findings with question IDs, backend-issued evidence IDs and exact supporting quotes, and reasons for unanswered questions. Backend checks reject fabricated IDs/quotes, malformed entries, missing coverage and duplicates. Completed requires sourced findings for all requested questions. These checks establish receipt provenance and coverage, not independent truth or semantic entailment; the main assistant must assess substantive claims. Partial or blocked reports remain visible; no fabricated fallback is produced if reporting fails.
+Thinking is requested off by default via the LFM3 chat-template parameter `enable_thinking=false`, passed identically to token counting and inference throughout the task. The model may not consistently honor it; the generation-limit fallback still applies. Use `./setup.sh --configure-only --explorer-enable-thinking true` to restore thinking if the report quality suffers. The inference log includes requested thinking mode, output cap, finish reason and token counts when reported by the engine.
+
+The backend divides each retrieved evidence record into exact source passages of at most 600 characters, preferring word/paragraph boundaries. Each passage has a stable ID such as `e2:p3`; the evidence journal retains the original text and offsets. The worker sees passage text and IDs, and submits a concise summary, findings with `question_id`, `finding`, `evidence_id`, `passage_id`, and unanswered reasons. It does **not** transcribe quotations. The backend verifies the source/passage pairing and attaches the exact source slice as `quote` in the collected report. Context compaction retains complete passages rather than changing text under an existing ID.
+
+Acceptance validates each finding independently, rejecting fabricated or mismatched IDs, malformed entries, same-submission duplicates, and incorrect question coverage. A rejected report returns per-finding error indices, valid passage IDs when applicable, retained findings, remaining finding slots, and uncovered questions. The next submission can contain only new/corrected findings plus a combined summary and unanswered map. Previously retained rows are merged, and an identical resend is idempotent; the combined limit remains 16 findings. Each submission still consumes one of three report attempts. Completed requires sourced findings for all requested questions. If attempts run out, citation-validated findings survive as a **partial** result with a backend status message, not an invented research summary; uncovered questions stay unanswered. No findings are returned through this fallback if retrieval permission was revoked. If no valid findings were retained, the result remains empty and the original evidence can be inspected as before. Validation proves citation provenance and coverage, not factual accuracy or semantic entailment; the main assistant must assess claims against the cited passages.
 
 Use `workers_status`, `inspect_worker` (including evidence, acceptance and transcript journals), and `collect_worker` or `collect_workers` with `action: "reference"` and a reason. Collection returns the actual summary and cited findings. `discard` is supported; `integrate` is rejected. Journals are published by normal `finish_swarm`, without explorer filesystem snapshots. Interruption is cooperative; an outstanding HTTP request is bounded by its timeout, and the physical slot must report idle before reuse. Existing LiveSwarm watchdog and health review apply to explorers.
 

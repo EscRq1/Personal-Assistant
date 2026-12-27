@@ -188,6 +188,7 @@
                     collected: rawAgent.collected === true || Boolean(rawAgent.disposition),
                     used: asNumber(rawAgent.iterations_used),
                     allocated: asNumber(rawAgent.iterations_allocated),
+                    budget: rawAgent.budget || null,
                     changed: !previous || previous.phase !== asText(rawAgent.phase) ||
                         previous.status !== asText(rawAgent.status)
                 };
@@ -746,7 +747,9 @@
                     const progress = svg("text", {
                         x: 0, y: 25, class: "swarm-node-progress", "text-anchor": "middle"
                     });
-                    progress.textContent = agent.allocated
+                    progress.textContent = agent.workerType === "explorer" && agent.budget
+                        ? `${agent.budget.tool_calls_used}/${agent.budget.tool_calls_limit} calls · ${agent.budget.report_attempts_used}/${agent.budget.report_attempts_limit} reports`
+                        : agent.allocated
                         ? `${agent.used}/${agent.allocated} rounds · ${statusLabel(agent.status)}`
                         : statusLabel(agent.status);
                     group.appendChild(progress);
@@ -799,7 +802,9 @@
                 const ratio = agent.allocated ? Math.min(1, agent.used / agent.allocated) : 0;
                 track.style.setProperty("--swarm-progress", String(ratio * 100));
                 track.appendChild(html("i"));
-                progress.append(track, html("span", "", `${agent.used}/${agent.allocated || "–"} rounds`));
+                progress.append(track, html("span", "", agent.workerType === "explorer" && agent.budget
+                    ? `${agent.budget.tool_calls_used}/${agent.budget.tool_calls_limit} calls · ${agent.budget.report_attempts_used}/${agent.budget.report_attempts_limit} reports`
+                    : `${agent.used}/${agent.allocated || "–"} rounds`));
                 card.appendChild(progress);
                 const history = phaseHistory.get(agent.name) || [];
                 if (history.length) {

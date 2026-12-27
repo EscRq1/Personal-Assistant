@@ -7,10 +7,10 @@ launcher_settings() {
   SETTING_KEYS=(ASSISTANT_SANDBOX_DIR ASSISTANT_AGENT_CONFIG SANDBOX_WHEEL_CACHE
     ASSISTANT_ROUTER_PORT ASSISTANT_LOAD_TIMEOUT BASALT_PYTHON
     LLAMA_CUDA_VISIBLE_DEVICES STRATA_CUDA_VISIBLE_DEVICES BASALT_CUDA_VISIBLE_DEVICES
-    ASSISTANT_EXPLORER_ENABLED ASSISTANT_EXPLORER_SLOTS ASSISTANT_EXPLORER_CONTEXT_SIZE
+    ASSISTANT_EXPLORER_ENABLED ASSISTANT_EXPLORER_ENABLE_THINKING ASSISTANT_EXPLORER_SLOTS ASSISTANT_EXPLORER_CONTEXT_SIZE
     ASSISTANT_EXPLORER_SERVER ASSISTANT_EXPLORER_MODEL ASSISTANT_EXPLORER_MODEL_ALIAS
     ASSISTANT_EXPLORER_PORT ASSISTANT_EXPLORER_THREADS ASSISTANT_EXPLORER_THREADS_BATCH
-    ASSISTANT_EXPLORER_MAX_ITERATIONS ASSISTANT_EXPLORER_MAX_TOOL_CALLS ASSISTANT_EXPLORER_MAX_REPORT_TOKENS
+    ASSISTANT_EXPLORER_MAX_ITERATIONS ASSISTANT_EXPLORER_MAX_TOOL_CALLS ASSISTANT_EXPLORER_MAX_RETRIEVAL_TOKENS ASSISTANT_EXPLORER_MAX_REPORT_ATTEMPTS ASSISTANT_EXPLORER_MAX_REPORT_TOKENS
     ASSISTANT_EXPLORER_REQUEST_TIMEOUT ASSISTANT_EXPLORER_STARTUP_TIMEOUT
     ASSISTANT_EXPLORER_SPECULATION ASSISTANT_EXPLORER_DRAFT_MODEL ASSISTANT_EXPLORER_DRAFT_TOKENS)
   declare -gA CHANGES=() SAVED=()
@@ -63,8 +63,8 @@ apply_settings() {
           echo "Router port must be 1-65535" >&2; return 2; } ;;
       ASSISTANT_LOAD_TIMEOUT)
         [[ "$value" =~ ^[1-9][0-9]*$ ]] || { echo "Expected positive timeout in seconds" >&2; return 2; } ;;
-      ASSISTANT_EXPLORER_ENABLED)
-        [[ "$value" == true || "$value" == false ]] || { echo "Explorer enabled must be true or false" >&2; return 2; } ;;
+      ASSISTANT_EXPLORER_ENABLED|ASSISTANT_EXPLORER_ENABLE_THINKING)
+        [[ "$value" == true || "$value" == false ]] || { echo "$key must be true or false" >&2; return 2; } ;;
       ASSISTANT_EXPLORER_SPECULATION)
         [[ "$value" == off || "$value" == dflash2 ]] || { echo "Explorer speculation must be off or dflash2" >&2; return 2; } ;;
       ASSISTANT_EXPLORER_MODEL_ALIAS)
@@ -170,7 +170,7 @@ parse_engine() {
         [[ $# -gt 0 && -n "$1" && "$1" != --* ]] || { echo "$option needs a path" >&2; return 2; }
         if [[ "$option" == --dir ]]; then root="$1"; else config="$1"; fi
         shift ;;
-      --sandbox-dir|--agent-config|--wheel-cache|--basalt-python|--router-port|--load-timeout|--llama-cuda-visible-devices|--strata-cuda-visible-devices|--basalt-cuda-visible-devices|--explorer-enabled|--explorer-slots|--explorer-context-size|--explorer-server|--explorer-model|--explorer-model-alias|--explorer-port|--explorer-threads|--explorer-threads-batch|--explorer-max-iterations|--explorer-max-tool-calls|--explorer-max-report-tokens|--explorer-request-timeout|--explorer-startup-timeout|--explorer-speculation|--explorer-draft-model|--explorer-draft-tokens)
+      --sandbox-dir|--agent-config|--wheel-cache|--basalt-python|--router-port|--load-timeout|--llama-cuda-visible-devices|--strata-cuda-visible-devices|--basalt-cuda-visible-devices|--explorer-enabled|--explorer-enable-thinking|--explorer-slots|--explorer-context-size|--explorer-server|--explorer-model|--explorer-model-alias|--explorer-port|--explorer-threads|--explorer-threads-batch|--explorer-max-iterations|--explorer-max-tool-calls|--explorer-max-retrieval-tokens|--explorer-max-report-attempts|--explorer-max-report-tokens|--explorer-request-timeout|--explorer-startup-timeout|--explorer-speculation|--explorer-draft-model|--explorer-draft-tokens)
         set_option "$option" "${1-}" || return 2
         shift ;;
       --check|--smoke)
@@ -187,8 +187,10 @@ parse_engine() {
         echo "GPUs: --llama-cuda-visible-devices LIST --strata-cuda-visible-devices LIST --basalt-cuda-visible-devices LIST"
         echo "CPU explorers: --explorer-server FILE --explorer-model GGUF --explorer-enabled true|false"
         echo "  --explorer-model-alias NAME --explorer-port PORT --explorer-threads N --explorer-threads-batch N"
-        echo "  --explorer-slots 4 --explorer-context-size 32768 (fixed topology)"
-        echo "  --explorer-max-iterations N --explorer-max-tool-calls N --explorer-max-report-tokens N"
+        echo "  --explorer-enable-thinking true|false (default false)"
+        echo "  --explorer-slots 2 --explorer-context-size 65536 (fixed topology)"
+        echo "  --explorer-max-iterations N --explorer-max-tool-calls N --explorer-max-retrieval-tokens N"
+        echo "  --explorer-max-report-attempts N --explorer-max-report-tokens N"
         echo "  --explorer-request-timeout SECONDS --explorer-startup-timeout SECONDS"
         echo "  --explorer-speculation off|dflash2 --explorer-draft-model GGUF --explorer-draft-tokens N"
         echo "  Use none for a server/model/draft path to clear it. Both server and model must be set together."

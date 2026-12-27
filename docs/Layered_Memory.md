@@ -115,7 +115,7 @@ The main model chooses an explicit estimated evidence cap for each recall tool:
 
 A 4,000-token default is retained for legacy callers; the static tool schemas request the explicit argument. Values outside the allowed range are rejected. The cap covers estimated returned evidence, not the small response metadata envelope or exact engine-specific tokenizer counts. A focused fact may need 500–2,000 tokens; retrieval of several historical turns may need 4,000–8,000; large code or extensive history may justify 12,000–24,000. The budget is a ceiling, not a target. Explicit historical recall permits longer text passages than automatic RAG, without raising the existing candidate/rerank limits. Returned records can be truncated or skipped with flags; increase the cap or narrow the query. Use current-chat FTS or direct turn retrieval for active-chat details, not cross-chat recall.
 
-Automatic layered RAG retains its adaptive limits and CPU Ettin reranker. Explorers retain their smaller internal recall cap for the 32K slot. Observer still handles final chat titles, profile facts, graph extraction and scheduled graph maintenance (including the existing defer setting). Direct web compression is a separate policy and is not changed.
+Automatic layered RAG retains its adaptive limits and CPU Ettin reranker. Explorers retain their smaller internal recall cap for the 64K slot. Observer still handles final chat titles, profile facts, graph extraction and scheduled graph maintenance (including the existing defer setting). Direct web compression is a separate policy and is not changed.
 
 ## Adaptive graph traversal
 

@@ -10,6 +10,8 @@ import os
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
+from swarm.worker_types import EXPLORER_CONTEXT_SIZE
+
 
 def object_values(raw, cls, label):
     if not isinstance(raw, dict):
@@ -96,14 +98,17 @@ class SharedModelConfig:
 
 
 # Launcher environment overrides are applied centrally (CLI > env > saved
-# launcher.conf > agents.json). Keep the fixed 4 x 32K topology invariant.
+# launcher.conf > agents.json). Keep the fixed 2 x 64K topology invariant.
+EXPLORER_SLOT_COUNT = 2
 EXPLORER_ENV_FIELDS = {
-    "ENABLED": ("enabled", bool), "SLOTS": ("slots", int),
+    "ENABLED": ("enabled", bool), "ENABLE_THINKING": ("enable_thinking", bool), "SLOTS": ("slots", int),
     "CONTEXT_SIZE": ("context_size", int), "PORT": ("port", int),
     "MODEL_ALIAS": ("model_alias", str), "SERVER": ("server_binary", str),
     "MODEL": ("model_path", str), "THREADS": ("threads", int),
     "THREADS_BATCH": ("threads_batch", int), "MAX_ITERATIONS": ("max_iterations", int),
-    "MAX_TOOL_CALLS": ("max_tool_calls", int), "MAX_REPORT_TOKENS": ("max_report_tokens", int),
+    "MAX_TOOL_CALLS": ("max_tool_calls", int),
+    "MAX_RETRIEVAL_TOKENS": ("max_retrieval_tokens", int), "MAX_REPORT_ATTEMPTS": ("max_report_attempts", int),
+    "MAX_REPORT_TOKENS": ("max_report_tokens", int),
     "REQUEST_TIMEOUT": ("request_timeout", int), "STARTUP_TIMEOUT": ("startup_timeout", int),
     "SPECULATION": ("speculation", str), "DRAFT_MODEL": ("draft_model_path", str),
     "DRAFT_TOKENS": ("draft_tokens", int),
@@ -135,8 +140,9 @@ def explorer_overrides(raw):
 @dataclass(frozen=True)
 class ExplorerConfig:
     enabled: bool = True
-    slots: int = 4
-    context_size: int = 32768
+    enable_thinking: bool = False
+    slots: int = EXPLORER_SLOT_COUNT
+    context_size: int = EXPLORER_CONTEXT_SIZE
     port: int = 8099
     model_alias: str = "LFM3-1.7B"
     server_binary: str = ""
@@ -145,7 +151,9 @@ class ExplorerConfig:
     threads_batch: int = 12
     max_iterations: int = 12
     max_tool_calls: int = 8
-    max_report_tokens: int = 2048
+    max_retrieval_tokens: int = 1024
+    max_report_attempts: int = 3
+    max_report_tokens: int = 4096
     request_timeout: int = 120
     startup_timeout: int = 90
     speculation: str = "off"
@@ -156,15 +164,18 @@ class ExplorerConfig:
     def load(cls, raw):
         config = cls(**explorer_overrides(raw))
         integers(config, ("slots", "context_size", "port", "threads", "threads_batch",
-                         "max_iterations", "max_tool_calls", "max_report_tokens",
+                         "max_iterations", "max_tool_calls", "max_retrieval_tokens", "max_report_attempts", "max_report_tokens",
                          "request_timeout", "startup_timeout", "draft_tokens"), "explorers")
-        if type(config.enabled) is not bool or config.slots != 4 or config.context_size != 32768:
-            raise ValueError("explorers requires four 32768-token slots")
+        if type(config.enable_thinking) is not bool:
+            raise ValueError("explorers.enable_thinking must be a boolean")
+        if type(config.enabled) is not bool or config.slots != EXPLORER_SLOT_COUNT or config.context_size != EXPLORER_CONTEXT_SIZE:
+            raise ValueError(f"explorers requires two {EXPLORER_CONTEXT_SIZE}-token slots")
         if not 1024 <= config.port <= 65535 or min(config.threads, config.threads_batch,
-                config.max_iterations, config.max_tool_calls, config.max_report_tokens,
+                config.max_iterations, config.max_tool_calls, config.max_retrieval_tokens, config.max_report_attempts, config.max_report_tokens,
                 config.request_timeout, config.startup_timeout) < 1:
             raise ValueError("Invalid explorer resource limits")
-        if config.max_report_tokens >= config.context_size or config.max_iterations < 2:
+        if (max(config.max_retrieval_tokens, config.max_report_tokens) >= config.context_size
+                or config.max_iterations < config.max_tool_calls or not 1 <= config.max_report_attempts <= 5):
             raise ValueError("Invalid explorer inference budget")
         if any(not isinstance(getattr(config, key), str) or "\n" in getattr(config, key)
                for key in ("model_alias", "server_binary", "model_path", "speculation", "draft_model_path")) or not config.model_alias.strip():
