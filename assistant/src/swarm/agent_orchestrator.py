@@ -36,10 +36,29 @@ MAX_CONTROL_REASON_CHARS = 2000
 MAX_SHARED_CONTEXT_CHARS = 6000
 MAX_INSPECT_BYTES = 12000
 MAX_REVIEW_REASON_CHARS = 4000
+MAX_SWARM_EVENTS = 256
+WORKER_MONITOR_POLL_SECONDS = 0.05
+MAX_SWARM_ERROR_CHARS = 4000
+MAX_WORKER_ERROR_CHARS = 2000
+BOARD_RESULT_CHARS = 400
+BOARD_BLOCKER_CHARS = 300
+BOARD_BLOCKER_COUNT = 2
+BOARD_TASK_CHARS = 300
+BOARD_DISPOSITION_CHARS = 200
+PARTIAL_DISPATCH_ERROR_CHARS = 500
+CONTINUATION_RESULT_CHARS = 16000
+GPU_DELEGATION_GUIDANCE = (
+    "Proactively delegate when work has a useful independent branch: a worker can implement or verify "
+    "a distinct module while you work on another, or independently diagnose a difficult bug while you fix a different issue. "
+    "GPU workers share model throughput and need snapshot/setup/integration time; prefer solo execution for small, "
+    "serial or tightly coupled work. A single worker is often enough. Keep write scopes disjoint."
+)
 EXPLORER_DELEGATION_GUIDANCE = (
     "Explorer research is more expensive than direct web_call or memory_call because it adds CPU inference and reporting. "
     "Use direct retrieval when results are needed now. Delegate explorers only when you have independent useful work "
-    "to do now and need their findings later in this task; continue that work rather than immediately waiting."
+    "to do now and need their findings later in this task; continue that work rather than immediately waiting. "
+    "Example: have an explorer check API compatibility or retrieve prior project decisions while you implement unrelated code, "
+    "then collect its research before integration."
 )
 
 log = logging.getLogger(__name__)
@@ -63,14 +82,18 @@ def worker_control_tools(config):
     batch_item["properties"].update(worker_id=worker_id, source_task=source_task, worker_type=item_worker_type)
     return [
         deepcopy(CHAT_TOOL),
-        function("delegate_workers", "Start independent tasks together. After partial launch retry only the "
-                                     "assignments listed in unstarted_indices (zero-based). Set worker_type=explorer on the batch or individual explorer assignment; omitted item types inherit the batch type. Prefer automatic placement. " + EXPLORER_DELEGATION_GUIDANCE, {
+        function("delegate_workers", "Start independent tasks together when two or more useful branches can progress concurrently. "
+                                     "Example: delegate a backend change and a frontend change with separate paths and acceptance checks; "
+                                     "keep integration or another independent task for yourself. " + GPU_DELEGATION_GUIDANCE + " After partial launch retry only the "
+                                     "assignments listed in unstarted_indices (zero-based). Set worker_type=explorer on the batch or individual explorer assignment; omitted item types inherit the batch type. Prefer automatic placement. Example: set worker_type=explorer on the batch; each assignment has task, iterations and research_questions. " + EXPLORER_DELEGATION_GUIDANCE, {
                      "shared_context": BRIEF, "worker_type": worker_type,
                      "assignments": {"type": "array", "items": batch_item, "minItems": 1,
                                      "maxItems": max(1, min(config.max_agents, len(config.workers)) + (config.explorers.slots if config.explorers.enabled else 0))}},
                  ("assignments",)),
-        function("delegate_worker", "Start one task from the current candidate or a saved snapshot. "
-                                    "Returns immediately. For explorer set worker_type=explorer and use research_questions; omit worker_id for automatic placement. No file/command checks or resume_from. " + EXPLORER_DELEGATION_GUIDANCE, {
+        function("delegate_worker", "Start one task from the current candidate or a saved snapshot while you continue useful independent work. "
+                                    "Example: delegate unit tests for an existing interface while you implement a separate module; "
+                                    "use forked for work needing the parent transcript. " + GPU_DELEGATION_GUIDANCE + " "
+                                    "Returns immediately. For explorer set worker_type=explorer and use research_questions; omit worker_id for automatic placement. For explorers, no file/command checks or resume_from. Example: set worker_type=explorer at the call level, assignment.task to API compatibility research, assignment.iterations to 4 and assignment.research_questions to [\"Which API versions are supported?\"]. " + EXPLORER_DELEGATION_GUIDANCE, {
                      "worker_id": worker_id, "shared_context": BRIEF,
                      "assignment": task, "source_task": source_task, "worker_type": worker_type},
                  ("assignment",)),
@@ -78,7 +101,7 @@ def worker_control_tools(config):
                                   "why to continue until reassessment or interrupt to save progress.", {
                      "task_id": {"type": "string"}, "review_id": {"type": "integer", "minimum": 1},
                      "decision": {"type": "string", "enum": ["continue", "interrupt"]},
-                     "reason": {"type": "string", "minLength": 1, "maxLength": 2000},
+                     "reason": {"type": "string", "minLength": 1, "maxLength": MAX_CONTROL_REASON_CHARS},
                      "recheck_seconds": {"type": "integer", "minimum": 1,
                                          "maximum": max(1, config.orchestrator.status_wait_seconds)}},
                  ("task_id", "review_id", "decision", "reason")),
@@ -90,7 +113,7 @@ def worker_control_tools(config):
         function("interrupt_worker", "Stop only this task and save partial progress. Wait for "
                                      "snapshot_complete before using its task_id as source_task for "
                                      "continuation or splitting.", {
-                     "task_id": {"type": "string"}, "reason": {"type": "string", "maxLength": 2000}},
+                     "task_id": {"type": "string"}, "reason": {"type": "string", "maxLength": MAX_CONTROL_REASON_CHARS}},
                  ("task_id", "reason")),
         function("inspect_worker", "Check progress or read a relative file (up to 12,000 bytes). A busy "
                                    "sandbox returns progress only. Omit path on finished tasks for the "
@@ -121,7 +144,7 @@ class WorkerPool(WorkerRuntime):
         from sandbox.tools import get_manager
         batch_id = uuid.uuid4().hex
         self._condition = threading.Condition()
-        self._events = deque(maxlen=256)
+        self._events = deque(maxlen=MAX_SWARM_EVENTS)
         self._event_sequence = 0
         self._supervision_lock = threading.RLock()
         self._watched_tasks = {}
@@ -171,7 +194,7 @@ class WorkerPool(WorkerRuntime):
         def monitor():
             supervision_due = time.monotonic()
             heartbeat = time.monotonic() + self.config.heartbeat_interval
-            while not ended.wait(0.05):
+            while not ended.wait(WORKER_MONITOR_POLL_SECONDS):
                 if time.monotonic() >= supervision_due:
                     # Cached telemetry only: no model request, sandbox read, or
                     # scheduler mutation on the watchdog thread.
@@ -250,7 +273,7 @@ class WorkerPool(WorkerRuntime):
                         self.resources._agent_cleanup_failed = True
                         raise RuntimeError("Shared client cleanup failed; restart backend")
         except Exception as exc:
-            error = str(exc)[:4000]
+            error = str(exc)[:MAX_SWARM_ERROR_CHARS]
             status = "cancelled" if cancel.is_set() and not cleanup_errors else "failed"
             if not cancel.is_set():
                 log.exception("Worker session failed")
@@ -543,7 +566,7 @@ class WorkerPool(WorkerRuntime):
                 result = future.result()
             except Exception as exc:
                 result = {"id": task_id, "status": "failed", "done": True, "iterations": 0,
-                          "result": "", "blockers": [str(exc)[:2000]], "snapshot_complete": False}
+                          "result": "", "blockers": [str(exc)[:MAX_WORKER_ERROR_CHARS]], "snapshot_complete": False}
             result.update(worker_id=item["worker_id"], disposition=item.get("disposition"),
                           worker_type=item.get("worker_type", STANDARD))
             with self._supervision_lock:
@@ -578,7 +601,7 @@ class WorkerPool(WorkerRuntime):
                         replacement.attach(self.cancel)
                         slot.update(client=replacement, unavailable=False)
                     except Exception as exc:
-                        result["slot_recovery_error"] = str(exc)[:2000]
+                        result["slot_recovery_error"] = str(exc)[:MAX_WORKER_ERROR_CHARS]
             elif getattr(slot["client"], "failed", False):
                 slot["unavailable"] = True
             self.progress.finish(task_id, result["status"], result.get("iterations", 0),
@@ -597,8 +620,8 @@ class WorkerPool(WorkerRuntime):
             result = item.get("result")
             if result is None or detailed:
                 return result
-            return {"status": result["status"], "result": result.get("result", "")[:400],
-                "blockers": [text[:300] for text in result.get("blockers", [])[:2]],
+            return {"status": result["status"], "result": result.get("result", "")[:BOARD_RESULT_CHARS],
+                "blockers": [text[:BOARD_BLOCKER_CHARS] for text in result.get("blockers", [])[:BOARD_BLOCKER_COUNT]],
                 "verification_status": result.get("verification_status"),
                 "iterations": result.get("iterations"), "snapshot_complete": result.get("snapshot_complete")}
 
@@ -616,12 +639,12 @@ class WorkerPool(WorkerRuntime):
                 for name, slot in self.slots.items()},
             "tasks": {task_id: {"worker_id": item["worker_id"],
                 "status": item["result"]["status"] if item.get("result") else "running",
-                "task": item["assignment"].task if detailed else item["assignment"].task[:300],
+                "task": item["assignment"].task if detailed else item["assignment"].task[:BOARD_TASK_CHARS],
                 "progress": self.progress.snapshot(task_id), "health": self._health(item, task_id),
                 "supervision": self._supervision_view(item),
                 "interruption_requested": bool(item.get("interrupt_reason")),
                 "disposition": (item.get("disposition") if detailed or not item.get("disposition") else {
-                    "action": item["disposition"]["action"], "reason": item["disposition"]["reason"][:200]}),
+                    "action": item["disposition"]["action"], "reason": item["disposition"]["reason"][:BOARD_DISPOSITION_CHARS]}),
                 "report": report(item),
                 "worker_type": item.get("worker_type", STANDARD),
                 "context_size": item.get("context_size", context_size_for(STANDARD))}
@@ -782,7 +805,7 @@ class WorkerPool(WorkerRuntime):
                     if not accepted:
                         raise
                     return {"accepted": accepted, "unstarted_indices": list(range(index, len(plan))),
-                            "error": "partial_dispatch", "message": str(exc)[:500]}
+                            "error": "partial_dispatch", "message": str(exc)[:PARTIAL_DISPATCH_ERROR_CHARS]}
         return {"accepted": accepted}
 
     def _capture_candidate(self):
@@ -831,7 +854,7 @@ class WorkerPool(WorkerRuntime):
         if prior:
             checkpoint(journal / "continuation.json", {
                 "source_task": source_task, "prior_status": prior["result"].get("status"),
-                "prior_result": prior["result"].get("result", "")[:16000],
+                "prior_result": prior["result"].get("result", "")[:CONTINUATION_RESULT_CHARS],
                 "blockers": prior["result"].get("blockers", []),
                 "next_step": prior["result"].get("next_step", ""),
                 "prior_assignment": asdict(prior["assignment"]),
@@ -1008,7 +1031,7 @@ class WorkerPool(WorkerRuntime):
                                         "reason": arguments.get("reason", "")})
                 results.append({"task_id": task_id, **result})
             except Exception as exc:
-                results.append({"task_id": task_id, "error": str(exc)[:4000]})
+                results.append({"task_id": task_id, "error": str(exc)[:MAX_SWARM_ERROR_CHARS]})
                 # Stop later integrations after a failure so the candidate is not
                 # changed by requests following the failed operation.
                 if arguments.get("action") == "integrate":

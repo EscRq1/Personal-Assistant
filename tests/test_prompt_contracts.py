@@ -76,6 +76,19 @@ class PromptContracts(unittest.TestCase):
         self.assertIn("need facts immediately", prompts._MAIN_SUFFIX)
         self.assertIn("need the findings later", prompts._MAIN_SUFFIX)
 
+    def test_swarm_delegation_examples_and_cost_tradeoff(self):
+        swarm = index(live_tools())
+        for name in ("delegate_worker", "delegate_workers"):
+            description = swarm[name]["description"]
+            self.assertIn("Proactively delegate", description)
+            self.assertIn("GPU workers share model throughput", description)
+            self.assertIn("Example:", description)
+            self.assertIn("worker_type=explorer", description)
+            self.assertIn("research_questions", description)
+            self.assertIn("prefer solo execution", description)
+        self.assertIn("Consider delegation early", prompts._MAIN_SUFFIX)
+        self.assertIn("GPU swarming shares generation throughput", prompts._MAIN_SUFFIX)
+
     def test_access_choices(self):
         for flags in itertools.product([False, True], repeat=3):
             ctx = SimpleNamespace(cancel_event=threading.Event(), extended_rag=True)

@@ -3,6 +3,9 @@
 set -uo pipefail
 
 STARTUP_POLL_SECONDS=1
+API_HOST="127.0.0.1"
+BACKEND_DIR="assistant/src"
+FRONTEND_DIR="electron-gui"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/setup.sh" || exit 1
@@ -25,10 +28,7 @@ if (( CHECK_ONLY == 2 )); then
 fi
 
 export API_PORT="${API_PORT:-5000}"
-API_HOST="127.0.0.1"
 NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
-BACKEND_DIR="assistant/src"
-FRONTEND_DIR="electron-gui"
 
 log()  { printf '\033[1;36m[start]\033[0m %s\n' "$*"; }
 err()  { printf '\033[1;31m[start]\033[0m %s\n' "$*" >&2; }

@@ -24,6 +24,18 @@ flowchart TD
 
 `live_swarm.py` serializes commands and supervises the board without inference of its own. `agent_orchestrator.py` owns worker admission, assignment validation, leases, timeouts, candidate integration and review. `agent_runtime.py` executes worker rounds, preflight, acceptance, progress, adaptive inference and final reporting. `shared_model_client.py` sends completions; `swarm_sessions.py` maps logical to engine slots. `agent_workspace.py` handles immutable snapshots, writable clones, safe collection and checkpoints. Telemetry is emitted through the active request; the graph in Electron renders it.
 
+
+## When to delegate
+
+Consider independent work early, before doing every task yourself. GPU workers share the resident model's throughput and incur snapshot, context and integration overhead. Prefer solo work for a small edit, a single dependent chain, or immediately needed retrieval. Delegate one useful branch first rather than filling every slot.
+
+- **Standard worker:** assign backend tests for an existing interface while the main assistant implements an independent module. Give explicit paths, edit boundaries and executable acceptance checks.
+- **Forked worker:** assign a diagnosis or design branch that needs the parent transcript; forked workers inherit context as of dispatch, not later updates.
+- **Multiple GPU workers:** use `delegate_workers` for independent backend and frontend changes with nonoverlapping paths, keeping integration for the main assistant.
+- **CPU explorer:** obtain web/memory access, set `worker_type=explorer` on the delegation call or batch, and include focused `research_questions`. For example, research API compatibility while the main assistant writes an independent component. Direct `web_call` or `memory_call` remains preferable if the result is needed immediately. Explorer research adds CPU inference and report synthesis overhead.
+
+Continue independent work after dispatch. Collect finished results, run integration checks in the candidate when necessary, and close the session using `finish_swarm`. Ordinary delegation by itself does not require `begin_task`.
+
 ## Configuration: two layers must agree
 
 ### 1. Application agent configuration

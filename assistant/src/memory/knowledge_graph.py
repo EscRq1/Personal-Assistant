@@ -23,6 +23,13 @@ ENTITY_DETAIL_ASSERTIONS = 80
 MAX_ASSERTION_SOURCES = 4
 MAX_RELATED_TERMS = 12
 MIN_RELATED_ENTITIES = 6
+DEFAULT_INSPECT_LIMIT = 30
+DEFAULT_SEARCH_LIMIT = 20
+MAX_INSPECT_ENTITIES = 12
+MAX_INSPECT_SUPPORT_ROWS = 500
+MAX_DETAIL_ALIAS_ROWS = 50
+SEARCH_SEED_LIMIT = 6
+MAX_RELATED_SEARCH_ROWS = 6
 
 MAX_ENTITIES = 40
 MAX_ASSERTIONS = 80
@@ -324,13 +331,13 @@ class KnowledgeGraph:
                 return None
             entity = dict(row)
             entity["aliases"] = [r[0] for r in db.execute(
-                "SELECT DISTINCT alias FROM graph_alias WHERE entity_id=? ORDER BY alias LIMIT 50", (entity_id,))]
+                "SELECT DISTINCT alias FROM graph_alias WHERE entity_id=? ORDER BY alias LIMIT ?", (entity_id, MAX_DETAIL_ALIAS_ROWS))]
         assertions = self.inspect([entity_id], history=True, limit=ENTITY_DETAIL_ASSERTIONS, include_ids=True)
         return {"entity": entity, "assertions": assertions,
                 "truncated": len(assertions) < entity["assertion_count"]}
 
-    def inspect(self, entity_ids, *, exclude_chat_id=None, limit=30, history=False, include_ids=False):
-        ids = list(dict.fromkeys(entity_ids))[:12]
+    def inspect(self, entity_ids, *, exclude_chat_id=None, limit=DEFAULT_INSPECT_LIMIT, history=False, include_ids=False):
+        ids = list(dict.fromkeys(entity_ids))[:MAX_INSPECT_ENTITIES]
         if not ids:
             return []
         with self.connect() as db:
@@ -345,8 +352,8 @@ class KnowledgeGraph:
                 WHERE (a.subject IN ({marks}) OR a.target IN ({marks}))
                 AND (? IS NULL OR s.chat_id<>?)
                 ORDER BY s.observed_at DESC,s.turn DESC,s.chat_id DESC
-                LIMIT 500
-                """, [*ids, *ids, exclude_chat_id, exclude_chat_id])]
+                LIMIT ?
+                """, [*ids, *ids, exclude_chat_id, exclude_chat_id, MAX_INSPECT_SUPPORT_ROWS])]
         # Only an explicit user-sourced replacement retires older alternatives.
         # Derived at read time: deleting the correction restores older evidence.
         replacements = {}
@@ -374,8 +381,8 @@ class KnowledgeGraph:
                 entry["sources"].append({k: r[k] for k in ("chat_id", "turn", "role", "quote", "observed_at", "confidence")})
         return list(results.values())[:limit]
 
-    def search(self, query, *, exclude_chat_id=None, history=False, limit=20):
-        seeds = self.lookup(query, 6)
+    def search(self, query, *, exclude_chat_id=None, history=False, limit=DEFAULT_SEARCH_LIMIT):
+        seeds = self.lookup(query, SEARCH_SEED_LIMIT)
         ids = [r["id"] for r in seeds]
         # Property/solution terms can find subjects even when the user does not
         # mention a canonical name (e.g. "my CPU"). Avoid generic pronouns.
@@ -386,7 +393,7 @@ class KnowledgeGraph:
             conditions = " OR ".join("(instr(a.predicate,?)>0 OR (a.kind='procedure' AND instr(lower(a.value),?)>0))" for _ in words)
             with self.connect() as db:
                 extra = db.execute(f"""SELECT DISTINCT a.subject FROM graph_assertion a
-                    WHERE ({conditions}) LIMIT 6""", [v for w in words for v in (w,w)])
+                    WHERE ({conditions}) LIMIT ?""", [*[v for w in words for v in (w,w)], MAX_RELATED_SEARCH_ROWS])
                 ids.extend(r[0] for r in extra)
         # Bounded one-hop neighborhood; no unrestricted graph expansion.
         return self.inspect(ids, exclude_chat_id=exclude_chat_id, limit=limit, history=history)

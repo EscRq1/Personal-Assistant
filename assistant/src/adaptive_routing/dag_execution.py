@@ -9,6 +9,9 @@ from dataclasses import dataclass
 
 from adaptive_routing.dag_plan import DAGPlan, MAX_ACTIVE_FORK_WORKERS, MAX_NODES_PER_STAGE
 
+ADAPTER_MAX_RETRIES = 2
+ADAPTER_MIN_REMAINING_TO_RETRY = 2
+
 
 @dataclass
 class NodeExecution:
@@ -85,7 +88,7 @@ class DAGExecution:
     def _default_decision(self, node, status):
         if status == "completed":
             return "advance"
-        if self.retry_on_partial and node.retries < 2 and self.plan.remaining() >= 2:
+        if self.retry_on_partial and node.retries < ADAPTER_MAX_RETRIES and self.plan.remaining() >= ADAPTER_MIN_REMAINING_TO_RETRY:
             return "retry"
         return "hold"
 

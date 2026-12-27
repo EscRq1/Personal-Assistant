@@ -13,6 +13,25 @@ from pathlib import Path
 from swarm.worker_types import EXPLORER_CONTEXT_SIZE
 
 
+# Launcher environment overrides are applied centrally (CLI > env > saved
+# launcher.conf > agents.json). Keep the fixed 2 x 64K topology invariant.
+EXPLORER_SLOT_COUNT = 2
+EXPLORER_ENV_FIELDS = {
+    "ENABLED": ("enabled", bool), "ENABLE_THINKING": ("enable_thinking", bool), "SLOTS": ("slots", int),
+    "CONTEXT_SIZE": ("context_size", int), "PORT": ("port", int),
+    "MODEL_ALIAS": ("model_alias", str), "SERVER": ("server_binary", str),
+    "MODEL": ("model_path", str), "THREADS": ("threads", int),
+    "THREADS_BATCH": ("threads_batch", int), "MAX_ITERATIONS": ("max_iterations", int),
+    "MAX_TOOL_CALLS": ("max_tool_calls", int),
+    "MAX_RETRIEVAL_TOKENS": ("max_retrieval_tokens", int), "MAX_REPORT_ATTEMPTS": ("max_report_attempts", int),
+    "MAX_REPORT_TOKENS": ("max_report_tokens", int),
+    "REQUEST_TIMEOUT": ("request_timeout", int), "STARTUP_TIMEOUT": ("startup_timeout", int),
+    "SPECULATION": ("speculation", str), "DRAFT_MODEL": ("draft_model_path", str),
+    "DRAFT_TOKENS": ("draft_tokens", int),
+}
+EXPLORER_PATH_FIELDS = {"server_binary", "model_path", "draft_model_path"}
+
+
 def object_values(raw, cls, label):
     if not isinstance(raw, dict):
         raise ValueError(f"{label} must contain an object")
@@ -95,25 +114,6 @@ class SharedModelConfig:
             raise ValueError("shared_model.alias must be a nonempty string")
         integers(value, ("slots", "drain_timeout"), "shared_model")
         return value
-
-
-# Launcher environment overrides are applied centrally (CLI > env > saved
-# launcher.conf > agents.json). Keep the fixed 2 x 64K topology invariant.
-EXPLORER_SLOT_COUNT = 2
-EXPLORER_ENV_FIELDS = {
-    "ENABLED": ("enabled", bool), "ENABLE_THINKING": ("enable_thinking", bool), "SLOTS": ("slots", int),
-    "CONTEXT_SIZE": ("context_size", int), "PORT": ("port", int),
-    "MODEL_ALIAS": ("model_alias", str), "SERVER": ("server_binary", str),
-    "MODEL": ("model_path", str), "THREADS": ("threads", int),
-    "THREADS_BATCH": ("threads_batch", int), "MAX_ITERATIONS": ("max_iterations", int),
-    "MAX_TOOL_CALLS": ("max_tool_calls", int),
-    "MAX_RETRIEVAL_TOKENS": ("max_retrieval_tokens", int), "MAX_REPORT_ATTEMPTS": ("max_report_attempts", int),
-    "MAX_REPORT_TOKENS": ("max_report_tokens", int),
-    "REQUEST_TIMEOUT": ("request_timeout", int), "STARTUP_TIMEOUT": ("startup_timeout", int),
-    "SPECULATION": ("speculation", str), "DRAFT_MODEL": ("draft_model_path", str),
-    "DRAFT_TOKENS": ("draft_tokens", int),
-}
-EXPLORER_PATH_FIELDS = {"server_binary", "model_path", "draft_model_path"}
 
 
 def explorer_overrides(raw):

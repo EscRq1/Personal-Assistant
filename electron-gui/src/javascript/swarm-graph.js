@@ -3,6 +3,9 @@
     "use strict";
 
     const SVG_NS = "http://www.w3.org/2000/svg";
+    const ACTIVITY_ANIMATION_MS = 5000;
+    const ANIMATION_FRAME_MS = 16;
+    const MAX_TOOL_NAME_CHARS = 80;
     const ACTIVE_PHASES = new Set([
         "preflight", "starting assignment", "generating", "verifying",
         "waiting_for_approval", "request_package", "orchestrating", "dispatching",
@@ -175,7 +178,7 @@
             const next = new Map();
             for (const [rawName, rawAgent] of Object.entries(incoming)) {
                 if (!rawAgent || typeof rawAgent !== "object" || Array.isArray(rawAgent)) continue;
-                const name = asText(rawName).trim().slice(0, 80);
+                const name = asText(rawName).trim().slice(0, MAX_TOOL_NAME_CHARS);
                 if (!name) continue;
                 const previous = agents.get(name);
                 const agent = {
@@ -496,7 +499,7 @@
         function isRecentActivity(activity, now) {
             if (!activity.startedAt) return false;
             const elapsed = now - activity.startedAt;
-            return elapsed >= 0 && elapsed <= 5000;
+            return elapsed >= 0 && elapsed <= ACTIVITY_ANIMATION_MS;
         }
 
         function workerToolActivities(workerName) {
@@ -559,8 +562,8 @@
                 const state = workerEdgeState(agent.name);
                 if (!state.active) continue;
                 const future = (state.events || state.activities)
-                    .filter(activity => activity.startedAt && now - activity.startedAt >= 0 && now - activity.startedAt < 5000)
-                    .map(activity => 5000 - (now - activity.startedAt));
+                    .filter(activity => activity.startedAt && now - activity.startedAt >= 0 && now - activity.startedAt < ACTIVITY_ANIMATION_MS)
+                    .map(activity => ACTIVITY_ANIMATION_MS - (now - activity.startedAt));
                 if (future.length) delay = delay === null ? Math.min(...future) : Math.min(delay, ...future);
             }
             if (delay === null) return;
@@ -571,7 +574,7 @@
                 // previous update has already consumed its pending stage.
                 if (!pendingStage && lastStage) pendingStage = lastStage;
                 schedule();
-            }, Math.max(16, delay + 16));
+            }, Math.max(ANIMATION_FRAME_MS, delay + ANIMATION_FRAME_MS));
         }
 
         function selectConnection(connection) {

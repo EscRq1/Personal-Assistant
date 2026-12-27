@@ -29,6 +29,9 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 # Module policy and limits (preserve defaults unless intentionally tuning).
 MAX_ATTACHMENT_NAME_BYTES = 255
 MAX_MANUAL_WHEEL_NAME_BYTES = 200
+MAX_UPLOAD_FORM_FIELDS = 16
+MAX_UPLOAD_FIELD_BYTES = 64 * 1024
+MAX_PACKAGE_FORM_FIELDS = 4
 
 log = logging.getLogger(__name__)
 MAX_FILES = 20 * 1024
@@ -206,7 +209,7 @@ async def parse_upload_form(request: Request, cancel_event: threading.Event) -> 
             raise MultiPartException("Upload interrupted.") from exc
 
     parser = MultiPartParser(request.headers, guarded_stream(), max_files=MAX_FILES,
-                             max_fields=16, max_part_size=64 * 1024)
+                             max_fields=MAX_UPLOAD_FORM_FIELDS, max_part_size=MAX_UPLOAD_FIELD_BYTES)
     try:
         return await parser.parse()
     except MultiPartException as exc:
@@ -260,7 +263,7 @@ async def parse_manual_package_form(
         request.headers,
         guarded_stream(),
         max_files=MAX_WHEELS,
-        max_fields=4,
+        max_fields=MAX_PACKAGE_FORM_FIELDS,
         max_part_size=64 * 1024,
     )
 

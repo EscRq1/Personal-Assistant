@@ -16,6 +16,9 @@ from .protocol import receive_message, send_message
 
 # Module policy and limits (preserve defaults unless intentionally tuning).
 DISPLAY_EXIT_TIMEOUT_SECONDS = 2
+DISPLAY_STARTUP_POLL_SECONDS = 0.02
+FIRST_VIRTUAL_DISPLAY = 90
+VIRTUAL_DISPLAY_END = 200
 
 
 def virtual_display(width, height):
@@ -28,7 +31,7 @@ def virtual_display(width, height):
     try:
         authority = str(Path(temporary.name) / 'Xauthority')
         Path(authority).touch(mode=0o600)
-        for number in range(90, 200):
+        for number in range(FIRST_VIRTUAL_DISPLAY, VIRTUAL_DISPLAY_END):
             if Path(f'/tmp/.X{number}-lock').exists() or Path(f'/tmp/.X11-unix/X{number}').exists():
                 continue
             display = f':{number}'
@@ -49,7 +52,7 @@ def virtual_display(width, height):
                     processes.append(subprocess.Popen(['openbox', '--sm-disable'],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
                     return temporary, processes
-                time.sleep(0.02)
+                time.sleep(DISPLAY_STARTUP_POLL_SECONDS)
             if process.poll() is None:
                 process.terminate()
                 process.wait(timeout=DISPLAY_EXIT_TIMEOUT_SECONDS)

@@ -15,6 +15,8 @@ from common.user_approvals import approvals
 
 # Module policy and limits (preserve defaults unless intentionally tuning).
 MAX_PACKAGE_REASON_CHARS = 1000
+DOWNLOAD_CANCEL_POLL_SECONDS = 0.1
+PARENT_CANCEL_POLL_SECONDS = 0.05
 
 log = logging.getLogger(__name__)
 SCRIPT = Path(__file__).resolve().parents[2] / 'scripts' / 'download_sandbox_wheels.sh'
@@ -64,7 +66,7 @@ def download_and_install(manager, session, packages, ctx):
             failure = None
             try:
                 while process.poll() is None:
-                    if ctx.cancel_event.wait(0.1):
+                    if ctx.cancel_event.wait(DOWNLOAD_CANCEL_POLL_SECONDS):
                         failure = 'cancelled'
                         break
                     if time.monotonic() >= deadline:
@@ -122,7 +124,7 @@ class PackageBudgetCancellation:
             remaining = end - time.monotonic()
             if remaining <= 0:
                 return False
-            if self.parent.wait(min(remaining, .05)):
+            if self.parent.wait(min(remaining, PARENT_CANCEL_POLL_SECONDS)):
                 return True
         return True
 

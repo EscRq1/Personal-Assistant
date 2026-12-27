@@ -55,6 +55,9 @@ MAX_PENALIZED_STAGES = 3
 MAX_PLAN_STAGES = 6
 MAX_MANUAL_CHECKPOINTS_PER_STAGE = 3
 CONTEXT_RESERVE_TOKENS = 4096
+MAX_TASK_EVENTS = 128
+MIN_RECOVERY_CHILDREN = 2
+MAX_RECOVERY_CHILDREN = 3
 
 log = logging.getLogger(__name__)
 _journal_lock = threading.RLock()
@@ -116,7 +119,7 @@ TASK_TOOLS = [
     obj_schema("retry_node", "Choose a normal retry when backend requires node recovery and lists retry as available. Shares the retry reserve; allowance is assigned by the backend.",
                {"node_id": STR, "stage_id": STR, "summary": STR}, ("node_id",)),
     obj_schema("decompose_node", "Choose decomposition only when backend requires node recovery and lists decomposition as available. Supply 2–3 child tasks; backend assigns budgets, inherits dependencies and preserves importance. stage_id and summary are optional metadata.",
-               {"node_id": STR, "stage_id": STR, "summary": STR, "children": {"type": "array", "minItems": 2, "maxItems": 3,
+               {"node_id": STR, "stage_id": STR, "summary": STR, "children": {"type": "array", "minItems": MIN_RECOVERY_CHILDREN, "maxItems": MAX_RECOVERY_CHILDREN,
                 "items": {**DAG_SCHEMA["properties"]["nodes"]["items"],
                           "properties": {k: v for k, v in DAG_SCHEMA["properties"]["nodes"]["items"]["properties"].items() if k not in {"stage", "predecessors"}},
                           "required": ["id", "task", "flags"]}}}, ("node_id", "children")),
@@ -217,7 +220,7 @@ class AgentControl:
         self.started = time.monotonic()
         self.flags = set()
         self.active_flags = set()
-        self.events = deque(maxlen=128)
+        self.events = deque(maxlen=MAX_TASK_EVENTS)
         self.call_counts = Counter()
         self.routing_counts = Counter()
         self.routing_intent_counts = Counter()
@@ -631,7 +634,7 @@ class AgentControl:
             schema["function"]["description"] += " " + self.penalty_notice()
         if self.routing_penalty == "skip_explore":
             steps = schema["function"]["parameters"]["properties"]["steps"]
-            steps["maxItems"] = 3
+            steps["maxItems"] = MAX_PENALIZED_STAGES
             phases = steps["items"]["properties"]["phase"]["enum"]
             phases.remove("explore")
         return [schema]
@@ -1592,7 +1595,7 @@ class AgentControl:
                 raise ValueError(f"{action} unavailable; allowed recovery options: {options}")
             if action == "decompose":
                 children = args["children"]
-                if not isinstance(children, list) or not 2 <= len(children) <= 3:
+                if not isinstance(children, list) or not MIN_RECOVERY_CHILDREN <= len(children) <= MAX_RECOVERY_CHILDREN:
                     raise ValueError("decompose_node requires 2–3 child tasks")
                 child_schema = schema["properties"]["children"]["items"]
                 for child in children:

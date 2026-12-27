@@ -9,6 +9,7 @@ from PIL import ImageChops, ImageDraw, ImageFont
 VISUAL_MASK_THRESHOLD = 12
 TARGET_MATCH_THRESHOLD = 0.45
 TARGET_MATCH_MARGIN = 0.12
+VISUAL_HISTORY_SIZE = 8
 
 
 def overlap(a, b):
@@ -40,7 +41,7 @@ class Tracker:
         self.counter = 0
         self.previous = {}
         self.window = None
-        self.history = deque(maxlen=8)
+        self.history = deque(maxlen=VISUAL_HISTORY_SIZE)
         self.preview = None
         self.change = None
         self.current = {}

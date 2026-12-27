@@ -17,6 +17,8 @@ from resources.reasoning_capabilities import EffortDiscovery, load_overrides
 HEALTH_PROBE_TIMEOUT_SECONDS = 2
 DEFAULT_LAUNCH_TIMEOUT_SECONDS = 180
 PROCESS_EXIT_TIMEOUT_SECONDS = 10
+STARTUP_POLL_SECONDS = 0.2
+GROUP_EXIT_POLL_SECONDS = 0.05
 
 
 def executable(path):
@@ -107,7 +109,7 @@ class RouterProcess:
                             return
                     except (requests.ConnectionError, requests.Timeout):
                         pass
-                    time.sleep(0.2)
+                    time.sleep(STARTUP_POLL_SECONDS)
                 raise TimeoutError(f"{self.name} did not become ready within {timeout}s")
             except BaseException:
                 self.kill()
@@ -143,7 +145,7 @@ class RouterProcess:
                             pass
                     if time.monotonic() > deadline:
                         raise TimeoutError(f"Server session {sid} still active: {remaining}")
-                    time.sleep(0.05)
+                    time.sleep(GROUP_EXIT_POLL_SECONDS)
             self.process = self.process_group_id = None
             atexit.unregister(self.terminate)
 

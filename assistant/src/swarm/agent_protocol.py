@@ -52,7 +52,7 @@ TASK_SCHEMA = {"type": "object", "properties": {
         "description": "Rounds for one action each, retries and a final report."},
     "research_questions": {"type": "array", "maxItems": MAX_RESEARCH_QUESTIONS,
         "items": {"type": "string", "minLength": 1, "maxLength": MAX_RESEARCH_QUESTION_CHARS},
-        "description": "Explorer only: focused questions for evidence coverage checks."},
+        "description": "Explorer only: focused questions for evidence coverage checks. Set worker_type=explorer on the delegate_worker call, delegate_workers batch, or individual batch assignment."},
     "preflight": {"type": "array", "maxItems": MAX_CHECKS, "items": CHECK_SCHEMA},
     "acceptance": {"type": "array", "maxItems": MAX_CHECKS, "items": CHECK_SCHEMA},
     "resume_from": {"type": "object", "properties": {

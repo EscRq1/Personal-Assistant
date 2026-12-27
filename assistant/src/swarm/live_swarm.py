@@ -19,6 +19,9 @@ from swarm.worker_types import validate_parent_messages
 # Module policy and limits (preserve defaults unless intentionally tuning).
 COMMAND_POLL_SECONDS = 0.05
 MAX_JOURNAL_BYTES = 12000
+COMMAND_COMPLETION_POLL_SECONDS = 0.02
+MAX_CONTROL_ERROR_CHARS = 4000
+MAX_BOARD_TASK_CHARS = 1600
 
 CONTROL_NAMES = {"worker_messages", "delegate_worker", "delegate_workers", "workers_status", "inspect_worker", "review_worker",
                  "interrupt_worker", "collect_worker", "collect_workers", "swarm_exec", "finish_swarm", "refresh_candidate"}
@@ -52,7 +55,7 @@ def live_tools():
     schemas.append({"type": "function", "function": {"name": "finish_swarm",
         "description": "Close this session and publish candidate_workspace and journals for inspection via "
                        "sandbox_exec. Normally all tasks must finish and be reviewed. cancel_running=true "
-                       "stops unfinished tasks and saves partial work. Your conversation continues.",
+                       "stops unfinished tasks and saves partial work. Example: collect finished tasks, run integration checks with swarm_exec, then finish_swarm. Your conversation continues.",
         "parameters": {"type": "object", "properties": {
             "cancel_running": {"type": "boolean", "default": False}}, "additionalProperties": False}}})
     return schemas
@@ -185,7 +188,7 @@ class LiveSwarm(WorkerPool):
                 self._checkpoint_board()
                 future.set_result(value)
             except Exception as exc:
-                future.set_result({"error": "swarm_control_failed", "message": str(exc)[:4000]})
+                future.set_result({"error": "swarm_control_failed", "message": str(exc)[:MAX_CONTROL_ERROR_CHARS]})
             finally:
                 if self.progress.snapshot("orchestrator").get("phase") != "orchestrating":
                     self.progress.set("orchestrator", "orchestrating", len(self.tasks),
@@ -197,7 +200,7 @@ class LiveSwarm(WorkerPool):
         # exact assignment, checks, and evidence without relying on old turns.
         for task_id, item in self.tasks.items():
             task = board["tasks"][task_id]
-            task["task"] = item["assignment"].task[:1600]
+            task["task"] = item["assignment"].task[:MAX_BOARD_TASK_CHARS]
             task["iterations_allocated"] = item["assignment"].iterations
             task["acceptance_checks"] = len(item["assignment"].acceptance)
             task["preflight_checks"] = len(item["assignment"].preflight)
@@ -229,7 +232,7 @@ class LiveSwarm(WorkerPool):
         try:
             self.commands.put((name, args, future))
             while not future.done():
-                if self.ended.wait(0.02) and not future.done():
+                if self.ended.wait(COMMAND_COMPLETION_POLL_SECONDS) and not future.done():
                     value = {"session_ended": True, "result": self.result}
                     return value
             value = future.result()

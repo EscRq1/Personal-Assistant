@@ -12,6 +12,9 @@ MODEL_PROBE_TIMEOUT_SECONDS = 5
 DRAIN_WAIT_SECONDS = 1.5
 SLOT_PROBE_TIMEOUT_SECONDS = 0.5
 BASALT_MODELS_TIMEOUT_SECONDS = 3
+CONTROL_POLL_SECONDS = 0.05
+DRAIN_POLL_SECONDS = 0.05
+MODEL_LOAD_POLL_SECONDS = 0.2
 
 # Support both direct script execution and package imports.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -82,7 +85,7 @@ class NativeRouter(RouterProcess):
         done = threading.Event()
 
         def watch():
-            while not done.wait(0.05):
+            while not done.wait(CONTROL_POLL_SECONDS):
                 if cancel.is_set():
                     self.kill()
                     return
@@ -117,7 +120,7 @@ class NativeRouter(RouterProcess):
                     return True
             except (requests.RequestException, ValueError):
                 pass
-            time.sleep(0.05)
+            time.sleep(DRAIN_POLL_SECONDS)
         return False
 
     def _control(self, operation, model):
@@ -128,7 +131,7 @@ class NativeRouter(RouterProcess):
             response = self.http.post(self.url + "/v1/" + operation, json={"model": model},
                                       timeout=self.load_timeout)
             if response.status_code == 409 and time.monotonic() < deadline:
-                time.sleep(0.2)
+                time.sleep(MODEL_LOAD_POLL_SECONDS)
                 continue
             if response.status_code != 200:
                 raise RuntimeError(f"{self.name} {operation} {model}: HTTP {response.status_code} "

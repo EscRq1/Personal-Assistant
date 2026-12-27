@@ -10,6 +10,8 @@ from colorama import Fore
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 300
 MODEL_LIST_TIMEOUT_SECONDS = 10
 MODEL_OPERATION_TIMEOUT_SECONDS = 30
+MODEL_SWITCH_POLL_SECONDS = 0.5
+MODEL_LOAD_POLL_SECONDS = 0.2
 
 
 class GPUResource(str, Enum):
@@ -128,7 +130,7 @@ class ResourceManager:
                 if status != "loading":
                     return False
 
-                time.sleep(0.5)
+                time.sleep(MODEL_SWITCH_POLL_SECONDS)
 
             raise TimeoutError(
                 f"Timed out waiting for {model_name} to load"
@@ -176,7 +178,7 @@ class ResourceManager:
                 )
                 return
 
-            time.sleep(0.2)
+            time.sleep(MODEL_LOAD_POLL_SECONDS)
 
         raise TimeoutError(
             f"Timed out waiting for '{model_name}' to unload"
@@ -220,7 +222,7 @@ class ResourceManager:
                     f"{model_name}: {exc}"
                 )
 
-            time.sleep(0.5)
+            time.sleep(MODEL_SWITCH_POLL_SECONDS)
 
         raise TimeoutError(
             f"Timed out waiting for llama.cpp model "
@@ -249,7 +251,7 @@ class ResourceManager:
                 raise
 
         # Give the server time to tear down CUDA allocations.
-        time.sleep(0.5)
+        time.sleep(MODEL_SWITCH_POLL_SECONDS)
 
     # ============================================================
     # Model allocation

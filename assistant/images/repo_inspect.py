@@ -25,14 +25,6 @@ IMPORTS = {"import_statement", "import_from_statement", "preproc_include"}
 IDENTS = {"identifier", "property_identifier", "field_identifier", "type_identifier"}
 
 
-@lru_cache(maxsize=PARSER_CACHE_SIZE)
-def parser_for(lang):
-    from tree_sitter import Language, Parser
-    module = __import__("tree_sitter_" + ("typescript" if lang == "tsx" else lang))
-    attr = "language_" + lang if lang in ("typescript", "tsx") else "language"
-    return Parser(Language(getattr(module, attr)()))
-
-
 # Syntax-only hints. Keep the list conservative and make every omission reversible.
 COMMON_TARGETS = {
     "python": {"print", "len", "str", "int", "bool", "float", "list", "dict", "set",
@@ -51,6 +43,14 @@ PAGE_BYTES = 8_000
 SOURCE_BYTES = 12_000
 
 BATCH_BYTES = 24_000
+
+
+@lru_cache(maxsize=PARSER_CACHE_SIZE)
+def parser_for(lang):
+    from tree_sitter import Language, Parser
+    module = __import__("tree_sitter_" + ("typescript" if lang == "tsx" else lang))
+    attr = "language_" + lang if lang in ("typescript", "tsx") else "language"
+    return Parser(Language(getattr(module, attr)()))
 
 
 def text(node):

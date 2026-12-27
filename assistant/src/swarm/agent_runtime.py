@@ -25,6 +25,10 @@ MAX_TOOL_RECOVERY_ATTEMPTS = 2
 MAX_ACCEPTANCE_REPAIR_ATTEMPTS = 2
 MAX_PROGRESS_NOTE_CHARS = 2000
 MAX_CONTINUATION_FIELD_CHARS = 6000
+MAX_ENCODED_TOOL_OUTPUT_CHARS = 15000
+REPORT_DEADLINE_RESERVE_SECONDS = 60
+MAX_UNSTRUCTURED_RESULT_CHARS = 16000
+MAX_WORKER_ERROR_CHARS = 4000
 
 log = logging.getLogger(__name__)
 _active_lock = threading.Lock()
@@ -302,7 +306,7 @@ class WorkerRuntime:
                 progress.telemetry.tool_finish(name, call, value)
             encoded = json.dumps(value, ensure_ascii=False)
             if len(encoded) > MAX_PROGRESS_PAYLOAD_CHARS:
-                encoded = json.dumps({"truncated": True, "output": encoded[:15000]})
+                encoded = json.dumps({"truncated": True, "output": encoded[:MAX_ENCODED_TOOL_OUTPUT_CHARS]})
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": encoded})
             checkpoint(journal / "transcript.json", messages)
             checkpoint(journal / "progress.json", progress.snapshot(name))
@@ -337,7 +341,7 @@ class WorkerRuntime:
                         break
                     remaining = task.iterations - iteration
                     deadline = getattr(cancel, "batch_deadline", None)
-                    near_deadline = deadline is not None and deadline-time.monotonic() <= 60 + getattr(cancel, "package_reserve_seconds", 0)
+                    near_deadline = deadline is not None and deadline-time.monotonic() <= REPORT_DEADLINE_RESERVE_SECONDS + getattr(cancel, "package_reserve_seconds", 0)
                     # Append only significant budget updates; preserve exact message history.
                     if remaining in {1, 2, max(3, task.iterations // 2)} or (near_deadline and not warned_deadline):
                         budget_note = f"Round {iteration+1}/{task.iterations}; {remaining} rounds remain."
@@ -371,7 +375,7 @@ class WorkerRuntime:
                         try:
                             report = completion(json.loads(content))
                         except (ValueError, TypeError):
-                            result["result"] = content[:16000]
+                            result["result"] = content[:MAX_UNSTRUCTURED_RESULT_CHARS]
                             # A recoverable protocol mistake is not a final answer.
                             # Spend only already-allocated rounds, and never execute
                             # tool-shaped text scraped from an assistant response.
@@ -466,7 +470,7 @@ class WorkerRuntime:
             if not cancel.is_set():
                 log.exception("Worker %s failed", name)
             capacity = "context_capacity_stop" in adaptive.active_flags
-            blocked("cancelled" if cancel.is_set() else "context_capacity" if capacity else "worker_error", str(exc)[:4000],
+            blocked("cancelled" if cancel.is_set() else "context_capacity" if capacity else "worker_error", str(exc)[:MAX_WORKER_ERROR_CHARS],
                     "cancelled" if cancel.is_set() else "partial" if capacity else "failed")
         finally:
             self.chat.close(name)
@@ -566,8 +570,8 @@ class WorkerRuntime:
                 value = request_package(args, approval_ctx, manager=manager, session=session)
             for field in ("stdout", "stderr"):
                 if len(value.get(field, "")) > MAX_CONTINUATION_FIELD_CHARS:
-                    value[field] = value[field][:6000]
+                    value[field] = value[field][:MAX_CONTINUATION_FIELD_CHARS]
                     value[field + "_truncated"] = True
             return value
         except Exception as exc:
-            return {"error": "tool_failed", "message": str(exc)[:4000]}
+            return {"error": "tool_failed", "message": str(exc)[:MAX_WORKER_ERROR_CHARS]}

@@ -19,6 +19,8 @@ from swarm.agent_config import EXPLORER_SLOT_COUNT
 HTTP_PROBE_SECONDS = 3
 POLL_SECONDS = 0.25
 TEMPLATE_TOKEN_MARGIN = 32
+DRAFT_CAPABILITY_PROBE_TIMEOUT_SECONDS = 10
+SERVER_STOP_TIMEOUT_SECONDS = 5
 
 
 def server_command(config, binary, model):
@@ -105,7 +107,7 @@ class ExplorerService:
                 env = server_environment(binary)
                 if config.speculation == "dflash2":
                     help_text = subprocess.run([binary, "--help"], env=env, capture_output=True,
-                                               text=True, timeout=10, check=True)
+                                               text=True, timeout=DRAFT_CAPABILITY_PROBE_TIMEOUT_SECONDS, check=True)
                     if "draft-dflash2" not in help_text.stdout + help_text.stderr:
                         raise RuntimeError("Explorer llama-server build does not support DFlash2")
                 self.process = subprocess.Popen(server_command(config, binary, model), env=env,
@@ -195,7 +197,7 @@ class ExplorerService:
             if process is not None and process.poll() is None:
                 process.terminate()
                 try:
-                    process.wait(timeout=5)
+                    process.wait(timeout=SERVER_STOP_TIMEOUT_SECONDS)
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 MAX_APPROVAL_REASON_CHARS = 1000
 
 APPROVAL_SECONDS = 300
+APPROVAL_POLL_SECONDS = 0.05
 
 
 TOOL_ACCESS = {
@@ -128,7 +129,7 @@ class ApprovalBroker:
                 if ctx.cancel_event.is_set():
                     status = 'cancelled'
                     break
-                if pending.event.wait(0.05):
+                if pending.event.wait(APPROVAL_POLL_SECONDS):
                     status = 'approved' if pending.decision else 'denied'
                     break
             if ctx.cancel_event.is_set():

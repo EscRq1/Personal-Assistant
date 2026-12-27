@@ -16,6 +16,12 @@ from .session import SandboxSession
 log = logging.getLogger(__name__)
 CONTAINER_PREFIX = "assistant-sandbox-exec-"
 LABEL = "io.assistant.sandbox.owner"
+CONTROL_STDOUT_BYTES = 32_000
+CONTROL_STDERR_BYTES = 16_000
+CREATE_STDOUT_BYTES = 1024
+CONTAINER_REMOVE_ATTEMPTS = 2
+CONTAINER_NOFILE_LIMIT = "1024:1024"
+CONTAINER_SHM_SIZE = "64m"
 
 
 class DockerExecutor:
@@ -38,9 +44,9 @@ class DockerExecutor:
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
                 "--pids-limit", str(c.pids_limit), "--memory", c.memory_limit,
                 "--memory-swap", c.memory_limit, "--cpus", str(c.cpu_limit),
-                "--ulimit", "nofile=1024:1024", "--ulimit", "core=0:0",
+                "--ulimit", f"nofile={CONTAINER_NOFILE_LIMIT}", "--ulimit", "core=0:0",
                 "--tmpfs", f"/tmp:rw,nosuid,nodev,size={c.tmpfs_size},mode=1777",
-                "--shm-size", "64m", "--mount", stream.getvalue(),
+                "--shm-size", CONTAINER_SHM_SIZE, "--mount", stream.getvalue(),
                 "--workdir", "/workspace", "--user", f"{c.uid}:{c.gid}",
                 "--env", "HOME=/tmp", "--env", "TMPDIR=/tmp",
                 "--env", "MPLCONFIGDIR=/tmp/matplotlib", "--env", "PYTHONUNBUFFERED=1",
@@ -59,12 +65,12 @@ class DockerExecutor:
     def _control(self, *args: str) -> ExecutionResult:
         return run_bounded([self.config.docker_binary, *args],
                            timeout=self.config.control_timeout,
-                           stdout_limit=32_000, stderr_limit=16_000)
+                           stdout_limit=CONTROL_STDOUT_BYTES, stderr_limit=CONTROL_STDERR_BYTES)
 
     def _remove(self, name: str) -> bool:
         # Verify absence; a successful client exit alone is insufficient if the
         # daemon disappeared during cleanup. Retry one failed removal.
-        for _ in range(2):
+        for _ in range(CONTAINER_REMOVE_ATTEMPTS):
             removed = self._control("rm", "--force", "--volumes", name)
             if removed.exit_code == 0:
                 return True
@@ -91,7 +97,7 @@ class DockerExecutor:
             # Finish create before start, so cancellation cannot race a late
             # docker run create/start. create is bounded by control_timeout.
             created = run_bounded(self.create_args(session, name, command),
-                                  timeout=c.control_timeout, stdout_limit=1024,
+                                  timeout=c.control_timeout, stdout_limit=CREATE_STDOUT_BYTES,
                                   stderr_limit=c.max_stderr_bytes)
             uncertain_create = created.timed_out
             if created.exit_code != 0:

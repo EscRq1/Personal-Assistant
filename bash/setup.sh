@@ -278,10 +278,13 @@ if (( CONFIGURE_ONLY )); then
   save_settings
   exit 0
 fi
+# Installation defaults (only evaluated in executable, non-configure-only mode).
+PY_BIN="${PYTHON:-python3}"
+NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
+NVM_INSTALL_VERSION="v0.39.7"
 echo "==> Personal-Assistant setup"
 
 # ---------------------------------------------------------------- Python
-PY_BIN="${PYTHON:-python3}"
 if ! command -v "$PY_BIN" >/dev/null 2>&1; then
   echo "ERROR: $PY_BIN not found. Install Python 3.12+ first." >&2
   exit 1
@@ -311,13 +314,12 @@ if ! python assistant/src/resources/ettin_reranker.py --download; then
 fi
 
 # ---------------------------------------------------------------- Node
-NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
 if [ ! -s "$NVM_DIR/nvm.sh" ]; then
   echo "==> nvm not found; installing to $NVM_DIR"
   if command -v curl >/dev/null 2>&1; then
-    curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.7/install.sh | bash
+    curl -o- "https://raw.githubusercontent.com/nvm-sh/nvm/${NVM_INSTALL_VERSION}/install.sh" | bash
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.7/install.sh | bash
+    wget -qO- "https://raw.githubusercontent.com/nvm-sh/nvm/${NVM_INSTALL_VERSION}/install.sh" | bash
   else
     echo "ERROR: need curl or wget to install nvm." >&2
     exit 1

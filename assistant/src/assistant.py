@@ -52,6 +52,8 @@ WEB_RESULT_LIMIT = 5
 DEFAULT_MEMORY_TOKENS = DEFAULT_RECALL_TOKENS
 WEB_COMPRESSION_THRESHOLD_TOKENS = 8000
 WEB_COMPRESSION_MAX_TOKENS = 4096
+OBSERVER_ABORT_GRACE_SECONDS = 0.5
+OBSERVER_ABORT_TERMINATE_SECONDS = 0.5
 
 # Request-scoped context propagated through asyncio.to_thread().
 _execution_context = ContextVar("execution_context", default=None)
@@ -2349,8 +2351,8 @@ class ExecutionContext:
     async def abort_event_observer(
         self,
         controller,
-        graceful_timeout=0.5,
-        terminate_timeout=0.5,
+        graceful_timeout=OBSERVER_ABORT_GRACE_SECONDS,
+        terminate_timeout=OBSERVER_ABORT_TERMINATE_SECONDS,
     ):
         """Kill prefill immediately; disconnect decoding before escalating."""
         while not self.cancel_event.is_set():
