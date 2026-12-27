@@ -53,22 +53,24 @@ def worker_control_tools(config):
 
     task = deepcopy(TASK_SCHEMA)
     task["properties"]["iterations"]["maximum"] = config.max_iterations
-    worker_id = {"type": "string", "description": "Idle slot such as worker1. Omit for automatic placement."}
+    worker_id = {"type": "string", "description": "Idle GPU worker (e.g. worker1) or CPU explorer (explorer1 or explorer2). For an explorer ID explicitly use worker_type=explorer on the assignment or batch; otherwise omit worker_id for auto-placement."}
     source_task = {"type": "string", "description": "Finished task in this swarm, e.g. agent1. Excludes resume_from."}
     worker_type = {"type": "string", "enum": list(WORKER_TYPES), "default": STANDARD,
                    "description": ("standard: 64k GPU slot; forked: 128k GPU slot with main transcript; explorer: separate 64k CPU research slot, web/memory only, no files. Explorer budgets are backend allocated; assignment iterations are ignored. " + EXPLORER_DELEGATION_GUIDANCE)}
     batch_item = deepcopy(task)
-    batch_item["properties"].update(worker_id=worker_id, source_task=source_task, worker_type=worker_type)
+    item_worker_type = {k: v for k, v in worker_type.items() if k != "default"}
+    item_worker_type["description"] = "If omitted, inherits the batch worker_type. Use explorer with research_questions or explorer slot IDs. " + item_worker_type["description"]
+    batch_item["properties"].update(worker_id=worker_id, source_task=source_task, worker_type=item_worker_type)
     return [
         deepcopy(CHAT_TOOL),
         function("delegate_workers", "Start independent tasks together. After partial launch retry only the "
-                                     "assignments listed in unstarted_indices (zero-based). " + EXPLORER_DELEGATION_GUIDANCE, {
+                                     "assignments listed in unstarted_indices (zero-based). Set worker_type=explorer on the batch or individual explorer assignment; omitted item types inherit the batch type. Prefer automatic placement. " + EXPLORER_DELEGATION_GUIDANCE, {
                      "shared_context": BRIEF, "worker_type": worker_type,
                      "assignments": {"type": "array", "items": batch_item, "minItems": 1,
                                      "maxItems": max(1, min(config.max_agents, len(config.workers)) + (config.explorers.slots if config.explorers.enabled else 0))}},
                  ("assignments",)),
         function("delegate_worker", "Start one task from the current candidate or a saved snapshot. "
-                                    "Returns immediately. For explorer use research_questions, no file/command checks or resume_from. " + EXPLORER_DELEGATION_GUIDANCE, {
+                                    "Returns immediately. For explorer set worker_type=explorer and use research_questions; omit worker_id for automatic placement. No file/command checks or resume_from. " + EXPLORER_DELEGATION_GUIDANCE, {
                      "worker_id": worker_id, "shared_context": BRIEF,
                      "assignment": task, "source_task": source_task, "worker_type": worker_type},
                  ("assignment",)),
@@ -96,12 +98,12 @@ def worker_control_tools(config):
                      "task_id": {"type": "string"}, "path": {"type": "string"}}, ("task_id",)),
         function("collect_worker", "Review a finished task. Use integrate for conflict-free changes to the "
                                    "candidate. Resolve conflicts via swarm_exec. Use reference for findings "
-                                   "or discard to reject work without copying files. Explorer results use reference or discard; reference returns the full research report.", {
+                                   "or discard to reject work without copying files. Explorer results use reference or discard; reference returns the full research report. Source-only citations lack verified passages; unverified_findings are leads, not verified facts.", {
                      "task_id": {"type": "string"},
                      "action": {"type": "string", "enum": ["integrate", "reference", "discard"]},
                      "reason": {"type": "string", "description": "Required for reference or discard."}},
                  ("task_id", "action")),
-        function("collect_workers", "Review multiple finished tasks together. Use collect_worker when collecting only one task.", {
+        function("collect_workers", "Review multiple finished tasks together. Use collect_worker when collecting only one task. For explorer reports, distinguish passage-verified citations, source-only citations, and unverified leads.", {
             "task_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1,
                          "description": "Finished task IDs, for example agent1, agent2."},
             "action": {"type": "string", "enum": ["integrate", "reference", "discard"]},
@@ -670,6 +672,20 @@ class WorkerPool(WorkerRuntime):
             raise ValueError("shared_context must be text of at most 6000 characters")
         if len(self.tasks) + len(requests) > self.config.orchestrator.max_tasks:
             raise ValueError("Batch exceeds remaining task budget")
+        def pool_mismatch(name, requested):
+            actual = self.slots[name].get("worker_type", STANDARD)
+            expected = "explorer" if actual == EXPLORER else "standard or forked (GPU)"
+            return ValueError(f"Worker ID belongs to a different slot pool: {name} requires worker_type={expected}; "
+                              f"requested {requested}. Set the assignment/batch worker_type appropriately, "
+                              "or omit worker_id for automatic placement.")
+
+        # Reject a known CPU slot/type mismatch before lazily attaching GPU sessions.
+        for request in requests:
+            name = request.get("worker_id")
+            requested = normalize_worker_type(request.get("worker_type"))
+            if (isinstance(name, str) and name in self.slots
+                    and self.slots[name].get("worker_type") == EXPLORER and requested != EXPLORER):
+                raise pool_mismatch(name, requested)
         # Actual live sessions start with only the independent CPU descriptors.
         if getattr(self, "_gpu_stack", None) is not None and any(
                 normalize_worker_type(r.get("worker_type")) != EXPLORER for r in requests):
@@ -688,7 +704,7 @@ class WorkerPool(WorkerRuntime):
                 if name not in free:
                     raise ValueError("Unknown, unavailable, busy or duplicate worker ID")
                 if not compatible(name, normalize_worker_type(request.get("worker_type"))):
-                    raise ValueError("Worker ID belongs to a different slot pool")
+                    raise pool_mismatch(name, normalize_worker_type(request.get("worker_type")))
                 free.remove(name)
                 chosen[index] = name
         # Reserve large slots for forked requests before automatic standard
@@ -732,7 +748,7 @@ class WorkerPool(WorkerRuntime):
                 if not any(has_tool_access(self.ctx, kind) for kind in ("web", "memory")):
                     raise ValueError("Grant web or memory access before delegating an explorer")
             elif task.research_questions:
-                raise ValueError("research_questions belongs to explorer assignments")
+                raise ValueError("research_questions belongs to explorer assignments; set worker_type=explorer on the assignment or batch")
             prior = None
             if source is not None:
                 if task.resume_from:

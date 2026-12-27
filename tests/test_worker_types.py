@@ -26,6 +26,9 @@ class WorkerTypeTests(unittest.TestCase):
             self.assertEqual(properties["worker_type"]["default"], "standard")
         batch = schemas["delegate_workers"]["function"]["parameters"]["properties"]["assignments"]["items"]
         self.assertIn("worker_type", batch["properties"])
+        self.assertNotIn("default", batch["properties"]["worker_type"])
+        self.assertIn("inherits the batch worker_type", batch["properties"]["worker_type"]["description"])
+        self.assertIn("explorer1 or explorer2", batch["properties"]["worker_id"]["description"])
         self.assertEqual(normalize_worker_type(None), STANDARD)
         self.assertEqual(context_size_for(STANDARD), 65536)
         self.assertEqual(context_size_for(EXPLORER), 65536)

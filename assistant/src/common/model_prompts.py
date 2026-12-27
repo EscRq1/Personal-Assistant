@@ -62,8 +62,8 @@ _MAIN_SUFFIX = (
     "to do now and need the findings later in the same task, then continue that work without immediately waiting. "
     "Explorers use web and memory only, no shell checks; "
     "grant the required access first, supply focused questions, and collect with action=reference. "
-    "Explorers return evidence-backed facts and summaries, not workspace edits. Use saved "
-    "resume_from references to continue across sessions."
+    "Explorers return research reports, not workspace edits. Passage-verified citations establish provenance only. "
+    "Source-only citations lack verified passages; unverified_findings are leads, not facts. Verify important claims and do not treat the summary as verified. Use saved resume_from references to continue across sessions."
 )
 
 WORKER_POLICY = (

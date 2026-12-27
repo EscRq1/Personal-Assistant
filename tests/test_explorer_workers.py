@@ -15,7 +15,8 @@ from swarm.agent_protocol import assignment
 from swarm.agent_orchestrator import WorkerPool
 from swarm.agent_runtime import ProgressReporter
 from swarm.explorer_runtime import (run_explorer, validate_report, retrieve, index_evidence,
-                                  evidence_record, ReportValidationError, MAX_PASSAGE_CHARS)
+                                  evidence_record, ReportValidationError, MAX_PASSAGE_CHARS,
+                                  task_tools, TOOLS, MAX_SOURCE_CHARS, resolve_passage)
 from resources.explorer_service import ExplorerService, ExplorerGenerationLimit, server_command
 
 QUOTE = "The installed version is 1.7B."
@@ -41,18 +42,33 @@ class ExplorerTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ExplorerConfig.load(invalid)
 
-    def test_acceptance_rejects_fake_passages_and_missing_questions(self):
-        self.assertEqual(validate_report(REPORT, {"q1": "Version?"}, {"e1": index_evidence("e1", SOURCE)})["verification_status"], "passed")
-        for bad in (dict(REPORT, facts=[dict(REPORT["facts"][0], passage_id="e2:p1")]),
-                    dict(REPORT, facts=[dict(REPORT["facts"][0], quote="Fabricated evidence")]),
-                    dict(REPORT, facts=[dict(REPORT["facts"][0], evidence_id="fake")]),
-                    dict(REPORT, facts=[])):
-            with self.assertRaises(ValueError):
-                validate_report(bad, {"q1": "Version?"}, {"e1": index_evidence("e1", SOURCE)})
-        with self.assertRaises(ValueError):
-            validate_report(REPORT, {"q1": "Version?", "q2": "Other?"}, {"e1": index_evidence("e1", SOURCE)})
-        partial = dict(REPORT, status="partial", unanswered={"q2": "No result"})
-        self.assertEqual(validate_report(partial, {"q1": "Version?", "q2": "Other?"}, {"e1": index_evidence("e1", SOURCE)})["status"], "partial")
+    def test_acceptance_downgrades_bad_citations_and_derives_coverage(self):
+        evidence = {"e1": index_evidence("e1", SOURCE)}
+        questions = {"q1": "Version?"}
+        self.assertEqual(validate_report(REPORT, questions, evidence)["verification_status"], "passed")
+        fact = REPORT["facts"][0]
+        for pid in ("e2:p1", "", "e1:p9"):
+            report = validate_report(dict(REPORT, facts=[dict(fact, passage_id=pid)]), questions, evidence)
+            self.assertEqual(report["status"], "completed")
+            self.assertEqual(report["verification_status"], "partial")
+            self.assertEqual(report["facts"][0]["citation_status"], "source_only")
+            self.assertEqual(report["facts"][0]["quote"], "")
+        report = validate_report(dict(REPORT, facts=[dict(fact, quote="Fabricated evidence")]), questions, evidence)
+        self.assertEqual(report["facts"][0]["quote"], QUOTE)
+        for ident in ("none", "fake", ""):
+            report = validate_report(dict(REPORT, facts=[dict(fact, evidence_id=ident)]), questions, evidence)
+            self.assertEqual(report["status"], "partial")
+            self.assertEqual(report["facts"], [])
+            self.assertEqual(report["unverified_findings"][0]["citation_status"], "unverified")
+            self.assertIn("q1", report["unanswered"])
+        for facts in ([], None, ["malformed"]):
+            self.assertEqual(validate_report(dict(REPORT, facts=facts), questions, evidence)["status"], "partial")
+        report = validate_report(REPORT, {"q1": "Version?", "q2": "Other?"}, evidence)
+        self.assertEqual(report["status"], "partial")
+        self.assertIn("q2", report["unanswered"])
+        self.assertEqual(report["summary_verification"], "not_verified")
+        with self.assertRaises(ReportValidationError):
+            validate_report({}, questions, evidence)
 
     def test_passage_ids_exact_offsets_and_compaction(self):
         original = "Alpha " * 180 + "\nUnicode evidence: café. " + "Z" * 730
@@ -72,66 +88,94 @@ class ExplorerTests(unittest.TestCase):
         resolved = validate_report(report, {"q1": "Version?"}, {"e7": source})
         self.assertEqual(resolved["facts"][0]["quote"], chosen["text"])
 
-    def test_invalid_passage_preserves_valid_findings_and_exposes_specific_error(self):
+    def test_contiguous_ranges_exact_spans_and_canonical_deduplication(self):
+        original = "A" * MAX_SOURCE_CHARS
+        source = index_evidence("e11", {**SOURCE, "text": original})
+        evidence = {"e11": source}
+        questions = {"q1": "Version?"}
+        fact = dict(REPORT["facts"][0], evidence_id="e11", passage_id="e11:p4-e11:p7")
+        result = validate_report(dict(REPORT, facts=[fact]), questions, evidence)
+        self.assertEqual(result["verification_status"], "passed")
+        self.assertEqual(result["facts"][0]["quote"],
+                         original[source["passages"][3]["start"]:source["passages"][6]["end"]])
+        alternate = dict(fact, passage_id="e11:p4-p7")
+        self.assertEqual(validate_report(dict(REPORT, facts=[alternate]), questions, evidence)["facts"], result["facts"])
+        self.assertEqual(len(validate_report(dict(REPORT, facts=[fact, alternate]), questions, evidence)["facts"]), 1)
+        full = resolve_passage("e11", "e11:p1-p7", source)
+        self.assertEqual(full[1], original)
+        for invalid in ("e11:p3-p1", "e11:p1-e9:p2", "e11:p2-p999",
+                        "e11:p1,p3", "e11:p0-p1", "e9:p1-p2"):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(ValueError):
+                    resolve_passage("e11", invalid, source)
+                report = validate_report(dict(REPORT, facts=[dict(fact, passage_id=invalid)]), questions, evidence)
+                self.assertEqual(report["facts"][0]["citation_status"], "source_only")
+                self.assertEqual(report["facts"][0]["quote"], "")
+        with self.assertRaises(ValueError):
+            resolve_passage("e11", "e11:p1-p7", {**source, "passages": [p for p in source["passages"] if p["id"] != "e11:p2"]})
+
+    def test_task_question_schema_isolated_and_exact(self):
+        one = task_tools({"q1": "First?"})
+        two = task_tools({"q1": "First?", "q2": "Second?"})
+        def props(schemas):
+            return next(t["function"]["parameters"]["properties"] for t in schemas
+                        if t["function"]["name"] == "finish_exploration")
+        self.assertEqual(props(one)["facts"]["items"]["properties"]["question_id"]["enum"], ["q1"])
+        self.assertEqual(props(two)["facts"]["items"]["properties"]["question_id"]["enum"], ["q1", "q2"])
+        self.assertEqual(list(props(two)["unanswered"]["properties"]), ["q1", "q2"])
+        self.assertFalse(props(two)["unanswered"]["additionalProperties"])
+        self.assertNotIn("enum", props(TOOLS)["facts"]["items"]["properties"]["question_id"])
+        evidence = {"e1": index_evidence("e1", SOURCE)}
+        result = validate_report(dict(REPORT, facts=[dict(REPORT["facts"][0], question_id="pipeline_workflow")]),
+                                 {"q1": "First?", "q2": "Second?"}, evidence)
+        self.assertEqual(result["facts"], [])
+        self.assertIsNone(result["unverified_findings"][0]["question_id"])
+        result = validate_report(dict(REPORT, facts=[dict(REPORT["facts"][0], question_id=" FIRST? ")]),
+                                 {"q1": "First?", "q2": "Second?"}, evidence)
+        self.assertEqual(result["facts"][0]["question_id"], "q1")
+
+    def test_invalid_passage_preserves_valid_findings(self):
         questions = {"q1": "Version?", "q2": "Backend?"}
         evidence = {"e1": index_evidence("e1", SOURCE),
                     "e2": index_evidence("e2", {**SOURCE, "text": "CUDA is a supported backend."})}
         second = {"question_id": "q2", "finding": "CUDA supported", "evidence_id": "e2", "passage_id": "e1:p1"}
-        first = dict(REPORT, facts=[REPORT["facts"][0], second])
-        with self.assertRaises(ReportValidationError) as rejected:
-            validate_report(first, questions, evidence)
-        error = rejected.exception
-        self.assertEqual(error.errors[0]["index"], 1)
-        self.assertEqual(error.errors[0]["question_id"], "q2")
-        self.assertIn("e2:p1", error.errors[0]["reason"])
-        self.assertEqual(len(error.retained), 1)
-        fixed = dict(REPORT, facts=[dict(second, passage_id="e2:p1")])
-        accepted = validate_report(fixed, questions, evidence, error.retained)
+        accepted = validate_report(dict(REPORT, facts=[REPORT["facts"][0], second]), questions, evidence)
         self.assertEqual(accepted["status"], "completed")
-        self.assertEqual([f["quote"] for f in accepted["facts"]], [QUOTE, "CUDA is a supported backend."])
-        # An accidental resend of the retained row is safe and remains bounded.
-        accepted = validate_report(dict(fixed, facts=[REPORT["facts"][0], *fixed["facts"]]),
-                                   questions, evidence, error.retained)
-        self.assertEqual(len(accepted["facts"]), 2)
+        self.assertEqual(accepted["verification_status"], "partial")
+        self.assertEqual([f["quote"] for f in accepted["facts"]], [QUOTE, ""])
+        self.assertEqual(accepted["facts"][1]["citation_status"], "source_only")
+        self.assertEqual(accepted["acceptance_warnings"][0]["index"], 1)
 
-    def test_runtime_partial_repair_and_exhaustion(self):
+    def test_runtime_accepts_mixed_reports_without_retries(self):
         cfg = ExplorerConfig(max_tool_calls=1)
         ctx = SimpleNamespace(cancel_event=threading.Event(), web_access=True, memory_access=False)
         task = assignment({"task": "Find version and backend", "iterations": 4,
                            "research_questions": ["Version?", "Backend?"]}, 12, 4)
-        second = {"question_id": "q2", "finding": "CUDA supported", "evidence_id": "e2", "passage_id": "wrong"}
-        first = dict(REPORT, facts=[REPORT["facts"][0], second])
-        fixed = dict(REPORT, facts=[dict(second, passage_id="e2:p1")])
         rows = [SOURCE, {**SOURCE, "text": "CUDA is a supported backend."}]
-        for recover in (True, False):
+        for ident in ("none", "e2"):
             client = Mock()
-            snapshots = []
-            responses = iter([call("web_call", {"request": "version and backend"}), call("finish_exploration", first)] +
-                             ([call("finish_exploration", fixed)] if recover else
-                              [call("finish_exploration", dict(REPORT, facts=[second]))]*2))
-            def complete(messages, tools, cancel, **kwargs):
-                snapshots.append(json.loads(json.dumps(messages)))
-                return next(responses)
-            client.complete.side_effect = complete
+            second = {"question_id": "q2", "finding": "CUDA supported", "evidence_id": ident, "passage_id": "wrong"}
+            first = dict(REPORT, facts=[REPORT["facts"][0], second])
+            client.complete.side_effect = [call("web_call", {"request": "version and backend"}),
+                                           call("finish_exploration", first)]
             with tempfile.TemporaryDirectory() as directory, patch("swarm.explorer_runtime.retrieve", return_value=rows) as lookup:
                 result = run_explorer(Mock(), ctx, ctx.cancel_event, "agent1", task, Path(directory),
                                       client, ProgressReporter(ctx, "batch"), cfg)
                 lookup.assert_called_once()
                 self.assertEqual(result["budget"]["tool_calls_used"], 1)
-                self.assertEqual(result["budget"]["report_attempts_used"], 2 if recover else 3)
-                self.assertEqual(result["report_history"][0]["retained_count"], 1)
+                self.assertEqual(result["budget"]["report_attempts_used"], 1)
+                self.assertTrue(result["report_history"][0]["accepted"])
+                self.assertTrue(result["report_history"][0]["warnings"])
                 self.assertEqual(result["facts"][0]["quote"], QUOTE)
-                self.assertEqual(len(result["facts"]), 2 if recover else 1)
-                self.assertEqual(result["status"], "completed" if recover else "partial")
-                if not recover:
+                self.assertEqual(result["verification_status"], "partial")
+                self.assertEqual(result["status"], "completed" if ident == "e2" else "partial")
+                if ident == "none":
+                    self.assertEqual(len(result["facts"]), 1)
+                    self.assertEqual(result["unverified_findings"][0]["submitted_evidence_id"], "none")
                     self.assertIn("q2", result["unanswered"])
-                    self.assertNotIn("q1", result["unanswered"])
-                    self.assertEqual(result["verification_status"], "partial")
-                    self.assertIn("validation incomplete", result["result"])
-                reply = next(json.loads(m["content"]) for m in snapshots[2] if m["role"] == "tool" and "retained_findings" in m["content"])
-                self.assertEqual(reply["retained_findings"], REPORT["facts"])
-                self.assertEqual(reply["uncovered_questions"], ["q2"])
-                self.assertEqual(reply["rejected"][0]["index"], 1)
+                else:
+                    self.assertEqual(result["facts"][1]["citation_status"], "source_only")
+                    self.assertEqual(result["unanswered"], {})
 
     def test_runtime_last_call_and_acceptance_repair(self):
         cfg = ExplorerConfig(max_tool_calls=1, max_iterations=4)
@@ -139,7 +183,7 @@ class ExplorerTests(unittest.TestCase):
         task = assignment({"task": "Find version", "iterations": 3, "research_questions": ["Version?"]}, 4, 3)
         client = Mock()
         client.complete.side_effect = [call("web_call", {"request": "version"}),
-            call("finish_exploration", dict(REPORT, facts=[dict(REPORT["facts"][0], evidence_id="bogus")])),
+            call("finish_exploration", {}),
             call("finish_exploration", REPORT)]
         progress = ProgressReporter(ctx, "batch")
         with tempfile.TemporaryDirectory() as directory, patch("swarm.explorer_runtime.retrieve", return_value=[SOURCE]) as lookup:
@@ -149,6 +193,7 @@ class ExplorerTests(unittest.TestCase):
             self.assertEqual(json.loads((Path(directory)/"evidence.json").read_text())["e1"], index_evidence("e1", SOURCE))
             self.assertEqual(result["facts"][0]["quote"], QUOTE)
             self.assertTrue((Path(directory)/"acceptance.json").exists())
+            self.assertEqual(json.loads((Path(directory)/"tool_schemas.json").read_text()), client.complete.call_args_list[0].args[1])
             lookup.assert_called_once()
         for args in client.complete.call_args_list:
             self.assertEqual({t["function"]["name"] for t in args.args[1]},
@@ -161,7 +206,7 @@ class ExplorerTests(unittest.TestCase):
         client = Mock()
         client.complete.side_effect = [call("web_call", {"request": f"query {i}"}) for i in range(8)] + [
             call("web_call", {"request": "ninth"}),
-            call("finish_exploration", dict(REPORT, facts=[dict(REPORT["facts"][0], evidence_id="fake")])),
+            call("finish_exploration", {}),
             call("finish_exploration", REPORT)]
         progress = ProgressReporter(ctx, "batch")
         with tempfile.TemporaryDirectory() as directory, patch("swarm.explorer_runtime.retrieve", return_value=[SOURCE]) as lookup:
@@ -324,6 +369,7 @@ class ExplorerTests(unittest.TestCase):
         pool.task_sequence = 0
         pool.sessions = None
         pool._gpu_stack = Mock()
+        pool._ensure_gpu_workers = Mock()
         pool._capture_candidate = Mock()
         pool.progress = ProgressReporter(pool.ctx, "batch")
         pool.explorer_pool = ThreadPoolExecutor(2)
@@ -342,8 +388,12 @@ class ExplorerTests(unittest.TestCase):
             for i in range(2)}
         job = {"task": "Find version", "iterations": 2, "research_questions": ["Version?"]}
         with patch("swarm.explorer_runtime.retrieve", return_value=[SOURCE]):
-            outcome = pool._dispatch_many({"worker_type": "explorer", "assignments": [job]*2})
+            with self.assertRaisesRegex(ValueError, "explorer1 requires worker_type=explorer; requested standard"):
+                pool._dispatch_many({"assignments": [dict(job, worker_id="explorer1")]})
+            pool._ensure_gpu_workers.assert_not_called()
+            outcome = pool._dispatch_many({"worker_type": "explorer", "assignments": [dict(job, worker_id="explorer1"), job]})
             self.assertEqual(len(outcome["accepted"]), 2)
+            self.assertEqual([r["worker_id"] for r in outcome["accepted"]], ["explorer1", "explorer2"])
             entered.wait(timeout=5)
             with self.assertRaises(ValueError):
                 pool._dispatch({"worker_type": "explorer", "assignment": job})
