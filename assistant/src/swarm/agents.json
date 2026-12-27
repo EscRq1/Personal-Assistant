@@ -33,19 +33,19 @@
     },
     {
       "slot": 5,
-      "context_size": 131072
+      "context_size": 196608
     },
     {
       "slot": 6,
-      "context_size": 131072
+      "context_size": 196608
     },
     {
       "slot": 7,
-      "context_size": 131072
+      "context_size": 196608
     },
     {
       "slot": 8,
-      "context_size": 131072
+      "context_size": 196608
     }
   ],
   "orchestrator": {
