@@ -14,7 +14,7 @@ import time
 from swarm.agent_config import AgentConfig, WorkerSpec
 from swarm.agent_orchestrator import WorkerPool, worker_control_tools
 from swarm.agent_workspace import checkpoint
-from swarm.worker_types import validate_parent_messages
+from swarm.worker_types import validate_parent_messages, SwarmAdmissionError
 
 # Module policy and limits (preserve defaults unless intentionally tuning).
 COMMAND_POLL_SECONDS = 0.05
@@ -187,6 +187,8 @@ class LiveSwarm(WorkerPool):
                     value = handlers[name](args)
                 self._checkpoint_board()
                 future.set_result(value)
+            except SwarmAdmissionError as exc:
+                future.set_result(exc.payload)
             except Exception as exc:
                 future.set_result({"error": "swarm_control_failed", "message": str(exc)[:MAX_CONTROL_ERROR_CHARS]})
             finally:

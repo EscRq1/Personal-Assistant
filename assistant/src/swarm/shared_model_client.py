@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 from resources.reasoning_capabilities import apply_effort_policy
 from adaptive_routing.agent_control import estimate_prompt_tokens
+from swarm.worker_types import generation_reserve
 
 # Module policy and limits (preserve defaults unless intentionally tuning).
 CONNECT_TIMEOUT_SECONDS = 5
@@ -83,7 +84,7 @@ class SharedModelClient:
         with self._request_lock:
             if cancel.is_set():
                 raise InterruptedError("Shared request cancelled")
-            reserve = max_tokens if max_tokens > 0 else 4096
+            reserve = generation_reserve(max_tokens)
             physical_capacity = self.spec.context_size
             capacity = physical_capacity if context_size is None else context_size
             if (type(physical_capacity) is not int or physical_capacity < 1

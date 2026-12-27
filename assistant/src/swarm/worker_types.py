@@ -14,6 +14,8 @@ WORKER_TYPES = (STANDARD, FORKED, EXPLORER)
 EXPLORER_CONTEXT_SIZE = 64 * 1024
 STANDARD_CONTEXT_SIZE = 64 * 1024
 FORKED_CONTEXT_SIZE = 128 * 1024
+FORK_GENERATION_RESERVE_TOKENS = 4096
+FORK_ADMISSION_MARGIN_TOKENS = 1024
 
 
 def normalize_worker_type(value):
@@ -52,3 +54,14 @@ def validate_parent_messages(value, *, allow_empty=False):
             raise ValueError("Invalid message content in main conversation snapshot")
         result.append(deepcopy(message))
     return result
+
+
+class SwarmAdmissionError(ValueError):
+    """Structured rejection before a worker task is started."""
+    def __init__(self, code, message, **details):
+        super().__init__(message)
+        self.payload = {"error": code, "status": "not_started", "message": message, **details}
+
+
+def generation_reserve(max_tokens):
+    return max_tokens if max_tokens > 0 else FORK_GENERATION_RESERVE_TOKENS

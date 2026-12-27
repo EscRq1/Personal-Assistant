@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "assistant/src"))
 from swarm.agent_config import AgentConfig, WorkerSpec
 from swarm.agent_orchestrator import WorkerPool, worker_control_tools
 from swarm.agent_protocol import assignment
-from swarm.worker_types import (EXPLORER, FORKED, STANDARD, context_size_for, normalize_worker_type,
+from swarm.worker_types import (EXPLORER, FORKED, STANDARD, SwarmAdmissionError, context_size_for, normalize_worker_type,
                           slot_context_size, validate_parent_messages)
 
 
@@ -48,7 +48,7 @@ class WorkerTypeTests(unittest.TestCase):
 
     def pool(self, capacities):
         pool = WorkerPool.__new__(WorkerPool)
-        pool.config = SimpleNamespace(max_iterations=4, default_iterations=2, max_agents=4,
+        pool.config = SimpleNamespace(max_iterations=4, default_iterations=2, max_agents=4, max_transcript_bytes=16_000_000, max_tokens=-1,
             orchestrator=SimpleNamespace(max_tasks=20))
         pool.tasks, pool.task_sequence = {}, 0
         pool.cancel = Mock()
@@ -77,6 +77,7 @@ class WorkerTypeTests(unittest.TestCase):
         self.assertEqual(result["accepted"][0]["worker_id"], "worker2")
         self.assertEqual(result["accepted"][0]["context_size"], 131072)
         pool = self.pool([65536])
+        pool.assistant_messages = [{"role": "user", "content": "main"}]
         with self.assertRaisesRegex(ValueError, "131072"):
             pool._dispatch_group([{"assignment": {"task": "x", "iterations": 1},
                 "worker_type": "forked"}], "")
@@ -107,6 +108,61 @@ class WorkerTypeTests(unittest.TestCase):
                 "worker_type": "forked"}], "")
         pool._capture_candidate.assert_not_called()
 
+
+    def test_fork_context_overflow_rejected_before_any_gpu_setup(self):
+        pool = self.pool([65536, 131072])
+        pool._gpu_stack = Mock()
+        pool._ensure_gpu_workers = Mock()
+        pool.assistant_messages = [{"role": "user", "content": "A" * 1_000_000}]
+        fork = {"assignment": {"task": "Continue", "iterations": 1}, "worker_type": FORKED}
+        standard = dict(fork, worker_type=STANDARD)
+        with self.assertRaises(SwarmAdmissionError) as error:
+            pool._dispatch_group([standard, fork], "")
+        payload = error.exception.payload
+        self.assertEqual(payload["error"], "fork_context_capacity_exceeded")
+        self.assertEqual(payload["status"], "not_started")
+        self.assertEqual(payload["assignment_index"], 1)
+        self.assertEqual(payload["suggested_worker_type"], STANDARD)
+        self.assertEqual(payload["worker_context_capacity"], 131072)
+        self.assertGreater(payload["required_tokens"], 131072)
+        self.assertEqual(payload["generation_reserve"], 4096)
+        pool._ensure_gpu_workers.assert_not_called()
+        pool._capture_candidate.assert_not_called()
+        pool._schedule.assert_not_called()
+        self.assertEqual(pool.task_sequence, 0)
+        self.assertEqual(len(pool.assistant_messages[0]["content"]), 1_000_000)
+        pool._gpu_stack = None
+        self.assertEqual(pool._dispatch_group([standard], "")["accepted"][0]["worker_type"], STANDARD)
+
+    def test_near_capacity_includes_generation_margin_and_worker_payload(self):
+        pool = self.pool([131072])
+        task = assignment({"task": "Continue", "iterations": 1}, 4, 2)
+        parent = [{"role": "user", "content": "main"}]
+        pool.config.max_tokens = 8192
+        with patch("swarm.agent_orchestrator.estimate_prompt_tokens", return_value=121856) as estimator:
+            pool._check_fork_admission(task, parent, "shared briefing")
+            messages, tools = estimator.call_args.args
+            self.assertTrue(tools)
+            self.assertIn(parent[0], messages)
+            self.assertIn({"role": "user", "content": "Continue"}, messages)
+            self.assertTrue(any("shared briefing" in m["content"] for m in messages))
+        with patch("swarm.agent_orchestrator.estimate_prompt_tokens", return_value=121857):
+            with self.assertRaises(SwarmAdmissionError) as error:
+                pool._check_fork_admission(task, parent, "")
+        self.assertEqual(error.exception.payload["required_tokens"], 131073)
+        self.assertEqual(error.exception.payload["generation_reserve"], 8192)
+        self.assertEqual(error.exception.payload["admission_margin"], 1024)
+
+    def test_fork_transcript_byte_limit_rejected(self):
+        pool = self.pool([131072])
+        pool.config.max_transcript_bytes = 100
+        pool.assistant_messages = [{"role": "user", "content": "small history"}]
+        with self.assertRaises(SwarmAdmissionError) as error:
+            pool._dispatch_group([{"assignment": {"task": "Continue", "iterations": 1},
+                                   "worker_type": FORKED}], "")
+        self.assertEqual(error.exception.payload["error"], "fork_transcript_limit")
+        pool._capture_candidate.assert_not_called()
+        pool._schedule.assert_not_called()
 
     def test_forked_worker_receives_parent_snapshot_and_budget(self):
         pool = WorkerPool(AgentConfig.load(), Mock())

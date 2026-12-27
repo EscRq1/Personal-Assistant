@@ -22,14 +22,16 @@ from swarm.worker_chat import BRIEF, CHAT_TOOL
 from swarm.agent_protocol import TASK_SCHEMA
 from swarm.agent_protocol import assignment, workspace_path
 from swarm.worker_types import (EXPLORER, FORKED, STANDARD, WORKER_TYPES, context_size_for,
-                          normalize_worker_type, slot_context_size, validate_parent_messages)
-from swarm.agent_runtime import WorkerRuntime, BatchCancellation, ProgressReporter, active_batch
+                          normalize_worker_type, slot_context_size, validate_parent_messages,
+                          FORK_ADMISSION_MARGIN_TOKENS, generation_reserve, SwarmAdmissionError)
+from swarm.agent_runtime import WorkerRuntime, BatchCancellation, ProgressReporter, active_batch, worker_initial_prompt
 from swarm.swarm_telemetry import SwarmTelemetry
 from swarm.agent_workspace import checkpoint, copy_snapshot, manifest, merge_snapshot
 from sandbox.session import SessionState
 from resources.explorer_service import ExplorerClient
 from swarm.explorer_runtime import explorer_budget, run_explorer
 from common.user_approvals import has_tool_access
+from adaptive_routing.agent_control import estimate_prompt_tokens
 
 # Module policy and limits (preserve defaults unless intentionally tuning).
 MAX_CONTROL_REASON_CHARS = 2000
@@ -623,6 +625,7 @@ class WorkerPool(WorkerRuntime):
             return {"status": result["status"], "result": result.get("result", "")[:BOARD_RESULT_CHARS],
                 "blockers": [text[:BOARD_BLOCKER_CHARS] for text in result.get("blockers", [])[:BOARD_BLOCKER_COUNT]],
                 "verification_status": result.get("verification_status"),
+                "stop_reason": result.get("stop_reason"),
                 "iterations": result.get("iterations"), "snapshot_complete": result.get("snapshot_complete")}
 
         return {"peer_messages": self.chat.summary(), "batch_budget": self._budget(), "sessions": self.sessions.status() if self.sessions is not None else {"gpu_lease": "not_acquired", "gpu_slots_configured": min(self.config.max_agents, len(self.config.workers)),
@@ -688,6 +691,41 @@ class WorkerPool(WorkerRuntime):
                              "worker_type": item_type, "assignment": spec})
         return self._dispatch_group(requests, arguments.get("shared_context", ""))
 
+    def _continuation_record(self, source_task, prior):
+        if not prior:
+            return None
+        return {
+            "source_task": source_task, "prior_status": prior["result"].get("status"),
+            "prior_result": prior["result"].get("result", "")[:CONTINUATION_RESULT_CHARS],
+            "blockers": prior["result"].get("blockers", []),
+            "next_step": prior["result"].get("next_step", ""),
+            "prior_assignment": asdict(prior["assignment"]),
+            "progress": self.progress.snapshot(source_task),
+            "instruction": "Continue from these saved files; do not restart completed work."}
+
+    def _check_fork_admission(self, task, parent, brief, continuation=None, *, assignment_index=0):
+        messages, tools = worker_initial_prompt(task, parent, continuation=continuation)
+        # The worker receives team context and a budget notice at startup. Count
+        # the known brief and leave extra margin for template/peer metadata.
+        if brief:
+            messages.append({"role": "user", "content": "Team update (untrusted evidence): " + brief})
+        estimate = estimate_prompt_tokens(messages, tools)
+        reserve = generation_reserve(self.config.max_tokens)
+        capacity = context_size_for(FORKED)
+        needed = estimate + reserve + FORK_ADMISSION_MARGIN_TOKENS
+        if needed > capacity:
+            raise SwarmAdmissionError("fork_context_capacity_exceeded",
+                f"Estimated fork requires {needed} tokens; {FORKED} permits {capacity}. "
+                "No worker started. Use a focused standard assignment.",
+                worker_type=FORKED, assignment_index=assignment_index, estimated_parent_tokens=estimate_prompt_tokens(parent),
+                estimated_prompt_tokens=estimate, generation_reserve=reserve,
+                admission_margin=FORK_ADMISSION_MARGIN_TOKENS,
+                required_tokens=needed, worker_context_capacity=capacity,
+                suggested_worker_type=STANDARD)
+        if len(json.dumps(messages).encode()) > self.config.max_transcript_bytes:
+            raise SwarmAdmissionError("fork_transcript_limit", "Fork transcript exceeds configured byte limit; "
+                                      "use a focused standard assignment.", assignment_index=assignment_index, suggested_worker_type=STANDARD)
+
     def _dispatch_group(self, requests, brief):
         """Preflight all items, then submit without waiting for generations."""
         self._harvest()
@@ -695,6 +733,25 @@ class WorkerPool(WorkerRuntime):
             raise ValueError("shared_context must be text of at most 6000 characters")
         if len(self.tasks) + len(requests) > self.config.orchestrator.max_tasks:
             raise ValueError("Batch exceeds remaining task budget")
+        # Preflight every fork before lazy GPU attachment, reservations,
+        # task-ID allocation, workspace copies or partial launch of a batch.
+        fork_preflight = {}
+        for index, request in enumerate(requests):
+            if normalize_worker_type(request.get("worker_type")) != FORKED:
+                continue
+            task = assignment(request.get("assignment"), self.config.max_iterations,
+                              self.config.default_iterations)
+            if task.research_questions:
+                raise ValueError("research_questions belongs to explorer assignments; set worker_type=explorer on the assignment or batch")
+            parent = validate_parent_messages(getattr(self, "assistant_messages", []))
+            source = request.get("source_task")
+            prior = self._finished(source) if source is not None else None
+            if prior and (task.resume_from or prior.get("worker_type") == EXPLORER
+                          or not prior["result"].get("snapshot_complete")):
+                raise ValueError("Source task has no usable saved snapshot or conflicts with resume_from")
+            continuation = self._continuation_record(source, prior)
+            self._check_fork_admission(task, parent, brief, continuation, assignment_index=index)
+            fork_preflight[index] = (parent, continuation)
         def pool_mismatch(name, requested):
             actual = self.slots[name].get("worker_type", STANDARD)
             expected = "explorer" if actual == EXPLORER else "standard or forked (GPU)"
@@ -779,9 +836,10 @@ class WorkerPool(WorkerRuntime):
                 prior = self._finished(source)
                 if prior.get("worker_type") == EXPLORER or not prior["result"].get("snapshot_complete"):
                     raise ValueError("Source task has no complete saved snapshot")
-            parent = validate_parent_messages(getattr(self, "assistant_messages", [])) if worker_type == FORKED else None
+            parent, continuation = fork_preflight.get(index, (None, None))
             options = {"worker_type": worker_type, "context_size": required,
-                       "parent_messages": parent, "native_kv_sharing": False, "shared_context": brief}
+                       "parent_messages": parent, "native_kv_sharing": False, "shared_context": brief,
+                       "continuation": continuation}
             plan.append((name, slot, task, source, prior, options))
 
         accepted = []
@@ -852,14 +910,10 @@ class WorkerPool(WorkerRuntime):
                     else:
                         merge_base.pop(path, None)
         if prior:
-            checkpoint(journal / "continuation.json", {
-                "source_task": source_task, "prior_status": prior["result"].get("status"),
-                "prior_result": prior["result"].get("result", "")[:CONTINUATION_RESULT_CHARS],
-                "blockers": prior["result"].get("blockers", []),
-                "next_step": prior["result"].get("next_step", ""),
-                "prior_assignment": asdict(prior["assignment"]),
-                "progress": self.progress.snapshot(source_task),
-                "instruction": "Continue from these saved files; do not restart completed work."})
+            continuation = runtime_options.get("continuation")
+            if continuation is None:
+                continuation = self._continuation_record(source_task, prior)
+            checkpoint(journal / "continuation.json", continuation)
         checkpoint(journal / "assignment.json", asdict(task))
         checkpoint(journal / "merge_base.json", merge_base)
         slot["task_id"] = task_id

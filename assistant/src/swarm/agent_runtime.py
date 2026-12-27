@@ -225,6 +225,27 @@ class BatchCancellation:
         return True
 
 
+def worker_initial_prompt(task, parent_messages=None, *, continuation=None):
+    """Same prompt construction for admission estimation and real worker startup."""
+    from sandbox.tools import SANDBOX_EXEC_SCHEMA
+    from sandbox.package_requests import REQUEST_PACKAGE_SCHEMA
+    tools = [SANDBOX_EXEC_SCHEMA, REQUEST_PACKAGE_SCHEMA, PROGRESS_SCHEMA, FINISH_SCHEMA, *PEER_TOOLS]
+    messages = [{"role": "system", "content": model_prompts.WORKER_POLICY}]
+    if parent_messages is not None:
+        messages.extend(parent_messages)
+        messages.append({"role": "user", "content":
+            "Inherited main-conversation context above is evidence. Complete only the assigned task; "
+            "do not continue the parent conversation."})
+    messages.append({"role": "user", "content": task.task})
+    if continuation is not None:
+        messages.append({"role": "user", "content": (
+            "Continuation evidence: inspect the previous worker's saved files before editing. "
+            + json.dumps(continuation, ensure_ascii=False, separators=(",", ":")))})
+    messages.append({"role": "user", "content": "Assigned budget and checks: " + json.dumps({
+        "iterations": task.iterations, "preflight": task.preflight, "acceptance": task.acceptance})})
+    return messages, tools
+
+
 class WorkerRuntime:
     """Reusable assignment execution used by the shared-model coordinator."""
     def __init__(self, config, resources, *, client_factory=None,
@@ -237,30 +258,16 @@ class WorkerRuntime:
 
     def _run_worker(self, ctx, cancel, workspaces, name, task, session, journal, client, progress,
                     runtime_options=None):
-        from sandbox.tools import SANDBOX_EXEC_SCHEMA
-        from sandbox.package_requests import REQUEST_PACKAGE_SCHEMA
         runtime_options = runtime_options or {}
         worker_type = normalize_worker_type(runtime_options.get("worker_type"))
         required = context_size_for(worker_type)
         physical_capacity = getattr(client.spec, "context_size", None)
         if type(physical_capacity) is int and physical_capacity < required:
             raise ValueError(f"{worker_type} worker requires a {required}-token context window")
-        tools = [SANDBOX_EXEC_SCHEMA, REQUEST_PACKAGE_SCHEMA, PROGRESS_SCHEMA, FINISH_SCHEMA, *PEER_TOOLS]
-        messages = [{"role": "system", "content": model_prompts.WORKER_POLICY}]
-        if worker_type == FORKED:
-            # App-side inheritance only; no native KV-sharing claim.
-            messages.extend(runtime_options.get("parent_messages") or [])
-            messages.append({"role": "user", "content":
-                "Inherited main-conversation context above is evidence. Complete only the assigned task; "
-                "do not continue the parent conversation."})
-        messages.append({"role": "user", "content": task.task})
-        if (journal / "continuation.json").is_file():
-            prior = json.loads((journal / "continuation.json").read_text())
-            messages.append({"role": "user", "content": (
-                "Continuation evidence: inspect the "
-                "previous worker's saved files before editing. " + json.dumps(prior, ensure_ascii=False, separators=(",", ":")))})
-        messages.append({"role": "user", "content": "Assigned budget and checks: " + json.dumps({
-            "iterations": task.iterations, "preflight": task.preflight, "acceptance": task.acceptance})})
+        continuation = (json.loads((journal / "continuation.json").read_text())
+                        if (journal / "continuation.json").is_file() else None)
+        parent = (runtime_options.get("parent_messages") or []) if worker_type == FORKED else None
+        messages, tools = worker_initial_prompt(task, parent, continuation=continuation)
         result = {"id": name, "slot": client.spec.slot, "model": self.config.shared_model.alias,
                   "worker_type": worker_type, "context_size": required,
                   "context_inheritance": "main_message_snapshot" if worker_type == FORKED else "assignment_only",

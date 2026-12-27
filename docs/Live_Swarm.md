@@ -102,6 +102,9 @@ Only the implemented Strata Nano capability adapter recognizes `nano_worker_ctx`
 | `forked` | Backend-validated snapshot of the main messages plus the worker task/policy | 128K |
 | `explorer` | Explicit research assignment, questions and optional briefing; no parent transcript | 64K (separate CPU pool) |
 
+**Fork context admission:** before attaching GPU clients or copying worker workspaces, the dispatcher estimates the inherited worker prompt, including the parent messages, worker policy/tool schemas, task, checks, continuation and shared briefing. It reserves generation headroom (4,096 tokens for unlimited generation) plus a 1,024-token margin. An oversized fork returns `fork_context_capacity_exceeded` with the estimated/required token counts, current limit, rejected assignment index and a suggestion to use a focused standard worker. The entire batch remains unstarted if any fork fails this preflight. Parent history is not truncated. The shared client still rechecks capacity before every inference call, and the worker runtime surfaces context-capacity stops through the task report. The estimator is approximate; engine-native allocation policies and worker context sizes remain unchanged.
+
+
 The scheduler prefers the smallest adequate idle slot; a standard worker should not waste a scarce larger slot. Forked workers inherit the supplied conversation at dispatch, not live parent updates or another worker's messages. They have their own model rounds, completion contract and filesystem snapshot. This is transcript inheritance, not a cloned physical KV cache. The prototype DAG-specific fork modules are not wired into the current sequential DAG path.
 
 ## Assignment and artifact lifecycle
