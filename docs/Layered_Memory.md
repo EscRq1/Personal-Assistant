@@ -1,9 +1,90 @@
-# Layered memory and Observer knowledge graph
+# Layered memory and retrieval (RAG)
 
-The previous Chroma chat archive, turn collection, FTS5 index, RRF fusion,
-profile cache, notebook, current-chat search, bounded raw working memory and task harness
-remain in place. This change adds a logical memory controller and an independent
-SQLite knowledge graph rather than migrating archived conversations.
+This guide covers the runtime memory controller, ordinary conversation storage,
+personal memory, episodic retrieval, CPU reranking and context packing. The
+[Knowledge Graph](Knowledge_Graph.md) guide separately describes the structured
+entity/assertion ecosystem, its Observer-driven extraction, source lifecycle,
+redundancy review and adaptive traversal. Both are components of the memory
+module and contribute evidence to the same assistant prompt.
+
+## Architecture and responsibilities
+
+The architecture separates durable memory from the retrieval policy: storing
+something is not a decision to include it in every future prompt. The backend
+selects the relevant layers and packs a bounded set of evidence on demand.
+The historical chat archive remains authoritative; indexes and graph records
+are derived from it, and neither replaces the full conversation.
+
+```mermaid
+flowchart TD
+    A[Incoming user turn] --> B[Automatic RAG toggle and memory gate]
+    B --> C[Adaptive memory controller]
+    C --> D[Personal profile / notebook]
+    C --> E[Graph evidence when selected]
+    C --> F[Episodic retrieval when selected]
+    F --> G[Chroma vector search]
+    F --> H[FTS5 BM25 search]
+    G --> I[Weighted RRF]
+    H --> I
+    I --> J[CPU Ettin reranker]
+    E --> K[Deduplication and adaptive packing]
+    J --> K
+    D --> L[Prompt assembly]
+    K --> L
+    M[Current raw working window] --> L
+    L --> N[Main assistant inference]
+```
+
+The diagram shows potential sources, not a mandatory sequence of searches. The personal/profile branch is independent of the automatic RAG toggle.
+Profile/notebook and working context are maintained independently of the
+additional automatic recall budget; a direct route does not require either
+historical search or graph traversal. Explicit recall enters the same
+controller through a tool call after permission validation.
+
+| Component | Responsibility |
+|---|---|
+| `MemoryManager` (`memory_manager.py`) | Persistent source archive and derived indexes, profile/notebook access, graph ownership |
+| `RAGGate` (`rag_gates.py`) | Basic memory intent and conversational signals |
+| `MemoryRetrievalController` (`layered_retrieval.py`) | Route selection, graph/history fallback, reranking and packing |
+| `working_memory.py` | Bounded current-chat raw context |
+| `preparation.py` | Concurrent memory preparation and main model acquisition |
+| `chat_finalization.py` | Pending chat finalization and independently checkpointed phases |
+| `BackgroundModelManager` / `ettin_reranker.py` | Lazy CPU cross-encoder loading, reuse and inference |
+
+## Persistence, source ownership and indexing
+
+By default, memory is stored under `assistant/memory_db/`. The Chroma
+persistent client opens five collections; the graph and lexical index use
+separate SQLite stores in the same directory.
+
+| Store | Meaning |
+|---|---|
+| Chroma `chat_history` | Canonical whole-conversation archive and UI history |
+| Chroma `memory_turns` | Turn-level vector-search index derived from archived conversations |
+| `memory_turns_fts.sqlite3` / `memory_turns_fts` | FTS5 lexical index over those turn records |
+| Chroma `user_profile` | Durable selected personal facts, exposed through a profile cache |
+| Chroma `assistant_notebook` | Separately maintained notebook, not an inferred graph |
+| Chroma `rag_intent_anchors` | Intent reference collection maintained incrementally |
+| `knowledge_graph.sqlite3` | Source-backed structured knowledge; see [Knowledge Graph](Knowledge_Graph.md#graph-storage-and-finalization) |
+
+`MemoryManager.sync_turn_index` splits a saved conversation into searchable
+turns, assigns stable IDs using chat identity, position and content, and
+populates the vector and FTS indexes with source metadata. It parses before
+removing old index records; an unparseable document does not erase a usable
+index. `_ensure_turn_index` reconciles the derived indexes with the archive
+on startup. Changes and deletions are propagated to derived state; the full
+conversation remains the source of truth. Chroma and SQLite are not a single
+distributed atomic transaction, so index reconciliation matters after an
+interrupted write. Back up the complete directory while the app is stopped,
+not individual collections in isolation.
+
+Working memory is not a second permanent archive. It is a bounded live view
+of the current conversation; the historical turn index is optimized for
+recall rather than for reconstructing the current chat. The profile is also
+not a graph substitute: its selected fields (such as education, career goal
+and preferences) provide compact personal context without requiring a fresh
+search. Observer finalization updates that profile independently from the
+structured graph phase. Notebook contents remain separately managed.
 
 ## Prompt-time retrieval and preload
 
@@ -25,7 +106,7 @@ query-dependent RAG is triggered at application startup or by capability preview
 
 `[TIMING] parallel memory preparation/model load` measures the join latency;
 `[TIMING] prompt prep` is now measured from a real timestamp even with RAG off.
-The main loop's tool schema and agentic execution controllers are unchanged.
+The main loop uses a stable tool catalog for the logical turn; changes to admission and adaptive policy do not rewrite already submitted messages.
 An append during loading follows the existing update mechanism; initial
 automatic recall is for the original input, not a new recall for every append.
 
@@ -68,7 +149,7 @@ Missing weights or failed inference fall back to at most three RRF candidates.
 Successful low-relevance results do not trigger irrelevant fallback injection.
 Ettin is trained for English; verify quality on other languages and long
 technical records. No database or vector index migration is required.
-Real CPU latency, accuracy and local score cutoff require workstation testing.
+One workstation trace reported 2.334 seconds for 24 candidates (2.536 seconds for total retrieval), but this is an observed example rather than a latency guarantee. Re-evaluate local latency, accuracy and raw score cutoff after hardware/model changes.
 
 ## Layered retrieval
 
@@ -77,7 +158,7 @@ Real CPU latency, accuracy and local score cutoff require workstation testing.
 | Working | Recent raw turns, archived canonical turns, current-chat FTS and active task state |
 | Personal | Existing profile cache and notebook |
 | Episodic | Existing Chroma/FTS5 turns and weighted RRF |
-| Semantic | New source-backed SQLite entity/property/relation records |
+| Semantic | Source-backed SQLite entity/property/relation records |
 | Procedural | Graph procedure assertions describing reported reusable solutions |
 
 The deterministic `MemoryRetrievalController` routes direct/social,
@@ -87,10 +168,9 @@ is needed, the existing hybrid candidate generator runs, with at most 24
 candidates passed to CPU Ettin. Explicit `memory_call` uses this same
 controller instead of switching to Observer. Long prompts use a bounded
 query excerpt rather than disabling RAG. Memory injection uses an adaptive route-specific combined budget (see below);
-explicit caller total remains capped at 10000 approximate tokens. Archived source IDs and role labels are
+explicit caller total remains capped at 24,000 approximate tokens. Archived source IDs and role labels are
 retained. Assistant-sourced assertions are reports, not verified results.
-Graph/property retrieval uses the backend adaptive traversal controller described
-below. It expands canonical, source-backed relationships within route-specific
+Graph/property retrieval uses the [adaptive graph traversal controller](Knowledge_Graph.md#adaptive-graph-traversal). It expands canonical, source-backed relationships within route-specific
 limits; no LLM chooses the traversal or switches model residency.
 
 The Extended RAG setting controls **automatic** prompt-time graph and
@@ -115,90 +195,85 @@ The main model chooses an explicit estimated evidence cap for each recall tool:
 
 A 4,000-token default is retained for legacy callers; the static tool schemas request the explicit argument. Values outside the allowed range are rejected. The cap covers estimated returned evidence, not the small response metadata envelope or exact engine-specific tokenizer counts. A focused fact may need 500–2,000 tokens; retrieval of several historical turns may need 4,000–8,000; large code or extensive history may justify 12,000–24,000. The budget is a ceiling, not a target. Explicit historical recall permits longer text passages than automatic RAG, without raising the existing candidate/rerank limits. Returned records can be truncated or skipped with flags; increase the cap or narrow the query. Use current-chat FTS or direct turn retrieval for active-chat details, not cross-chat recall.
 
-Automatic layered RAG retains its adaptive limits and CPU Ettin reranker. Explorers retain their smaller internal recall cap for the 64K slot. Observer still handles final chat titles, profile facts, graph extraction and scheduled graph maintenance (including the existing defer setting). Direct web compression is a separate policy and is not changed.
+Automatic layered RAG retains its adaptive limits and CPU Ettin reranker. Explorers retain their smaller internal recall cap for the 64K slot. Observer still handles final chat titles, profile facts, graph extraction and scheduled graph maintenance (including the existing defer setting). Direct web evidence packing is a separate extractive CPU policy, not an Observer call. See [Tools](Tools.md) and [Resource Monitor](Resource_Monitor.md).
 
-## Adaptive graph traversal
+## Episodic search: candidate generation, fusion and reranking
 
-The memory controller passes its chosen route, lexical seed matches, historical
-flag, excluded live chat and cancellation event to `memory/graph_traversal.py`.
-The subsystem runs on CPU, in a consistent SQLite read transaction. It does
-not alter the graph, call Observer, change tool schemas, or invoke a GPU model.
-Both automatic RAG and explicit `memory_call` use this same traversal.
-The browser/Observer's existing `lookup`, `inspect` and `search` methods
-remain available; a traversal exception falls back to bounded legacy search.
+Episodic recall retrieves *what was said* in archived turns, not only an
+Observer's interpretation. This makes it valuable for code, logs, exact
+identifiers and history that was never expressed as graph assertions.
+`get_memory_candidates_detailed` uses `_hybrid_candidates` then restores
+source metadata for the fused records.
 
-| Policy | Max relationship hops | Seeds | Neighbors per entity | Visited entities | Returned assertions | Expansion score floor |
-|---|---:|---:|---:|---:|---:|---:|
-| Direct / working | 0 | 0 | 0 | 0 | 0 | — |
-| Personal | 1 | 2 | 3 | 6 | 8 | 0.34 |
-| Structured | 1 | 3 | 4 | 12 | 12 | 0.32 |
-| Layered | 2 | 4 | 4 | 24 | 20 | 0.27 |
-| Historical | 2 | 4 | 4 | 24 | 20 | 0.26 |
-| Procedural | 3 | 4 | 4 | 32 | 20 | 0.25 |
-| Deep / explicit | 3 | 6 | 5 | 40 | 20 | 0.24 |
+1. **Vector search:** Chroma returns semantically nearby turn documents. This
+   can match related wording even when an exact term is absent.
+2. **Lexical search:** `_lexical_query` builds a bounded quoted OR expression
+   (up to 24 eligible terms), and `_lexical_candidates` uses SQLite FTS5
+   `bm25()` ordering. This helps with names, filenames and model versions.
+3. **Weighted reciprocal rank fusion (RRF):** results are joined by turn ID,
+   not by text. The two rankings are combined without pretending that a
+   Chroma distance and a BM25 score use the same numeric scale.
+4. **Cross-encoder reranking:** the highest fused candidates are scored as
+   query/document pairs by CPU Ettin. Long documents can be represented by
+   excerpts for scoring; the selected evidence still comes from the source
+   candidate, subject to independent packing limits.
+5. **Selection:** scores below the raw relevance cutoff are excluded;
+   selected records are deduplicated and allocated an evidence token budget.
 
-These are ceilings, not a requirement to use all hops. Historical/procedural
-flags specialize ordinary routes; deep recall retains its own policy. The
-initial values are centralized in `POLICIES` for later tuning.
+The implemented fusion formula for a turn `t` is:
 
-1. Exact canonical names/aliases seed the traversal. When an exact match
-   exists, weak names and generic predicate matches do not introduce unrelated
-   roots. Otherwise weaker lexical matches and sourced predicate/procedure
-   matches can fill the bounded seed pool.
-2. The frontier processes shallow paths first and higher scores first within
-   each depth. Incoming and outgoing relationships may be followed; properties
-   and procedures are terminal records rather than graph edges. A seed property
-   costs zero hops. A relationship costs one hop.
-3. For every visited entity, SQL selects at most 64 incident assertions,
-   prioritizing matching predicate/object/neighbor fields. Each assertion
-   retains up to four distinct eligible supports; current-chat evidence is
-   excluded, including from edges and correction cutoffs. Current queries
-   suppress superseded properties; historical queries retain historical status.
-   Canonical aliases, cycles and duplicate outgoing neighbors cannot multiply
-   the number of expansions.
-4. Rank candidates using query/predicate or property-value overlap (25%),
-   neighbor name/alias overlap (20%), parent path relevance (15%), source
-   confidence/role (5%) and cached entity embedding similarity (35%). Without
-   a usable vector, normalize the lexical/evidence weights over their 65%
-   total. A depth penalty of 0.035 per relationship hop and a hub penalty up
-   to 0.10 discourage distant and broad unrelated neighborhoods. These scores
-   are heuristics, not probabilities. Expansion also requires topical
-   relevance of at least 0.35. Rank all admitted results before final selection;
-   do not terminate only because early results fill the result cap.
-5. A precise single-seed personal/structured query whose active property covers
-   the meaningful query terms can finish at depth zero without expanding
-   neighbors. Otherwise stop when no eligible frontier remains, the visit cap
-   is reached, or the request is cancelled. The existing token packer still
-   enforces the independent per-layer injection budgets.
-6. Deeper records carry `graph_depth` and compact `graph_path` entries
-   with relationship assertion IDs, direction as stored (subject/predicate/
-   object), and source chat/turn/role. Each returned claim retains its own
-   original source quotes. Path metadata is included in token estimates.
+```text
+RRF(t) = 1.00 / (60 + vector_rank(t))
+       + 1.15 / (60 + lexical_rank(t))
+```
 
-For routes permitting two or more hops, an existing maintenance embedding
-cache can enable one CPU MiniLM query embedding per recall. A lazily retained
-CPU ONNX session uses the existing Chroma model files only if the expected
-local files are present; failed/unavailable embedding falls back to lexical
-retrieval. No embedding job or graph maintenance is triggered by recall.
-Cached vectors are checked against the exact current maintenance embedding
-text (including bounded alias and incident-claim context), and dimensions/
-finite values are validated; missing or stale entries are ignored. Up to
-three cached raw members of a canonical entity may contribute. This enables
-gradual semantic coverage as the Observer maintenance backlog clears,
-without waiting for full graph embedding. It adds one CPU session when
-semantic traversal is first used, not a new GPU-resident model. The existing
-Ettin reranking path remains dedicated to episodic candidates.
+Ranks start at one; a missing ranking contributes zero. For example, a turn
+ranked second by vector search and fourth lexically scores approximately
+0.0341, while a vector-only first-place match scores about 0.0164. The lexical
+weight deliberately favors exact technical matches slightly; it does not
+prove relevance. Current-chat records are excluded from historical recall
+when the caller supplies the live chat ID.
 
-Terminal logs include `[GRAPH TRAVERSAL]` with policy, hop/seed/fanout/visit
-caps, actual visited depth and result depth, candidate counts, pruning,
-cache hits/stale/fallback counts, threshold, termination reason, and elapsed
-time. Private query strings and source text are not printed. Legacy search
-fallback is logged explicitly. These initial policies need tuning from real
-retrieval quality and latency; SQL candidate output is bounded, but query
-planning/scan cost still depends on graph size. The canonical-map indexes
-are added in place when SQLite opens the graph. No chat re-migration is needed.
+| Limit | Default |
+|---|---:|
+| Generic vector / lexical candidate limits | 30 / 30 |
+| Generic fusion limit | 40 |
+| Episodic fusion limit | 30 |
+| Maximum pairs sent to Ettin | 24 |
+| Reranked result target | 8 |
+| RRF fallback on reranker failure | at most 3 |
 
-### Adaptive memory injection
+The episodic path calculates its vector/lexical breadth from the conversation
+and turn limits with a floor of 20; the later rerank and packing caps remain
+independent. Candidate breadth, reranker score threshold and packed token
+budget solve different problems. Raising `max_memory_tokens` does not
+automatically increase the search breadth or make a poor match relevant.
+A successful rerank with no relevant result is intentionally different from
+an unavailable reranker; only the latter uses the bounded fallback.
+
+### How the router chooses evidence
+
+`MemoryRetrievalController.retrieve` evaluates basic intent, looks up known
+entity names/aliases (except trivial conversational cases), then selects a
+route. `GraphTraversal.run` serves selected structured reads first; episodic
+search runs when the route calls for history, or when requested memory
+recall finds no graph evidence. A direct or working route avoids heavy
+historical retrieval. `automatic` and `explicit` use the retrieved records
+with different packing policies. Illustrative queries:
+
+| User request | Likely route and reason |
+|---|---|
+| "What is RRF?" | Usually direct; asking about a retrieval algorithm is not itself asking for personal history. |
+| "What hardware do I use?" | Personal/structured; prefer known profile and sourced properties, with historical fallback if needed. |
+| "What did we change in the retrieval module last month?" | Historical/layered; preserve archived chronology alongside structured evidence. |
+| "How did we previously fix the worker context overflow?" | Procedural/layered; seek reusable procedures and their original discussion. |
+| Explicit `memory_call` | Deep recall, requesting graph and episodic evidence; bounded by the caller's cap. |
+
+These are examples, not deterministic outcomes for every wording or database.
+Graph traversal ranking and episodic RRF/Ettin scoring are separate systems;
+packing combines the resulting records, not their incomparable raw scores.
+
+## Adaptive memory injection
 
 Routing still selects which layers are retrieved; the packing controller now
 allocates a combined **additional retrieval** budget based on the selected
@@ -220,7 +295,7 @@ Initial allocation weights are semantic/procedure/history 45/20/35,
 historical 30/10/60, and procedural 30/35/35; absent layers receive zero.
 Unused headroom can move between layers. Automatic history retains its
 existing maximum 3,000 approximate tokens, character-based cap and six
-records. Explicit recall respects the caller's 0–10,000 token budget.
+records. Explicit recall respects the caller's 500–24,000 estimated-token ceiling (legacy default 4,000).
 All budgets are estimates, not the provider tokenizer's exact count.
 The controller retains full JSON records, truncates long text with a flag,
 and logs the initial allocation, total packed estimate and duplicate counts.
@@ -236,7 +311,7 @@ active graph facts in non-historical, non-procedural automatic recall;
 explicit/deep recall keeps the original graph evidence. The raw archive,
 profile fields and user notebook are never deleted or rewritten by packing.
 
-### Routing diagnostics
+## Routing diagnostics
 
 The gate uses word/phrase matching (not arbitrary substrings), real prefix
 follow-ups, personal/profile facts and explicit historical phrases. Ordinary
@@ -267,228 +342,52 @@ A fast answer cannot race past an unfinished automatic recall. A direct
 route, disabled automatic recall, zero candidates, or negative reranking can
 legitimately yield no retrieved records.
 
-## Graph storage and finalization
+## Verification and tuning
 
-`assistant/memory_db/knowledge_graph.sqlite3` is a separate transactional
-store; no Chroma migration or eager historical reprocessing. Tables represent
-canonical entities, source-backed aliases, typed assertions, supporting
-conversation/turn/role/quote records, and finalized turn-hash prefixes.
-Entity resolution uses normalized name + type; aliases can be looked up
-and Observer is instructed to reuse canonical names. No fuzzy entity merge.
-Relationships are represented by assertion target IDs. Properties and procedure
-descriptions are scalar values. Every accepted assertion requires a real
-verbatim source quote in the specified archived turn and role; confidence is
-an Observer-proposed heuristic, not a verified probability.
-
-Existing defer policy is unchanged: normal leaving finalizes, deferred leaving
-checkpoints, shutdown and startup recovery finalize pending chats. A language
-model is not run to update graph knowledge on every message. The same Observer
-model used for chat finalization receives a separate bounded toolkit:
-`lookup_entities`, `inspect_entity`, `submit_knowledge`, `resolve_conflict`,
-`finish_finalization`. Main assistant and workers do not receive these tools.
-Backend validates arguments, local entity references, types, source quotes and
-correction permissions. Observer receives numbered verbatim source passages
-(up to 450 characters each) and cites a source_id rather than retyping quotes.
-The backend resolves exact turn/role/quote into the original storage format.
-Legacy explicit quotes still require exact validation. Known IDs returned by
-lookup_entities may be referenced directly. Invalid assertions in a mixed
-batch are rejected individually with their index and error; valid claims
-are staged, and unsupported optional aliases are omitted and counted.
-The Observer may repair rejected claims or explicitly finish with the valid
-subset. A wholly invalid submission consumes the existing correction budget.
-At most eight tool calls execute per response. For batches of up to 64 calls,
-overflow receives explicit non-executed deferred tool receipts (without
-spending the correction budget); the conversation retains a matched response
-for every tool ID. Larger responses are not admitted or executed, and the
-Observer is prompted for a smaller batch within the existing round budget.
-JSON fallback has bounded repairs.
-Each chunk permits lookup/inspection only during its first three inference
-rounds; identical read requests are cached. Local IDs from accepted batches
-remain available for later submissions in the same chunk; merely declaring an
-unused entity does not register it. The Observer prompt includes illustrative
-property, relationship and procedure payloads. Every submission includes both
-arrays, uses a nonempty snake_case predicate, and cites an exact passage ID.
-A new endpoint must be declared in the same batch unless its ID has already
-been accepted or returned by lookup in this chunk. A relationship uses
-`target`, not `value`; property/procedure claims use scalar `value`.
-Rejected submissions and mixed-batch receipts include a bounded reference
-catalog (up to 12 known entity IDs and 12 source IDs, with omitted counts).
-The catalog is guidance, not an exhaustive allowlist; no source may be
-substituted without supporting the claim. Text-validation errors identify the
-field, applicable length limit, and offending value type or length. Repairs
-do not relax provenance checks, change the correction budget, or alter the
-toolkit during extraction.
-An undeclared reference can resolve
-by exact canonical name only when unambiguous within the known catalog.
-Duplicate claims are tracked by typed canonical endpoints, value, predicate
-and exact provenance, independent of model-local IDs or confidence changes.
-After three rounds without new assertions, or the hard round/correction cap,
-the backend may seal the validated subset (only when there is at least one
-accepted assertion). A fresh extraction-only recovery is attempted once if
-the budget ends with no valid knowledge. If that also fails, the chat stays
-pending; unknown/malformed tool errors still fail safely. The tool schema
-does not change within a chunk. Automatic bounded completion is logged
-and persisted in finalized_chat.status=partial; ordinary completion is
-complete. The existing SQLite checkpoint table is upgraded in place, and
-previous finalized hashes remain intact. Partial checkpoints are skipped by
-normal incremental migration, not automatically re-extracted. An append
-preserves previous partial status; a full changed-prefix rewrite can clear it.
-This flag denotes bounded extraction, not semantic verification or guaranteed
-coverage of all possible facts. Source-backed aliases are searchable; ambiguous matches
-remain separate. One batch can contain up to 40 entities and 80 assertions.
-A small chat is typically one extraction chunk; long chats are partitioned
-into bounded excerpts, each with at most twelve rounds and two correction
-opportunities (a single five-round fresh recovery attempt is available when
-no valid claim was produced). Trivial chats skip extraction. If native tool calling is not
-available, an exact JSON batch is accepted only after identical validation.
-No arbitrary commands, direct database writes or unrestricted graph tools.
-All accepted graph proposals for a chat are committed atomically after each
-chunk has a valid outcome (including explicitly recorded bounded subsets);
-a wholly failed chunk preserves pending finalization. Chat title and profile phases
-checkpoint independently so graph retries do not repeat completed phases.
-
-Incremental finalization extracts only appended turns if the recorded content
-hash prefix still matches; changed/deleted turns trigger replacement of that
-chat's graph source records. Identical source support is idempotent. Explicit
-user-sourced correction proposals supersede older property assertions
-non-destructively at retrieval time; assistant claims cannot replace them;
-ambiguous alternatives remain visible. Graph deletion/pruning removes the
-chat's evidence and aliases, retains other-source evidence, and cleans orphaned
-assertions/entities. Startup removes graph sources absent from the canonical
-archive. Previously finalized archived chats are not automatically backfilled;
-the next actual finalization of such a chat can populate its graph.
-
-The **Browse knowledge graph** button in Run settings opens a dedicated,
-resizable read-only knowledge browser through trusted Electron main-frame
-IPC. It loads the first 30 entities without a query, shows graph totals,
-supports name/alias/property search, type filtering, pagination and refresh,
-and displays active/historical assertions with collapsible source quotes.
-Relationship endpoints navigate to the corresponding entities by canonical ID.
-A detail response is bounded to 80 assertions and four source records each.
-It is a graph directory, not a graphical node editor; deletion continues
-through existing chat deletion.
-
-## Shutdown-only Observer maintenance
-
-Normal chat finalization continues to extract source-backed knowledge,
-including when defer Observer is disabled. **Redundancy review is a distinct
-pipeline, not a fourth per-chat extraction operation.** Electron's existing
-normal quit request runs: persist active chat → finalize pending chats →
-prune → review pending graph redundancy → close the inference router.
-Startup recovers ordinary chat finalization only. Terminal termination/SIGKILL
-cannot execute a reliable finalizer; the queue is made durable before this
-can happen, rather than relying on a signal handler.
-
-### Detection, decisions and durable work
-
-There is one shared graph, not separate graph databases per conversation.
-The backend fingerprints raw entities, aliases, connected assertions and
-source evidence; claim fingerprints include their source supports.
-`maintenance_record.notProcessed` stores unscanned changed records in the
-same SQLite transaction as graph writes/deletions. On quit, the current
-profile values are fingerprinted too. Existing databases receive these
-tables and views automatically; no Chroma or SQLite rebuild is required.
-
-The deterministic candidate selector compares compatible entity types and
-same-subject claims using lexical names/aliases, local graph context and
-cached semantic embeddings. It reuses Chroma's ONNX MiniLM-L6-v2 CPU
-embedding model (one instance per maintenance pass), not a new LLM,
-Ettin reranking or a GPU inference-router slot. At most 256 new/changed
-embedding inputs are processed per quit, batched by 32; cached vectors
-are retained in SQLite. Lexical detection remains available if embeddings
-fail, and unembedded records remain eligible for later passes.
-Candidate selection keeps up to three neighboring proposals per record;
-similarity thresholds are provisional (entity lexical 0.85/cosine 0.84,
-claim lexical 0.88/cosine 0.86, profile lexical 0.90/cosine 0.86).
-Profile overlap considers user-supported properties only; assertions are
-subject/kind-compatible, and properties must retain the same predicate
-to avoid changing correction semantics. Numeric conflicts and different
-correction values are not eligible for equivalence.
-
-Each candidate pair has a stable ID, endpoint content versions, score,
-state, reason and last-review time in `maintenance_review`.
-The status view exposes `notProcessed` (pending=true, distinct/equivalent=false).
-Previously reviewed identical pairs are not sent back to the Observer.
-Changed endpoints reopen only the affected pair; deleted endpoints remove
-orphaned proposals. A profile-value change invalidates its suppression
-immediately and reopens its review at the next shutdown scan.
-Unchanged completed scans skip further candidate work; an unfinished
-embedding/review backlog is resumed on subsequent normal quits.
-
-The Observer receives bounded pairs with names, types, claims and actual
-source excerpts through the separate, static `resolve_redundancy` toolkit.
-It decides `equivalent` or `distinct` and records a reason. Uncertainty
-must be distinct, not an automatic merge. The backend validates offered IDs,
-versions, argument shape, type and numeric/correction constraints; fabricated
-or stale decisions do not execute. A shutdown reviews at most 24 proposals
-in four-pair requests (six requests, with no unbounded repair loop).
-Completed decisions commit transactionally, failed/omitted decisions stay
-pending and rotate behind other outstanding proposals. Newly exposed claim
-candidates after entity consolidation may be queued for the next shutdown.
-If shutdown fails or is killed before scanning, dirty records are durable;
-if killed during scanning/review, SQLite rolls back incomplete transactions.
-Completed decisions survive. A forced app termination does not start
-Observer maintenance at next startup; the next normal quit tries again.
-
-### Source-preserving restructuring
-
-The backend builds a canonical graph projection using reviewed entity
-equivalences and assertion equivalences, with a deterministic canonical
-representative and alias navigation from old names/IDs. Exact equivalent
-claims after entity normalization collapse automatically. Distinct reviews
-block transitive merging; contradictory decisions reopen the blocked pair.
-The projection is rebuilt atomically as decisions or sources change.
-Raw entities, claims, aliases, supporting quotes, correction timestamps,
-and the original archived turns remain intact. Invalidation restores
-separate visible records while a changed pair waits for review. Existing
-provenance deletion/cleanup continues to work. The model cannot issue
-arbitrary deletion, mutate Chroma, rewrite a notebook, or fabricate evidence.
-
-The graph browser displays canonical and raw entity/assertion counts plus
-pending review and scan counts. Terminal diagnostics include
-`[GRAPH MAINTENANCE]` discovery, accepted decision IDs, queue counts and
-`notProcessed`; raw private prompt/evidence is not printed by the new logs.
-The full decision audit is retained in SQLite. Stage/agent routing, main
-tool schemas, existing RAG gates and CPU Ettin are unchanged. The graph
-browser and Observer retain their original single-neighborhood inspection API;
-prompt recall and explicit memory recall now use adaptive traversal.
-
-Current scaling limits: fingerprints and within-type/subject candidate
-comparisons scan the SQLite graph; the embeddings and Observer review
-budgets are bounded but extremely large graphs will eventually benefit
-from incremental nearest-neighbor indexing and more selective snapshots.
-This design prioritizes recoverability and preservation of evidence;
-actual semantic thresholds and shutdown duration need workstation validation.
-
-## Verification
-
-Run:
 ```bash
 python -m unittest discover -s tests -p 'test_layered_memory.py' -v
+python -m unittest discover -s tests -p 'test_raw_working_memory.py' -v
 python -m unittest discover -s tests -p 'test_chat_finalization.py' -v
-python -m unittest discover -s tests -p 'test_graph_maintenance.py' -v
-python -m unittest discover -s tests -p 'test_graph_traversal.py' -v
 ```
 
-Tests use temporary SQLite files, scripted Observer responses, CPU reranker
-doubles and a barrier that requires the load and recall workers to overlap.
-They cover deduplication, corrections, source deletion, incremental and edited
-chats, invalid sources, atomic retry, no-extraction chats, retrieval routing,
-negative reranking, fallback, model residency and cancellation. The existing
-engine tests exercise CPU reranking without switching GPU residency when
-their dependencies are available. Maintenance tests cover restart durability, no-op and changed fingerprints,
-equivalence projection/provenance, constraint conflicts, embedding backlog,
-invalid/stale decisions, profile overlap and adaptive packing. Live
-Observer semantic decisions and shutdown duration remain unverified in the
-patch-build environment. The user has already verified Ettin CPU retrieval
-on the workstation (~2.5 seconds for the full initial RAG pipeline).
+The tests use temporary stores, scripted responses and CPU reranker doubles.
+They exercise routing, negative reranking, bounded fallback, deduplication,
+packing, raw-window preservation, finalization and cancellation. The loader/
+recall barrier verifies their overlap. See the graph guide for the additional
+extraction, provenance, maintenance and traversal tests.
 
-On the workstation, enable Extended RAG (Memory retrieval tool may stay off), send a memory-related prompt while
-a large assistant is cold, compare loader and [CPU MEMORY] logs, and confirm
-the first generation starts after both tasks finish. Finalize a chat, inspect
-the entity and its source; repeat with deferred mode, a correction, and chat
-deletion. Test explicit memory_call while the large model stays loaded.
+On the workstation, compare a cold and a warm memory-related request with
+Extended RAG enabled (the explicit Memory tool may remain disabled). Compare
+`[RAG AUTO]`, `[RAG RRF]`, `[RAG RERANK]`, `[RAG PACK]` and loader timings.
+Confirm the first generation starts after retrieval and loading finish.
+Then disable automatic recall and test explicit `memory_call` with approval
+while the same main model remains loaded. Verify returned records against
+the original conversation, not merely the model's final answer. A larger
+retrieved context can increase prefill cost even when retrieval is fast.
+The observed ~2.5-second cold-overlapped RAG run on one workstation is not
+a universal latency guarantee.
 
 ## Related configuration and modules
 
-See [Configuration](Configuration.md) for the source-owned retrieval, candidate, graph-maintenance and traversal limits. [Application Runtime](Application_Runtime.md) describes startup recovery, chat checkpoints and shutdown ordering. The [module index](Module_Index.md#memory--layered-memory) maps each memory source file to its responsibility.
+See [Configuration](Configuration.md) for candidate, score and layer limits,
+[Application Runtime](Application_Runtime.md) for checkpoints and lifecycle,
+[Knowledge Graph](Knowledge_Graph.md) for structured memory, and the
+[module index](Module_Index.md#memory--layered-memory) for source ownership.
+
+## Relationship to task knowledge and semantic acceptance
+
+The working/episodic/semantic/procedural memory layers are distinct from the
+bounded previous-task observation cache. The latter stores recent repository
+discoveries, commands, stage reports and final known-file fingerprints for
+the same chat and workspace, not permanent personal or knowledge-graph
+assertions. Use `inspect_previous_task_cache` for implementation follow-ups;
+use historical memory tools for conversation recall. Cached file identities
+must be rechecked before relying on them. See [Resource Monitor](Resource_Monitor.md).
+
+Final task semantic acceptance uses the dedicated LFM3 CPU explorer service,
+not Ettin, the Observer, or a separate knowledge-graph maintenance model.
+It evaluates only bounded task evidence after stage execution, does not
+modify persistent memory, and cannot promote failed deterministic checks.
+Observer remains responsible for chat finalization and graph extraction,
+including reference-aware submission repairs and shutdown-only maintenance.
+See [Semantic Review](Semantic_Review.md).

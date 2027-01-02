@@ -34,6 +34,24 @@ flowchart LR
 - `git_baseline.py` initializes bounded Git tracking of imported source so changes can be reviewed/exported. `result.py` defines execution result and output truncation.
 - `sandbox/tools.py` defines schemas/facades, checks context, manages approved manual-package tokens and invokes the manager. `repo_inspect` is translated into a read-only helper invocation in this same sandbox.
 
+### Timing, final acceptance and task observations
+
+Sandbox lock waits and command execution duration are recorded separately by the
+[resource monitor](Resource_Monitor.md). This avoids confusing queue time with
+Docker execution time. Planned-task final acceptance runs configured file or
+command checks in the task workspace, then (when eligible) a bounded
+[CPU semantic review](Semantic_Review.md) of receipts. The CPU reviewer does not
+execute shell commands or receive unrestricted filesystem access.
+
+After closure, the backend captures a bounded known-file manifest under the
+existing session lock. It records size, mtime and SHA-256 for eligible files,
+does not follow symlinks, and caps scanning to 2,048 entries, 12 directory
+levels, 128 hashed files, 2 MB per file and 8 MB total. Later task-cache
+queries distinguish historical observation hashes from final snapshots.
+Unscanned or unreadable files remain unverified; no complete Git diff or
+semantic correctness is implied. The cache never bypasses the Docker
+workspace boundary or the task execution budget.
+
 ## Default limits and tuning
 
 | Setting | Default | Owner |

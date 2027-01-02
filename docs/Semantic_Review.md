@@ -64,3 +64,28 @@ limits and engine KV-cache ownership are unchanged.
 Offline tests cover both plan paths, cold-start and warm-slot admission,
 citation validation, failure handling, static schema, and the status matrix.
 Live CPU model loading and inference should be retested after installation.
+
+## Workstation validation
+
+1. Configure the shared CPU service with the same `--explorer-server` and
+   `--explorer-model` options used by explorers. No experimental environment
+   variable is necessary. Start with the normal app launcher.
+2. On a fresh app session, complete a small two- or four-stage planned task
+   with at least one successful tool receipt, without delegating an explorer.
+   Expect CPU startup/ensure and a subsequent semantic-review verdict.
+3. Repeat a comparable task while the service is warm. Confirm that it
+   does not reload weights, alter GPU allocation, or rerun per-node reviews.
+4. Check a deliberately failing deterministic acceptance case: it must
+   remain partial without a CPU review. Compare semantic conflict/insufficient
+   cases through offline tests and carefully controlled live examples.
+5. Interrupt a review or startup and resume the saved checking task. Ensure
+   an interrupted request is not recorded as completed.
+
+```bash
+.venv/bin/python -m unittest discover -s tests -p test_semantic_review.py -v
+```
+
+The earlier warm advisory path was live-observed at 5.282 seconds with a
+supported verdict after an explorer swarm closed. This is not live validation
+of the integrated cold-start/status policy, which still needs testing and
+does not guarantee correct semantic judgments.

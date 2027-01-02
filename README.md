@@ -8,6 +8,7 @@ A local-first Linux desktop assistant built with Electron, FastAPI, and intercha
 - **Adaptive execution:** direct conversation, lightweight tool calls, sequential plans and stage-constrained DAGs with separate retry/decomposition allowances.
 - **Live swarm:** the original assistant coordinates independent worker conversations on the same resident model. Standard/forked workers can be delegated, inspected, interrupted, checked, resumed and batch-collected. Two independent CPU explorer slots produce evidence-grounded web/memory research reports.
 - **Memory:** current-chat search, profile/notebook, Chroma vector recall, FTS5, RRF, CPU Ettin INT8 reranking, graph retrieval and Observer-managed source-backed knowledge.
+- **Resource-aware execution:** persistent per-model telemetry, independent read batches, prior-task workspace observations, generation-health detection, and CPU semantic acceptance after planned tasks.
 - **Tools:** web research, repository navigation, persistent Docker workspaces, approved package installation and optional desktop observation/control.
 
 No cloud inference API is required. Web research, installation and the initial model downloads still need network access. Keep the backend and inference endpoints on loopback: they are intended for a trusted local desktop, not an authenticated multi-user service.
@@ -90,7 +91,7 @@ A minimal preset for the default worker configuration looks like this. Replace t
 ```ini
 [assistant]
 model = /path/to/assistant.gguf
-parallel = 9
+parallel = 5
 slots = true
 jinja = true
 
@@ -116,7 +117,7 @@ Create `strata_models.json` alongside your generated profiles. This catalog maps
 }
 ```
 
-Set `"parallel": 9` in the main **native profile** if the model supports nine simultaneous conversations. Then return to the Personal Assistant repository.
+Set `"parallel": 5` in the main **native profile** if the model supports five simultaneous conversations (the shipped worker configuration). Use fewer slots for a smaller workspace or model; context allocation follows the engine profile. Then return to the Personal Assistant repository.
 
 ```bash
 ./setup.sh --strata --configure-only \
@@ -141,7 +142,7 @@ The launcher expects `bin/basalt` under `BASALT_DIR`. Use compatible `.basalt` p
       "alias": "Flash-Next",
       "model": "models/flash-next.basalt",
       "gpu": "0",
-      "max-running": 9
+      "max-running": 5
     },
     {
       "alias": "observer",
@@ -211,7 +212,7 @@ The integration includes additional configuration examples under `config/example
 
 ## Configure live swarms before delegating
 
-The default [agents.json](assistant/src/swarm/agents.json) allows eight workers plus the main assistant. That is a **logical upper limit**, not a recommendation to configure every model for nine parallel slots. The engine must actually advertise idle slots, and the selected model must support the required concurrent context.
+The shipped [agents.json](assistant/src/swarm/agents.json) allows four shared-model workers plus the main assistant (five slots), with four 196,608-token logical slot capacities. Standard workers need 65,536 tokens; forked workers need 196,608. Two 65,536-token CPU explorers are separate from that GPU pool. These are **logical limits**, not a guarantee that the selected model can provide the required physical context. The engine must actually advertise idle slots, and the selected model must support the required concurrent context.
 
 For first use, start with two native slots and one worker. A three-slot model can run the assistant and two workers; choose that only if you have enough context capacity and it improves your workload. A single-slot profile supports ordinary conversation, sequential/DAG planning and CPU explorer swarms (no GPU worker lease). The active model alias overrides the worker file's default alias for a live session. Never configure one GPU model per worker in agents.json.
 
@@ -224,7 +225,7 @@ For first use, start with two native slots and one worker. A three-slot model ca
 ./start.sh --strata --check
 ```
 
-The dedicated CPU service provides two independent 64K research slots and on-demand [task semantic acceptance](docs/Semantic_Review.md). See [Live Swarm](docs/Live_Swarm.md#cpu-explorer-workers) for setup, tuning, permissions and optional experimental DFlash2.
+The dedicated CPU service provides two independent 64K research slots and on-demand [task semantic acceptance](docs/Semantic_Review.md). It starts for the first eligible explorer assignment or final task review, reuses its loaded model between requests, and shuts down with the backend. Semantic review needs no experimental startup flag; deterministic acceptance remains authoritative. See [Live Swarm](docs/Live_Swarm.md#cpu-explorer-workers) for setup, tuning, permissions and optional experimental DFlash2.
 
 See the [Live Swarm guide](docs/Live_Swarm.md) for a complete two-worker config, per-engine requirements, context sizing, standard versus forked workers, workspace merge/review and troubleshooting. The native engine owns physical session/KV allocation; the worker context fields do not magically create more KV memory.
 
@@ -238,9 +239,12 @@ See the [Live Swarm guide](docs/Live_Swarm.md) for a complete two-worker config,
 | Live swarms and workers | [Live Swarm](docs/Live_Swarm.md) |
 | Docker workspace, uploads and package cache | [Sandbox](docs/Sandbox.md) |
 | Tool registry, web, repository and convergence ownership | [Tools](docs/Tools.md) |
-| Memory, Observer, graph extraction and retrieval | [Layered Memory](docs/Layered_Memory.md) |
+| Working/personal/episodic memory, RAG and CPU reranking | [Layered Memory](docs/Layered_Memory.md) |
+| Entity/knowledge graph, Observer extraction, maintenance and traversal | [Knowledge Graph](docs/Knowledge_Graph.md) |
 | Desktop worker and approvals | [Desktop Control](docs/Desktop_Control.md) |
 | Electron UI, streaming and settings | [Frontend](docs/Frontend.md) |
+| Cost telemetry, task observation cache and resource-aware guidance | [Resource Monitor](docs/Resource_Monitor.md) |
+| Task-level semantic acceptance and CPU-service lifecycle | [Semantic Review](docs/Semantic_Review.md) |
 | Tunable settings, limits and source map | [Configuration](docs/Configuration.md) · [Module index](docs/Module_Index.md) |
 
 ### Recommended first run
@@ -253,11 +257,11 @@ See the [Live Swarm guide](docs/Live_Swarm.md) for a complete two-worker config,
 
 ### Data and shutdown
 
-Back up `assistant/memory_db/`, `assistant/memory_images/`, the configured sandbox directory and `${XDG_CONFIG_HOME:-$HOME/.config}/personal-assistant/` while the app is stopped. Include `${XDG_STATE_HOME:-$HOME/.local/state}/personal-assistant/tasks/` for planned-task checkpoints. Keep weights, native engine catalogs and custom agents config separately. Do not delete the memory database to change reranker or graph settings; the persisted sources and derived indexes are different layers. See [memory persistence and recovery](docs/Layered_Memory.md#graph-storage-and-finalization).
+Back up `assistant/memory_db/`, `assistant/memory_images/`, the configured sandbox directory and `${XDG_CONFIG_HOME:-$HOME/.config}/personal-assistant/` while the app is stopped. Include `${XDG_STATE_HOME:-$HOME/.local/state}/personal-assistant/tasks/` for planned-task checkpoints. Keep weights, native engine catalogs and custom agents config separately. Do not delete the memory database to change reranker or graph settings; the persisted sources and derived indexes are different layers. See [memory persistence and indexing](docs/Layered_Memory.md#persistence-source-ownership-and-indexing) and [graph storage and finalization](docs/Knowledge_Graph.md#graph-storage-and-finalization).
 
 ### Memory and chat-saving policies
 
-See [Layered memory architecture](docs/Layered_Memory.md) for adaptive memory packing, Observer graph extraction and shutdown-only redundancy maintenance, and the CPU model service.
+See [Layered memory architecture](docs/Layered_Memory.md) for ordinary memory, adaptive retrieval, packing and CPU reranking. The separate [Knowledge Graph architecture](docs/Knowledge_Graph.md) explains Observer extraction, source-backed entities and assertions, shutdown-only redundancy maintenance and graph traversal.
 
 - **Extended RAG** controls automatic prompt-time graph/hybrid/RRF search and CPU Ettin INT8 reranking. See [model setup and tuning](docs/Layered_Memory.md#cpu-resident-models).
   **Memory retrieval tool** separately grants per-turn explicit `memory_call` access
@@ -304,4 +308,4 @@ node tests/test_swarm_graph_ui.cjs
 
 Some historical fork/engine tests target earlier experimental runtime paths; see the module index and focused verification commands in the relevant guides. The CPU suite does not substitute for real model, GPU, Docker and desktop integration tests. Include the actual test results and any skipped live checks when publishing changes.
 
-See [Resource monitor and execution overhead](docs/Resource_Monitor.md) for runtime profiling, cost-aware delegation advice, prior-task observations and CPU web evidence packing.
+See [Resource monitor and execution overhead](docs/Resource_Monitor.md) for runtime profiling, cost-aware delegation advice, prior-task observations and CPU web evidence packing. See [Semantic Review](docs/Semantic_Review.md) for final-status policy, setup and known validation limits.

@@ -59,7 +59,7 @@ Example for **one main plus two workers**, one standard-capable and one forked-c
   "max_transcript_bytes": 16000000,
   "workers": [
     {"slot": 1, "context_size": 65536},
-    {"slot": 2, "context_size": 131072}
+    {"slot": 2, "context_size": 196608}
   ],
   "orchestrator": {
     "slot": 0, "max_iterations": 128, "max_tasks": 24,
@@ -78,7 +78,7 @@ Example for **one main plus two workers**, one standard-capable and one forked-c
 - `request_timeout`, `batch_timeout` and `drain_timeout` are seconds. The shipped JSON uses batch_timeout=3600; the dataclass fallback when omitted is 1800. Heartbeat and supervision intervals control reporting/checks. `max_transcript_bytes` bounds persistent worker transcript size.
 - The orchestrator fields govern board supervision, task count and interruption. There is no model/GPU/MTP field per worker. Compatibility fields for the removed separate coordinator are ignored.
 
-The shipped file has slots=9, max_agents=8, slots 1–4 at 65,536 and 5–8 at 131,072. It is not necessary to use all eight workers. On bandwidth-limited systems try one or two workers first; compare total time, total generated tokens, decode speed per worker, aggregate throughput, prefill and actual artifact quality. More logical concurrency may mean less throughput per conversation.
+The shipped file has slots=5, max_agents=4, and slots 1–4 at 196,608. A standard assignment uses a 65,536-token logical conversation budget even on a larger eligible slot; a fork requires 196,608. These capacities do not dynamically resize physical contexts. It is not necessary to use all four workers. On bandwidth-limited systems try one or two workers first; compare total time, total generated tokens, decode speed per worker, aggregate throughput, prefill and actual artifact quality. More logical concurrency may mean less throughput per conversation.
 
 ### 2. Native engine model profile
 
@@ -90,7 +90,7 @@ The shipped file has slots=9, max_agents=8, slots 1–4 at 65,536 and 5–8 at 1
 
 For the sample agents file, configure at least three actual slots. The code validates `/props.total_slots` and `/slots` and ensures they are idle at open. The effective eligible count can be lower than the operator file's max_agents if the engine has fewer slots. A one-slot model cannot open a swarm. Keep the `observer` alias separate; it does not need the main model's swarm capacity.
 
-**Context sizing:** for a concrete first test, target one main context appropriate to your workload, plus a usable 64K standard worker or 128K forked worker window. For an engine that partitions a fixed total context across slots, configure the total with those per-slot requirements in mind; do not assume a 128K total context means 128K per slot. For engines that reserve separate contexts or allocate dynamically, follow the native profile's semantics instead. Some model formats/speculative modes cannot supply multiple slots or may disable vision/MTP; verify with the actual engine build. Slot count, KV precision and max context affect memory usage even with idle workers.
+**Context sizing:** for a concrete first test, target one main context appropriate to your workload, plus a usable 64K standard worker or 192K forked worker window. For an engine that partitions a fixed total context across slots, configure the total with those per-slot requirements in mind; do not assume a 192K total context means 192K per slot. For engines that reserve separate contexts or allocate dynamically, follow the native profile's semantics instead. Some model formats/speculative modes cannot supply multiple slots or may disable vision/MTP; verify with the actual engine build. Slot count, KV precision and max context affect memory usage even with idle workers.
 
 Only the implemented Strata Nano capability adapter recognizes `nano_worker_ctx`, `max_context` and `nano_main_used` and checks worker reservations against main usage + 4096 tokens. It supplies `nano_worker` / `nano_reserved` metadata to supported builds. Other engines retain native context allocation semantics. No native cache cloning or generic physical resize is promised.
 
@@ -99,7 +99,7 @@ Only the implemented Strata Nano capability adapter recognizes `nano_worker_ctx`
 | Type | Initial context | Logical minimum |
 | --- | --- | --- |
 | `standard` | Worker policy, explicit assignment and optional shared briefing; no parent transcript | 64K |
-| `forked` | Backend-validated snapshot of the main messages plus the worker task/policy | 128K |
+| `forked` | Backend-validated snapshot of the main messages plus the worker task/policy | 192K |
 | `explorer` | Explicit research assignment, questions and optional briefing; no parent transcript | 64K (separate CPU pool) |
 
 **Fork context admission:** before attaching GPU clients or copying worker workspaces, the dispatcher estimates the inherited worker prompt, including the parent messages, worker policy/tool schemas, task, checks, continuation and shared briefing. It reserves generation headroom (4,096 tokens for unlimited generation) plus a 1,024-token margin. An oversized fork returns `fork_context_capacity_exceeded` with the estimated/required token counts, current limit, rejected assignment index and a suggestion to use a focused standard worker. The entire batch remains unstarted if any fork fails this preflight. Parent history is not truncated. The shared client still rechecks capacity before every inference call, and the worker runtime surfaces context-capacity stops through the task report. The estimator is approximate; engine-native allocation policies and worker context sizes remain unchanged.
@@ -117,7 +117,7 @@ The scheduler prefers the smallest adequate idle slot; a standard worker should 
 6. `finish_swarm` requires no unresolved/running tasks unless cancellation is requested. It publishes `/workspace/agent-results-<batch_id>/` with worker journals and candidate under `orchestrator/workspace`. The main original workspace is not silently replaced; inspect or explicitly adopt files.
 7. Resume using the returned `resume_from` (batch ID + agent ID), which restores persistent work/checkpoint data, not a native cached session. Finished/aborted slots are reused only after lease/drain rules are satisfied.
 
-Workers have their own convergence and health supervision; the planned main task's stage completion window is not the worker's iteration budget. Main `web_call` and `memory_call` use CPU retrieval/evidence packing without draining workers or changing the GPU lease. See [Resource monitor](Resource_Monitor.md) for measured overhead and the advisory tool.
+Standard/fork workers can also read the parent's current and previous task observations through `inspect_previous_task_cache`. This is bounded historical evidence scoped to the parent chat/workspace, not another worker's full transcript or filesystem. Workers have their own convergence and health supervision; the planned main task's stage completion window is not the worker's iteration budget. Main `web_call` and `memory_call` use CPU retrieval/evidence packing without draining workers or changing the GPU lease. See [Resource monitor](Resource_Monitor.md) for measured overhead and the advisory tool.
 
 ## CPU explorer workers
 
@@ -136,7 +136,7 @@ hf download LiquidAI/LFM3-1.7B-GGUF LFM3-1.7B-Q4_K_M.gguf --local-dir /path/to/m
 ./start.sh --strata  # or --llama / --basalt
 ```
 
-The setup command saves paths in the per-user launcher.conf. Alternatively use environment overrides or set `explorers.server_binary` and `explorers.model_path` in agents.json. The managed child process prepends the server executable directory to its own LD_LIBRARY_PATH to resolve colocated llama.cpp shared libraries; the main engine environment is unchanged. The backend starts the local service on first use, keeps it resident between swarms, and terminates its owned process at backend shutdown. It does not download a model itself. For an externally managed process, clear both paths (`./setup.sh --configure-only --explorer-server none --explorer-model none --explorer-speculation off`) and run:
+The setup command saves paths in the per-user launcher.conf. Alternatively use environment overrides or set `explorers.server_binary` and `explorers.model_path` in agents.json. The managed child process prepends the server executable directory to its own LD_LIBRARY_PATH to resolve colocated llama.cpp shared libraries; the main engine environment is unchanged. The backend starts the local service on first use (explorer retrieval or eligible final semantic review), keeps it resident between swarms and task reviews, and terminates its owned process at backend shutdown. It does not download a model itself. For an externally managed process, clear both paths (`./setup.sh --configure-only --explorer-server none --explorer-model none --explorer-speculation off`) and run:
 
 ```bash
 CUDA_VISIBLE_DEVICES="" llama-server -m /path/to/LFM3-1.7B-Q4_K_M.gguf \
@@ -146,7 +146,7 @@ curl http://127.0.0.1:8099/slots
 curl http://127.0.0.1:8099/v1/models
 ```
 
-The slot probe requires exactly IDs 0–1, each reporting `n_ctx=65536`, and the configured model alias. This port must belong exclusively to the explorer service; do not expose it publicly or point it at the main router. The externally managed process is not terminated on app closure. Set `explorers.enabled=false` to disable scheduling. Tune CPU threads in the explorers section (the defaults are 8 decode, 12 batch threads shared by the service). Two sequences share bandwidth; they are not two copies of the model. On a workstation offloading main-model experts to CPU RAM, measure contention during two simultaneous researchers.
+The slot probe requires exactly IDs 0–1, each reporting `n_ctx=65536`, and the configured model alias. This port must belong exclusively to the explorer service; do not expose it publicly or point it at the main router. The externally managed process is not terminated on app closure. Set `explorers.enabled=false` to disable explorer scheduling and make the shared CPU semantic reviewer unavailable. Tune CPU threads in the explorers section (the defaults are 8 decode, 12 batch threads shared by the service). Two sequences share bandwidth; they are not two copies of the model. On a workstation offloading main-model experts to CPU RAM, measure contention during two simultaneous researchers.
 
 ### Launcher tuning and optional speculative decoding
 
@@ -201,6 +201,10 @@ The backend divides retrieved evidence into exact passages of at most 600 charac
 The acceptance gate is permissive: useful reports are accepted immediately, even with citation or formatting defects. A correct span is tagged `passage_verified`; a recognized source with an absent or invalid span is tagged `source_only` with no quote. Findings with missing/unrecognized sources or ambiguous question IDs are preserved separately as `unverified_findings` and do not establish coverage. Duplicate findings are deduplicated; malformed rows are omitted and reported in `acceptance_warnings`. The combined cap is 16 findings/leads. The backend derives uncovered questions and completion status, respecting an explicit partial/blocked report. A report can be completed with source-only citations, but verification is partial; uncovered questions yield partial status, not another mandatory generation. Only empty/unusable reports and invalid report actions require another submission from the three-attempt reserve. Summary text is explicitly not verified. The orchestrator should treat unverified findings as research leads and check source-only claims when material; even exact passage provenance does not prove semantic entailment or truth. Permission checks, retrieval gates, independent report reserve and static per-task schemas remain unchanged.
 
 Use `workers_status`, `inspect_worker` (including evidence, acceptance and transcript journals), and `collect_worker` or `collect_workers` with `action: "reference"` and a reason. Collection returns the actual summary and cited findings. `discard` is supported; `integrate` is rejected. Journals are published by normal `finish_swarm`, without explorer filesystem snapshots. Interruption is cooperative; an outstanding HTTP request is bounded by its timeout, and the physical slot must report idle before reuse. Existing LiveSwarm watchdog and health review apply to explorers.
+
+### CPU service reuse for final acceptance
+
+The same CPU inference service also handles [semantic review](Semantic_Review.md) at the end of a main planned task. Review is not an explorer assignment, does not open a swarm or count against worker/task call budgets, and cannot steal a busy CPU slot. The backend closes remaining worker sessions and completes deterministic acceptance checks first; only then does it acquire or start the CPU service for eligible tasks. This can add cold-start latency even when no explorer was used earlier. Existing explorer report validation remains a separate policy.
 
 ## Batch dispatch
 

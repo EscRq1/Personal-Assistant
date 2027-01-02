@@ -8,7 +8,7 @@ The application consists of an Electron renderer/main process, a local FastAPI b
 
 1. Root `setup.sh` and `start.sh` forward to `bash/`. Setup validates paths, writes the engine path file and supported launcher settings, installs Python/Node dependencies and prepares the CPU reranker.
 2. Start selects a single engine, validates its catalog, activates the environment, checks the API port, and runs `assistant/src/main.py`. The router is managed by the backend, not by Electron.
-3. FastAPI's lifespan reconciles abandoned sandbox execution containers and retries pending chat finalization before readiness. The launcher waits for the API port before starting Electron.
+3. FastAPI's lifespan starts the persistent CPU resource monitor before recovering pending Observer work, reconciles abandoned sandbox execution containers and retries pending chat finalization before readiness. The launcher waits for the API port before starting Electron.
 4. The renderer loads models, run settings and history from the backend; model weights may still be cold. The backend selects the alias for the turn. Changing engines requires restarting the app.
 
 ## Request pipeline
@@ -27,20 +27,24 @@ flowchart TD
   S --> G[Stream model generation]
   G --> D{Tool calls?}
   D -->|Yes| T[Admission and domain execution]
-  T --> G
-  D -->|No| E[Commit completed turn / SSE final]
+  T -->|Continue execution| G
+  D -->|Final response| E[Commit completed turn / SSE final]
+  T -->|Final stage resolved| V[Checking: deterministic acceptance and eligible CPU semantic review]
+  V --> C2[Persist final task status and workspace manifest]
+  C2 --> E
   E --> F[Checkpoint chat and metadata]
 ```
 
 `main.ask` / `_ask_reserved` own the request reservation, form/attachment normalization and request-local `ExecutionContext`. `memory.preparation.prepare_turn` joins the model load and CPU recall tasks, including cancellation cleanup. These operations run concurrently; automatic retrieval does not wait for the assistant to decide to call a tool. `Controller.ask` and `callAssistant` manage model rounds, streamed text/reasoning/tool deltas, runtime tool admission and results. `ToolController` merges fragmented tool calls, freezes the tools for the logical turn, and invokes the relevant path. It does not own all domain policies.
 
-The main conversation reserves slot 0. `ExecutionContext` carries cancellation, model, permissions, stream state and append messages. `AgentControl` maintains adaptive policy, stage/dependency state, receipts and task journals. CPU memory models are independent of the GPU resource lock.
+The main conversation reserves slot 0. `ExecutionContext` carries cancellation, model, permissions, stream state and append messages. `AgentControl` maintains adaptive policy, stage/dependency state, receipts and task journals. CPU memory models are independent of the GPU resource lock. The ordinary executor can overlap contiguous independent web/memory reads and report their timings. Main planned tasks always enter a resumable checking state before final closure; the CPU reviewer reuses or starts the explorer service on demand. See [Semantic Review](Semantic_Review.md).
 
 ## Streaming, appends and cancellation
 
 - `/ask` emits stream events through the async-generation/queue bridge; the renderer renders thinking, answer text, status, approval cards and swarm events.
 - `/append` accepts an update for the active request. The model receives it in order at a safe continuation boundary. Stop/restart handling prevents an outdated response from being treated as new work. An append does not automatically invalidate already verified implementation work.
 - `/stop` signals the active generation. Socket closure interrupts decoding; a stuck prefill or undrained engine can require process restart and reloading the alias. Sandboxes and workers must also be cancelled/drained.
+- Main reasoning and text streams have bounded repetition/mixed-script degradation detection. It interrupts an unhealthy response, never executes incomplete calls, and pauses active work with a checkpoint; already streamed text is not retracted. This does not rewrite native KV state.
 - Generation has a single logical reservation. Chat transitions and shutdown wait for the request to stop; incomplete turns are not committed as completed.
 - Tool access flags are independent, and approvals have a request lifetime. Do not expose the API publicly.
 
@@ -54,13 +58,15 @@ The main conversation reserves slot 0. `ExecutionContext` carries cancellation, 
 | Worker workspaces | Assignment and progress journals, transcripts, check reports, collected workspace/artifacts for continuation (not a native KV dump) |
 | Sandbox manager | Context-to-session associations, imported files, workspace changes and execution audit |
 | Run settings | Atomic JSON under XDG config; model selection and user toggles |
+| Task knowledge | Bounded prior-task observations and terminal file manifests in the XDG state `personal-assistant/task_knowledge/` directory, scoped to chat/workspace |
+| Resource monitor | Per-model/engine/configuration performance profiles in XDG state `personal-assistant/resource_profiles/`; bounded asynchronous samples flushed periodically |
 | Engine | Resident weights and KV cache are runtime state, not durable task/chat state |
 
 Do not treat a task checkpoint as a chat save. It tracks task execution. A chat save persists conversation records; a worker checkpoint preserves its assignment workspace and reports. Engine process restart invalidates native caches without deleting these files.
 
 ## Close and recovery
 
-Normal Electron close coordinates save/finalization and `/shutdown`, rather than immediately killing the backend. For deferred Observer, process pending chats with one resident Observer. Shutdown additionally invokes graph redundancy review. The two pipelines have different triggers. FastAPI lifespan drains delegations, terminates the owned router and closes CPU background models. If forcibly interrupted, completed atomic checkpoints survive; unfinished metadata/review work remains pending. Keep the terminal alive until shutdown finishes.
+Normal Electron close coordinates save/finalization and `/shutdown`, rather than immediately killing the backend. For deferred Observer, process pending chats with one resident Observer. Shutdown additionally invokes graph redundancy review. The two pipelines have different triggers. FastAPI lifespan drains delegations, terminates the owned router and explorer service, closes CPU background models, and drains and flushes resource telemetry last. Externally managed CPU servers retain their operator-owned lifecycle. If forcibly interrupted, completed atomic checkpoints survive; unfinished metadata/review work remains pending. Keep the terminal alive until shutdown finishes.
 
 ## Key files
 
@@ -71,4 +77,4 @@ Normal Electron close coordinates save/finalization and `/shutdown`, rather than
 - `common/user_approvals.py` — request-bound access and approval broker.
 - `memory/preparation.py` — overlapping preparation and cancellation-safe join.
 
-Use terminal timing logs to separate cold model load, prompt preparation/prefill, per-round decoding, tools, and completion validation. The harness can reduce wasted model tokens/round trips, but cannot manufacture engine throughput.
+Use [Resource Monitor](Resource_Monitor.md) and terminal timing logs to separate cold model load, acquisition waits, prompt preparation/prefill, native decoding, tool overlap, and final acceptance. Do not infer native throughput from coalesced stream arrivals. The harness can reduce wasted model tokens/round trips, but cannot manufacture engine throughput.

@@ -27,7 +27,7 @@ Electron hosts the local application window. The Python backend owns execution, 
 
 ## Stream and graph behavior
 
-The renderer reads response events for text, reasoning, tool summaries, task initialization/stage advancement, and backend swarm status. Keep the stream record/request ID together with the current UI state: late events from an old request must not enable Stop or append on the new request. Save/close uses backend checkpoint/finalization requests. Do not equate an intermediate worker completion with successful task completion.
+The renderer reads response events for text, reasoning, tool summaries, task initialization/stage advancement, and backend swarm status. Keep the stream record/request ID together with the current UI state: late events from an old request must not enable Stop or append on the new request. Save/close uses backend checkpoint/finalization requests. Do not equate an intermediate worker completion or a final stage marked done with successful task completion. The backend may still be in `checking` while deterministic acceptance or on-demand CPU semantic review runs. The terminal prints semantic-review and task-status events; the existing thinking bubble continues to present initialization/stage advancement, not every telemetry event. No new semantic-review UI toggle is required.
 
 The swarm graph draws the main/worker relationships from telemetry. Status/edge interactions expose worker activity and tool/collection information when reported. The memory browser fetches graph entity list/detail pages, displays active/historical assertions and source evidence; users can browse without knowing entity identifiers. It is read-only; graph mutation is owned by Observer/backend.
 

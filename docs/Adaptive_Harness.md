@@ -1,6 +1,6 @@
 # Adaptive execution harness
 
-The controller is shared Python code, not another model or resident slot. The main assistant remains in slot 0. Worker delegation is optional and unchanged. Observer requests are not adaptive; they keep their existing dedicated policies.
+The execution controller itself is shared Python code, not another model or resident slot. Final semantic acceptance is a separate bounded CPU model request. The main assistant remains in slot 0. Worker delegation is optional and unchanged. Observer requests are not adaptive; they keep their existing dedicated policies.
 
 ## Overview and controls
 
@@ -16,6 +16,8 @@ quotas, verification and checkpointing. None requires a separate classifier LLM.
 | Weighted routing and advisory | Enabled | Disabled |
 | Task-control tools, stage gates and late penalties | Enabled when applicable | Hidden and rejected by backend |
 | Main adaptive convergence stop | Enabled outside active swarms | Disabled |
+| Main streaming generation-health detection | Enabled | Enabled |
+| Final semantic acceptance | Planned main tasks only | No planned main tasks |
 | Adaptive reasoning and engine capability clamping | Enabled | Enabled |
 | Tool permissions, cancellation, worker assignment limits | Unchanged | Unchanged |
 
@@ -37,6 +39,10 @@ until routing is enabled again.
 | `assistant.py` | Main inference/tool loop; routing receipts; mandatory gate; manual limit; swarm dispatch |
 | `agent_control.py` | Request-scoped scoring, signals, reasoning policy, stages and checkpoint lifecycle |
 | `routing_intent.py` | Non-executing command-intent classification and base weights |
+| `resources/resource_monitor.py` | Background measurement and advisory cost profiles |
+| `adaptive_routing/task_cache.py` | Current/previous task observations and bounded final file manifests |
+| `resources/generation_health.py` | Main text/reasoning degradation detection |
+| `resources/semantic_review.py` | Shared CPU final task acceptance signal |
 | `task_plan.py` | Stage validation, priority/phase caps and ancillary inspection rules |
 | `reasoning_capabilities.py` / `shared_model_client.py` | Engine effort discovery, clamping and shared inference contract |
 | `agent_runtime.py` / `live_swarm.py` | Worker inference/progress, assignment isolation and collection |
@@ -70,10 +76,12 @@ flowchart TD
     A --> C
     B --> C
     C -->|More stages| I
-    C -->|All stages done| V[Optional sandbox acceptance checks]
-    V -->|Pass| F
-    V -->|Failure| R[Partial final response]
-    C -->|Final stage forced or earlier partial| R
+    C -->|Final stage resolved| V[Checking: deterministic sandbox acceptance]
+    V -->|Failed check or partial stage| R[Partial final response]
+    V -->|Eligible fully done task| SV[Bounded CPU semantic acceptance]
+    SV --> K[Combine deterministic and semantic signals]
+    K -->|Completed| F
+    K -->|Partial| R
     S -->|Unplanned convergence stop| H[Pause and persist]
     D -->|stop_task| H
     D -->|cancel_task| Q{User approval}
@@ -332,6 +340,15 @@ reserves output space within its context and generation cap. Only explicit Off o
 a disabled worker policy uses zero. Engine implementations may interpret or
 ignore token allowances differently.
 
+Successful short inspections can reduce routine/explore reasoning to 512
+tokens; resource-status interpretation in non-planned main turns without
+recovery flags is capped at 1,536. For eligible nonstalled planned work with
+one to three admitted calls left, multiply the phase budget by 1.2, once,
+within existing limits and the pinned effort. Completion validation, pending
+recovery, repeated actions and delivery do not get the near-limit multiplier.
+DAG retries use their actual independent reserve, not the ordinary stage
+balance. No tool quotas are increased.
+
 ## Model-specific capability negotiation
 
 Selecting a model calls GET /models/efforts?model=ALIAS. Resident models use the
@@ -511,6 +528,8 @@ Run:
 python -m unittest discover -s tests -p test_agent_control.py -v
 python -m unittest discover -s tests -p test_task_plan.py -v
 python -m unittest discover -s tests -p test_reasoning_capabilities.py -v
+python -m unittest discover -s tests -p test_harness_live_round2.py -v
+python -m unittest discover -s tests -p test_semantic_review.py -v
 python -m unittest discover -s tests
 ```
 
@@ -533,7 +552,7 @@ Compare matched tasks before and after: elapsed time, completion quality and tes
 
 ## Cost observations and near-limit inference
 
-See [Resource monitor and execution overhead](Resource_Monitor.md). Adaptive reasoning uses a bounded near-limit modifier, not a change to execution quotas or convergence policies. Prior-task observations are read-only evidence; the planner remains responsible for verifying current files.
+See [Resource monitor and execution overhead](Resource_Monitor.md). Adaptive reasoning uses a bounded near-limit modifier, not a change to execution quotas or convergence policies. Prior-task observations are read-only evidence; the planner remains responsible for verifying current files. The `resource_status` tool reports learned per-model estimates and concurrency observations but never mandates a delegation or changes the scheduler. Critical-path scheduling and formal workload benchmarking are deferred. On a follow-up task, use `inspect_previous_task_cache` for prior paths, tests and implementation decisions; stale/unverified file markers require fresh inspection. No automatic phase skipping, cache compaction or graph rewriting is performed.
 
 ### Completion argument recovery
 
@@ -551,3 +570,26 @@ dependency enforcement and retry/decomposition budgets remain unchanged.
 When the last stage is reached, configured deterministic acceptance checks
 run even if prior stages were partial; passing them does not erase those
 partial statuses or promote the overall task to completed.
+
+### Final acceptance and generation health
+
+The main runtime enters a resumable `checking` state after the last stage,
+even when no explicit command/file checks were supplied. All configured
+checks run before the final decision. If deterministic verification fails
+or a stage is partial, the task remains partial and semantic inference is
+skipped. Otherwise one bounded CPU review may start the shared LFM3 service
+on demand or reuse it. A cited contradiction without passing deterministic
+checks yields partial; a contradiction with passing checks produces a
+completed task carrying the semantic-conflict flag. Unavailable/insufficient
+review results are not proof of failure or success. See [Semantic Review](Semantic_Review.md)
+for the exact result matrix. The final status and semantic verdict are stored
+in the task checkpoint before final workspace manifest capture. No reviewer
+calls count against task tool budgets or change the main schema.
+
+The main streaming loop also observes reasoning and text separately for
+sustained repeated sequences and mixed-script token noise. An unhealthy
+generation is interrupted via existing cleanup, an active task is paused,
+and incomplete calls are never dispatched. This heuristic is independent
+of tool convergence and works without a secondary model. Worker, explorer
+and Observer streaming policies are unaffected. No backend KV manipulation
+or prompt rewrite is introduced.

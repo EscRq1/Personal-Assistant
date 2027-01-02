@@ -34,7 +34,7 @@ Default is `current` mode. Virtual mode creates an authenticated Xvfb display wi
 
 1. `ask_desktop_access` requests approval when access is not already granted. The Run setting/turn approval must allow observation/action. Do not request the same permission on every step.
 2. `desktop_observe` returns a frame ID, screenshot, optional numbered target annotations and grounded window/context data. Crops require the latest frame and a valid region.
-3. `desktop_act` sends a validated action tied to that frame. The manager verifies current references and permissions again, then the worker checks staleness and executes the native action. Observation and act calls are serial within the worker.
+3. `desktop_act` sends a validated action tied to that frame. The manager verifies current references and permissions again, then the worker checks staleness and executes the native action. Observation and act calls are serial within the worker. The main ordinary-tool parallel-read optimization never batches desktop actions with web/memory calls; desktop operations retain standalone admission and their existing frame/permission checks.
 4. The worker waits briefly for visual stabilization and reports results. Reobserve when state changes; stale targets are not reusable. Typed text has conservative printable-character limits. Sequences are bounded; later pointer actions must use tracked refs, not arbitrary stale coordinate guesses.
 5. Repeated no-op/oscillating actions and scene changes are handled by the desktop state/workflow policies. Cancel/revoke stops or invalidates ongoing access; the worker process is closed on shutdown.
 

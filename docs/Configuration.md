@@ -22,7 +22,7 @@ CLI launcher flags include `--dir`, `--config`, `--configure-only`, `--sandbox-d
 
 ## Runtime constants by subsystem
 
-Paths below are relative to `assistant/src/` unless indicated.
+Paths below are relative to `assistant/src/` unless indicated. For memory-specific policy and tuning, see [Layered Memory](Layered_Memory.md) and [Knowledge Graph](Knowledge_Graph.md).
 
 | File / symbols | What to tune |
 | --- | --- |
@@ -36,11 +36,17 @@ Paths below are relative to `assistant/src/` unless indicated.
 | `common/user_approvals.py`: APPROVAL_SECONDS, MAX_APPROVAL_REASON_CHARS | Approval TTL and reason length |
 | `memory/memory_manager.py`: vector/lexical/fusion limits, RRF_RANK_CONSTANT, RRF_LEXICAL_WEIGHT, profile controls | Default Chroma/FTS5/fusion candidate limits (30/30/40; episodic path overrides fusion to 30), weighting, profile merging |
 | `memory/rag_gates.py`: intent thresholds | Prompt-time memory route signals |
-| `memory/layered_retrieval.py`: recall token allotments, layer weights, RERANK_TOP_N, MAX_RERANK_CANDIDATES, MAX_PACKED_EPISODES, EXPLICIT_MEMORY_TOKEN_CAP | Candidate cap 24; 8 reranked; layer-specific context budgets; explicit cap 10K tokens |
+| `memory/layered_retrieval.py`: recall token allotments, layer weights, RERANK_TOP_N, MAX_RERANK_CANDIDATES, MAX_PACKED_EPISODES, EXPLICIT_MEMORY_TOKEN_CAP | Candidate cap 24; 8 reranked; layer-specific context budgets; explicit cap 24,000 estimated tokens |
 | `memory/graph_traversal.py`: POLICIES, MAX_CANDIDATES_PER_ENTITY, MAX_RESULTS, MAX_ALIAS_NAMES, MAX_CANONICAL_VECTORS, MAX_QUERY_TERMS | Per-route hop/seeds/fanout/visits/result/threshold policies, bounded graph traversal |
 | `memory/knowledge_graph.py`: browse and lookup limits | Graph API page sizes, entity alias and evidence bounds |
 | `memory/observer_graph.py`: MAX_ROUNDS, MAX_TOOL_CALLS, MAX_ERRORS, GRAPH_CHUNK_CHARS, MAX_BATCH_ENTITIES, MAX_BATCH_ASSERTIONS | Extraction task limits, source and chunk caps |
 | `memory/graph_maintenance.py`: MAX_REVIEWS_PER_SHUTDOWN, REVIEW_BATCH, MAX_EMBEDDINGS_PER_SHUTDOWN, similarity thresholds | Shutdown maintenance candidates/review batching; durable queue |
+| `adaptive_routing/task_cache.py`: MAX_TASKS, MAX_ENTRIES_PER_TASK, MAX_CACHE_BYTES, MIN/MAX_CACHE_TOKENS, MAX_MANIFEST_* | Four recent task records/chat, 80 entries/task, 1.5 MB/chat, bounded 256–6,000 estimated token reports and completion file manifests |
+| `resources/resource_monitor.py`: sampling, queue, confidence, learning, flush and report limits | Model/configuration profiles, CPU/GPU sampling and bounded advisory telemetry; see [Resource Monitor](Resource_Monitor.md) |
+| `resources/generation_health.py`: stream window/repetition/mixed-script limits | Main response degradation detection; do not confuse with tool convergence |
+| `resources/semantic_review.py`: MAX_CRITERIA, MAX_RECEIPTS, MAX_EVIDENCE_CHARS, MAX_GENERATED_TOKENS, REVIEW_TIMEOUT_SECONDS | Five criteria/evidence excerpts each, 750 chars per excerpt, 512 output tokens, 25s request deadline separate from cold startup |
+| `tools/execute.py`: MAX_PARALLEL_READS; `assistant.py`: ALLOW_PARALLEL_TOOL_REQUESTS | Up to 4 contiguous independent web/memory reads; static main catalog |
+| `tools/web_evidence.py`: MAX_BATCH_EVIDENCE_TOKENS, PACKED_BATCH_TOKENS, MAX_RERANK_CANDIDATES | CPU extractive web packing above 8,000 estimated tokens, 4,096-token target, 32 candidates |
 | `resources/ettin_reranker.py`: MODEL_ID, MODEL_REVISION, DEFAULT_THRESHOLD, thread/batch/length bounds | INT8 CPU reranker; environment overrides described below |
 | `resources/reasoning_capabilities.py`: MENU_EFFORTS, probe limits | Supported effort ordering and engine metadata limits |
 | `resources/router_process.py`, `inference_router.py`, `resource_manager.py`, `swarm/swarm_sessions.py` | Engine startup, readiness, switching and drain/probe timeouts |
@@ -48,7 +54,7 @@ Paths below are relative to `assistant/src/` unless indicated.
 | `sandbox/uploads.py`: MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES, MAX_BODY_BYTES, image bounds | Backend multipart/upload limits |
 | `sandbox/package_cache.py`, `package_requests.py`, `tools.py` | Package limits, manual approval TTL, schemas |
 | `swarm/agent_config.py`: WorkerSpec, SharedModelConfig, AgentConfig, OrchestratorConfig | Agent JSON defaults and validation; prefer JSON |
-| `swarm/worker_types.py`: STANDARD_CONTEXT_SIZE, FORKED_CONTEXT_SIZE, EXPLORER_CONTEXT_SIZE | Required logical worker context sizes (64K/128K/64K) |
+| `swarm/worker_types.py`: STANDARD_CONTEXT_SIZE, FORKED_CONTEXT_SIZE, EXPLORER_CONTEXT_SIZE | Required logical worker context sizes (64K/192K/64K); fork reserve 4,096 plus 1,024-token admission margin |
 | `swarm/agent_protocol.py`: TASK_SCHEMA, CHECK_SCHEMA, FINISH_SCHEMA, FILE_CHECK_SCRIPT, text/check caps | Assignment/check/result validation and model schemas |
 | `swarm/agent_orchestrator.py`, `agent_workspace.py`, `live_swarm.py`, `agent_runtime.py` | Result previews, journal truncation, progress, recovery, dispatch and inspection |
 | `swarm/worker_chat.py`: brief/message limits, page size | Peer messages and shared briefings |
@@ -113,4 +119,4 @@ Persist options with `./setup.sh --configure-only`. The launcher uses CLI > envi
 | `--explorer-draft-model GGUF` | draft_model_path | empty |
 | `--explorer-draft-tokens N` | draft_tokens | 7 (1–15) |
 
-All flags also have equivalent `ASSISTANT_EXPLORER_*` environment variables: replace the dashes in the option name with underscores, uppercase, and prefix `ASSISTANT_`. The server and model flags retain the existing `ASSISTANT_EXPLORER_SERVER` and `ASSISTANT_EXPLORER_MODEL` variables. Use the literal `none` to clear launcher path overrides instead of editing launcher.conf. Set both target paths together for managed mode; clear both for external mode. DFlash2 requires managed mode and a draft model path. Its actual multi-slot behavior needs live testing. No GPU engine profile changes are required. See [Live Swarm](Live_Swarm.md#cpu-explorer-workers).
+All flags also have equivalent `ASSISTANT_EXPLORER_*` environment variables: replace the dashes in the option name with underscores, uppercase, and prefix `ASSISTANT_`. The server and model flags retain the existing `ASSISTANT_EXPLORER_SERVER` and `ASSISTANT_EXPLORER_MODEL` variables. Use the literal `none` to clear launcher path overrides instead of editing launcher.conf. Set both target paths together for managed mode; clear both for external mode. DFlash2 requires managed mode and a draft model path. Its actual multi-slot behavior needs live testing. No GPU engine profile changes are required. A final semantic review uses this same configuration even when no explorer was delegated. The existing `explorers.enabled=false` setting also makes the CPU reviewer unavailable; it is not a separate semantic-review switch. Startup failures or disabled service do not override deterministic acceptance. See [Live Swarm](Live_Swarm.md#cpu-explorer-workers) and [Semantic Review](Semantic_Review.md).

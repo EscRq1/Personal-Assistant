@@ -23,6 +23,35 @@ An active task requires matching `stage_id` and a concise `summary` for ordinary
 
 General convergence is monitored through request-local AgentControl signals for failure, repetition, elapsed time and lack of progress. Planned execution coordinates convergence with exact-exhaustion completion windows and node recovery. Workers have their own iteration/deadline, progress/check and repair rules plus scheduler supervision. Observer extraction has its own bounded rounds/error/stagnation recovery; graph maintenance reviews a bounded batch at shutdown. No domain should infer successful completion merely from a model's text.
 
+### Independent read batches
+
+The main ordinary executor can run up to four contiguous independent `web_call`
+and `memory_call` operations concurrently. Each retains request context,
+permission checks, original receipt ID and output order. Other tools remain
+serial barriers; task-control calls, swarm lifecycle controls and desktop
+operations retain their domain admission rules. This is neither recursive
+agent delegation nor simultaneous mutation of a workspace. An active task
+still charges each admitted call, not a single call per thread batch. The
+monitor records wall time, cumulative time, overlap and peak executor activity.
+
+### Resource and prior-task tools
+
+- `resource_status(scope="all")` reads learned engine/model-specific telemetry.
+  Available scopes are all, hardware, inference, swarm, background and tools.
+  It is advisory; it neither changes slots nor starts a model. It is neutral
+  for weighted pre-task routing but counts if admitted into a planned stage.
+- `inspect_previous_task_cache(query="", sections=..., max_tokens=2000)`
+  retrieves bounded prior task observations in the current chat and workspace.
+  Standard/fork workers may read parent's current and previous observations.
+  The allowance is 256–6000 estimated tokens. Historical receipts and file
+  hashes are not proof that code still works; inspect stale files and rerun
+  tests as necessary.
+
+Final task acceptance is a backend-owned operation, not an additional
+model-callable tool. It combines deterministic checks with one CPU semantic
+review of bounded current-task evidence. See [Semantic Review](Semantic_Review.md).
+No tool schema is swapped during this transition.
+
 ## Access controls
 
 Web, explicit memory recall and desktop access are separately gated. Run settings can grant them for the turn, or the model can request the corresponding approval. Denied/expired approvals must not be retried repeatedly. Package downloads and premature task cancellation also require approval through their dedicated workflows. Electron's main process forwards trusted local approval decisions; do not expose these endpoints to untrusted web apps.
@@ -77,6 +106,6 @@ Single queries return up to 8,000 bytes, or 12,000 with source. A batch shares 2
 Tree-sitter supports Python, JavaScript/JSX, TypeScript/TSX, C and C++. Verify dynamic calls, aliases and overloaded names in source. The inspection helper runs inside the sandbox without importing project code.
 ## Changing a tool
 
-Update the static schema, implementation argument checks, relevant prompts, receipts/logging and tests together. For a helper installed in the sandbox image rebuild the image. A schema field's stated limit may be broader than the executor's hard cap (e.g. explicit memory token requests advertise up to 30,000 while the retrieval controller clamps to 10,000). Preserve the runtime safety boundary; document mismatches instead of interpreting schema visibility as authorization.
+Update the static schema, implementation argument checks, relevant prompts, receipts/logging and tests together. For a helper installed in the sandbox image rebuild the image. Keep schema limits aligned with hard executor caps (the three primary recall schemas share the 500–24,000 estimated-token policy in `tools/retrieval_limits.py`). Preserve the runtime safety boundary; document mismatches instead of interpreting schema visibility as authorization.
 
 See [Resource monitor and execution overhead](Resource_Monitor.md) for the new resource and prior-task observation tools and independent read batches.

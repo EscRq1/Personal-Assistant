@@ -22,6 +22,7 @@ The repository is organized by policy and execution ownership. Each directory be
 | adaptive_routing/routing_intent.py | Classify tool/shell intent and weighted routing evidence |
 | adaptive_routing/task_plan.py | Sequential stages, phase/priority budget caps, stable stage tool metadata |
 | adaptive_routing/dag_plan.py | Validate explicit stage-constrained DAG, node budgets, topology and recovery ledgers, retry/decomposition, persistence |
+| adaptive_routing/task_cache.py | Bounded current/previous task observations, scoped file fingerprints, final known-file manifests and stale evidence reporting |
 | adaptive_routing/dag_execution.py | Earlier experimental parallel DAG execution adapter; not the main sequential DAG path |
 
 The active DAG path is sequential in this snapshot. The historical parallel DAG/fork helper modules and some fork-specific tests refer to earlier removed runtime constants/hooks and are not evidence of working automatic parallel DAG scheduling. Ordinary live worker delegation remains supported separately. Do not enable the experimental adapters just by importing them.
@@ -33,12 +34,18 @@ The active DAG path is sequential in this snapshot. The historical parallel DAG/
 | memory/memory_manager.py | Persistent chat/turn collections, SQLite FTS5, indexes, RRF, profile/notebook and graph manager |
 | memory/rag_gates.py | Intent signals and adaptive route preconditions |
 | memory/layered_retrieval.py | Route controller, structured/episodic fallback, reranking, dedup and budgeted context packing |
+| memory/chat_finalization.py | Durable per-chat finalization/retry and shutdown-only redundancy preparation |
+| memory/working_memory.py | Bounded recent raw turns; preserve archived turns without Observer compaction |
+| memory/preparation.py | Join concurrent prompt-time retrieval and model load |
+
+### [Knowledge Graph](Knowledge_Graph.md)
+
+| Source | Responsibility |
+| --- | --- |
 | memory/graph_traversal.py | Bounded read-only seed/path expansion, topical/semantic ranking and traversal diagnostics |
 | memory/knowledge_graph.py | Validated SQLite graph storage, evidence, current/historical assertions and browse/inspect APIs |
 | memory/observer_graph.py | Observer tool-assisted source-anchored entity/assertion extraction and bounded recovery |
 | memory/graph_maintenance.py | Redundancy candidate discovery, versioned review queue, Observer decisions, canonical projection |
-| memory/chat_finalization.py | Durable per-chat finalization/retry and shutdown-only redundancy preparation |
-| memory/preparation.py | Join concurrent prompt-time retrieval and model load |
 
 ## Resources — [Inference Engines](Inference_Engines.md)
 
@@ -52,6 +59,10 @@ The active DAG path is sequential in this snapshot. The historical parallel DAG/
 | resources/reasoning_capabilities.py | Engine-supported effort discovery, caching and model-compatible policy mapping |
 | resources/background_model_manager.py | Resident CPU reranker independent of GPU resource locks |
 | resources/ettin_reranker.py | Cached INT8 ONNX backbone and scoring head, offline benchmark |
+| resources/resource_monitor.py | Asynchronous per-model/per-configuration metrics, hardware sampling, robust statistical learning, persistent profiles and resource_status |
+| resources/generation_health.py | Main text/reasoning stream repetition and mixed-script degradation guard |
+| resources/semantic_review.py | Final task-level CPU review, bounded actual evidence, verdict/citation validation and lifecycle reuse |
+| resources/explorer_service.py | Shared on-demand LFM3 CPU inference service, independent 64K sequences, engine capability probes and reservation locks |
 | resources/router_smoke.py | Opt-in real engine load/switch/restart and response checks |
 
 ## Workers — [Live Swarm](Live_Swarm.md)
@@ -69,7 +80,8 @@ The active DAG path is sequential in this snapshot. The historical parallel DAG/
 | swarm/swarm_sessions.py | Slot discovery, lease admission/drain and engine-specific mappings |
 | swarm/swarm_telemetry.py | Bounded worker telemetry to request stream |
 | swarm/worker_chat.py | Peer assignment, questions/replies, bounded inbox and transcript |
-| swarm/worker_types.py | Standard/forked worker types and validated parent transcript |
+| swarm/worker_types.py | Standard/forked/explorer worker types; logical capacity, parent transcript and structured admission errors |
+| swarm/explorer_runtime.py | Permission-checked CPU research, retrieval/report budgets and evidence-tiered acceptance |
 | swarm/fork_context.py | Historical prototype logical context-pool/snapshot helper |
 | swarm/fork_workers.py | Historical prototype DAG-fork controller, not wired into active sequential DAG |
 
@@ -115,7 +127,9 @@ The active DAG path is sequential in this snapshot. The historical parallel DAG/
 | Source | Responsibility |
 | --- | --- |
 | tools/tool_registry.py | Ordinary tool registration and static schema catalog |
-| tools/execute.py | Parse/execute general registered tool calls and result messages |
+| tools/execute.py | Parse/execute general registered tool calls; ordered parallel independent reads and results |
+| tools/web_evidence.py | Bounded source-preserving extractive CPU web packing |
+| tools/retrieval_limits.py | Shared explicit recall token defaults and bounds |
 | tools/current_chat_search.py | Live-turn indexing and retrieval |
 | tools/estimate_tokens.py | Token estimates with optional tokenizer |
 | tools/repo_tool.py | Validate/translate repo inspection args into sandbox invocation |
@@ -139,7 +153,4 @@ The active DAG path is sequential in this snapshot. The historical parallel DAG/
 Keep static configuration/schema declarations near imports or their small construction helpers, before the implementation. Keep each domain's execution, convergence, checkpoints and validation where state is owned; do not unify them through another IPC service merely for consistency. If creating a new tunable, choose a descriptive name and units, preserve existing defaults, and maintain tests for boundary behavior and schema agreement.
 
 
-### CPU explorer modules
-
-- `resources/explorer_service.py`: lazy resident CPU server, fixed two-slot capability probe, physical idle checks, rendered prompt token checks.
-- `swarm/explorer_runtime.py`: permission-checked retrieval, bounded inference and convergence, structured report validation, evidence journals. Scheduled and collected by the existing LiveSwarm coordinator.
+For the CPU service and related execution policies, see [Semantic Review](Semantic_Review.md), [Live Swarm](Live_Swarm.md#cpu-explorer-workers), and [Resource Monitor](Resource_Monitor.md).
