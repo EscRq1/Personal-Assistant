@@ -309,3 +309,13 @@ node tests/test_swarm_graph_ui.cjs
 Some historical fork/engine tests target earlier experimental runtime paths; see the module index and focused verification commands in the relevant guides. The CPU suite does not substitute for real model, GPU, Docker and desktop integration tests. Include the actual test results and any skipped live checks when publishing changes.
 
 See [Resource monitor and execution overhead](docs/Resource_Monitor.md) for runtime profiling, cost-aware delegation advice, prior-task observations and CPU web evidence packing. See [Semantic Review](docs/Semantic_Review.md) for final-status policy, setup and known validation limits.
+
+## License
+
+Copyright © 2026–2027 Ilya Kolesnikov.
+
+Personal-Assistant is licensed under the Apache License, Version 2.0.
+See [LICENSE](LICENSE) for details.
+
+Third-party dependencies, inference engines, and model weights
+are subject to their respective licenses.
