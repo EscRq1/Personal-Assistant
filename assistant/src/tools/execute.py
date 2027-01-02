@@ -8,6 +8,7 @@ from typing import Any
 from colorama import Fore
 
 from .tool_registry import get_tool
+from adaptive_routing.execution_journal import receipt_sink
 
 
 # Maximum number of tool calls the model may request
@@ -131,7 +132,7 @@ def execute_tool(
         )
 
 
-def execute_tool_call(
+def _execute_tool_call(
     tool_call: dict,
 ) -> dict:
     """
@@ -228,6 +229,14 @@ def execute_tool_call(
 
 
 
+def execute_tool_call(tool_call):
+    result = _execute_tool_call(tool_call)
+    sink = receipt_sink.get()
+    if sink is not None:
+        sink(result)
+    return result
+
+
 def parallel_read_batch(batch):
     """Measure real executor overlap, never assume dispatch implies overlap."""
     identity = resource_monitor.identity()
@@ -276,6 +285,7 @@ def execute_tool_calls(
     if not tool_calls:
         return []
 
+    omitted = tool_calls[MAX_TOOL_CALLS_PER_ITERATION:]
     if len(tool_calls) > MAX_TOOL_CALLS_PER_ITERATION:
         print(
             f"{Fore.YELLOW}"
@@ -306,6 +316,13 @@ def execute_tool_calls(
         else:
             results.extend(parallel_read_batch(batch))
         index = end
+    for call in omitted:
+        result = {"tool_call_id": call["id"], "name": call.get("function", {}).get("name", ""),
+                  "content": '{"status":"not_executed","error":"batch_limit"}'}
+        sink = receipt_sink.get()
+        if sink is not None:
+            sink(result)
+        results.append(result)
     return results
 
 

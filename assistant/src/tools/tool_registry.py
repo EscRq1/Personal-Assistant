@@ -6,6 +6,7 @@ from sandbox.package_requests import REQUEST_PACKAGE_SCHEMA
 from sandbox.tools import SANDBOX_EXEC_SCHEMA, SANDBOX_INSTALL_SCHEMA
 from tools.repo_tool import REPO_SCHEMA
 from adaptive_routing.task_cache import CACHE_SCHEMA
+from adaptive_routing.execution_journal import INSPECT_LOG_SCHEMA
 from tools.retrieval_limits import MIN_RECALL_TOKENS, MAX_RECALL_TOKENS, DEFAULT_RECALL_TOKENS
 
 SUMMARY_PROMPT = {
@@ -23,6 +24,7 @@ RESOURCE_STATUS_SCHEMA = {"type": "function", "function": {
 TOOLS = [
     RESOURCE_STATUS_SCHEMA,
     CACHE_SCHEMA,
+    INSPECT_LOG_SCHEMA,
     REPO_SCHEMA,
     SANDBOX_EXEC_SCHEMA,
     SANDBOX_INSTALL_SCHEMA,

@@ -15,6 +15,7 @@ DEFAULT_CHECK_TIMEOUT_SECONDS = 60
 MAX_CHECK_COMMAND_CHARS = 8000
 MAX_CHECK_MIN_BYTES = 512000000
 MAX_CHECK_MAGIC_HEX_CHARS = 128
+MAX_ARTIFACT_HASH_BYTES = 16 * 1024 * 1024
 MAX_TASK_CHARS = 16000
 MAX_RESEARCH_QUESTIONS = 8
 MAX_RESEARCH_QUESTION_CHARS = 1000
@@ -62,7 +63,7 @@ TASK_SCHEMA = {"type": "object", "properties": {
 
 # Executed with isolated Python INSIDE the existing no-network Docker sandbox.
 # Each path component is opened relative to a pinned fd, without following links.
-FILE_CHECK_SCRIPT = '''import json, os, stat, sys
+FILE_CHECK_SCRIPT = '''import json, os, stat, sys, hashlib
 c=json.loads(sys.argv[1]); fd=os.open('/workspace', os.O_RDONLY|os.O_DIRECTORY)
 try:
     parts=c['path'].split('/')
@@ -75,7 +76,19 @@ try:
         ok=stat.S_ISREG(info.st_mode) and info.st_size>=c.get('min_bytes',1)
         magic=bytes.fromhex(c.get('magic_hex',''))
         if magic: ok=ok and os.read(f,len(magic))==magic
-        print(json.dumps({'path':c['path'],'size_bytes':info.st_size,'passed':ok}))
+        report={'path':c['path'],'size_bytes':info.st_size,'passed':ok}
+        if ok and 0<c.get('hash_bytes',0) and c['hash_bytes']>=info.st_size:
+            os.lseek(f,0,os.SEEK_SET)
+            h=hashlib.sha256(); remaining=info.st_size
+            while remaining:
+                chunk=os.read(f,min(remaining,65536))
+                if not chunk: break
+                h.update(chunk); remaining-=len(chunk)
+            after=os.fstat(f)
+            ok=remaining==0 and (info.st_size,info.st_mtime_ns,info.st_ctime_ns)==(after.st_size,after.st_mtime_ns,after.st_ctime_ns)
+            report['passed']=ok
+            if ok: report['sha256']=h.hexdigest()
+        print(json.dumps(report))
     finally: os.close(f)
 except OSError as e:
     ok=False; print(json.dumps({'path':c['path'],'passed':False,'error':str(e)}))
@@ -126,6 +139,20 @@ def validate_checks(value, maximum_timeout=MAX_CHECK_TIMEOUT_SECONDS):
                 raise ValueError("magic_hex must be an even-length hexadecimal string, at most 128 digits")
         checks.append(check)
     return tuple(checks)
+
+
+def with_deliverables(checks, paths):
+    """Declare required concrete files using existing deterministic acceptance checks."""
+    if not isinstance(paths, list) or len(paths) > MAX_CHECKS:
+        raise ValueError("Deliverables must be an array of at most eight workspace paths")
+    validated = list(validate_checks(checks))
+    existing = {c["path"] for c in validated if c["type"] == "file" and c["min_bytes"] >= 1}
+    for path in paths:
+        path = workspace_path(path)
+        if path not in existing:
+            validated.append({"type": "file", "path": path, "min_bytes": 1})
+            existing.add(path)
+    return validate_checks(validated)
 
 
 @dataclass(frozen=True)
@@ -185,7 +212,7 @@ def completion(value):
     return result
 
 
-def run_checks(manager, session, checks, cancel, phase):
+def run_checks(manager, session, checks, cancel, phase, *, fingerprint_files=False):
     results = []
     for check in checks:
         record = {"check": check, "status": "skipped", "exit_code": None}
@@ -194,7 +221,7 @@ def run_checks(manager, session, checks, cancel, phase):
         else:
             command = check.get("command")
             if check["type"] == "file":
-                command = "/usr/local/bin/python -I -c " + shlex.quote(FILE_CHECK_SCRIPT) + " " + shlex.quote(json.dumps(check))
+                command = "/usr/local/bin/python -I -c " + shlex.quote(FILE_CHECK_SCRIPT) + " " + shlex.quote(json.dumps({**check, **({"hash_bytes": MAX_ARTIFACT_HASH_BYTES} if fingerprint_files else {})}))
             try:
                 value = manager.exec(session, command, check["timeout"], cancel,
                                      caller="delegate:" + phase).to_dict()
@@ -203,6 +230,14 @@ def run_checks(manager, session, checks, cancel, phase):
                               stdout=value.get("stdout", "")[:4000], stderr=value.get("stderr", "")[:4000],
                               timed_out=bool(value.get("timed_out")), cancelled=bool(value.get("cancelled")),
                               error=value.get("error"))
+                if fingerprint_files and check["type"] == "file" and ok:
+                    try:
+                        artifact = json.loads(value.get("stdout", ""))
+                        if artifact.get("passed") is not True or artifact.get("path") != check["path"]:
+                            raise ValueError("Invalid artifact receipt")
+                        record["artifact"] = artifact
+                    except (ValueError, TypeError, AttributeError):
+                        record.update(status="failed", error="Invalid artifact receipt")
             except Exception as exc:
                 record.update(status="failed", error=str(exc)[:2000])
         results.append(record)
