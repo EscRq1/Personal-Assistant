@@ -224,7 +224,7 @@ For first use, start with two native slots and one worker. A three-slot model ca
 ./start.sh --strata --check
 ```
 
-The dedicated CPU service provides two independent 64K research slots. See [Live Swarm](docs/Live_Swarm.md#cpu-explorer-workers) for setup, tuning, permissions and optional experimental DFlash2.
+The dedicated CPU service provides two independent 64K research slots and on-demand [task semantic acceptance](docs/Semantic_Review.md). See [Live Swarm](docs/Live_Swarm.md#cpu-explorer-workers) for setup, tuning, permissions and optional experimental DFlash2.
 
 See the [Live Swarm guide](docs/Live_Swarm.md) for a complete two-worker config, per-engine requirements, context sizing, standard versus forked workers, workspace merge/review and troubleshooting. The native engine owns physical session/KV allocation; the worker context fields do not magically create more KV memory.
 

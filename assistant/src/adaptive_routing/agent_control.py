@@ -197,10 +197,11 @@ def bounded_list(value):
 
 
 class AgentControl:
-    def __init__(self, objective, *, worker=False, journal=None, thresholds=None, context_id=None, event_sink=None, routing_enabled=True):
+    def __init__(self, objective, *, worker=False, journal=None, thresholds=None, context_id=None, event_sink=None, routing_enabled=True, defer_final_acceptance=False):
         self.id = Path(journal).stem if journal and not worker else uuid.uuid4().hex
         self.worker = worker
         self.routing_enabled = routing_enabled
+        self.defer_final_acceptance = defer_final_acceptance and not worker
         self.routing_advised = False
         self.routing_penalty = None
         self.successful_inspections = 0
@@ -1398,7 +1399,7 @@ class AgentControl:
             self._sync_dag_stages()
         if self.stage_index == len(self.stages):
             all_done = all(s["status"] == "done" for s in self.stages)
-            self.close_task("checking" if self.acceptance else "completed" if all_done else "partial",
+            self.close_task("checking" if self.acceptance or self.defer_final_acceptance else "completed" if all_done else "partial",
                             "Final stage reached")
         else:
             self.stages[self.stage_index]["status"] = "active"
@@ -1518,17 +1519,17 @@ class AgentControl:
             return self.task_state() if transition else None
         return None
 
-    def close_task(self, status, reason):
+    def close_task(self, status, reason, *, details=None):
         self.task_status = status
-        self.completion = {"status": status, "summary": reason, "criteria_verified": False}
+        self.completion = {"status": status, "summary": reason, "criteria_verified": False, **(details or {})}
         self.phase = "finalize"
         self.checkpoint()
         self.emit_task_event("task_status", status, reason)
-        if not self.worker and self.context_id:
+        if status != "checking" and not self.worker and self.context_id:
             from adaptive_routing.task_cache import task_cache, safely
             safely(task_cache.finish, self.context_id, self.logical_task_id, status, reason)
         # Measure the actual logical task latency independently of individual tools.
-        if not self.worker:
+        if status != "checking" and not self.worker:
             from resources.resource_monitor import resource_monitor
             resource_monitor.report("task.elapsed_s", time.monotonic()-self.started,
                                     outcome="ok" if status == "completed" else status)
@@ -1782,20 +1783,47 @@ class AgentControl:
         self.checkpoint()
         return self.task_state()
 
-    def apply_verification(self, checks):
+    def apply_verification(self, checks, semantic_review=None):
+        """Compute terminal status once, with semantic review as a secondary signal."""
         self.verification_results = checks
         self.verified = bool(checks) and all(c.get("status") == "passed" for c in checks)
+        all_done = all(s["status"] == "done" for s in self.stages)
+        details = {}
+        if semantic_review is not None:
+            verdict = semantic_review.get("status")
+            if verdict not in {"supported", "contradicted", "insufficient", "unavailable", "skipped"}:
+                semantic_review = {"status": "unavailable", "reason": "Invalid reviewer result"}
+                verdict = "unavailable"
+            self.flag("semantic_review_" + verdict)
+            details["semantic_review"] = semantic_review
+        else:
+            verdict = None
         if self.verified:
             self.active_flags.discard("acceptance_failed")
-            all_done = all(s["status"] == "done" for s in self.stages)
-            self.close_task("completed" if all_done else "partial",
-                            "Final stage and acceptance checks passed" if all_done else "Acceptance checks passed; earlier partial stages preserved")
-            self.completion["acceptance_checks_passed"] = True
-        else:
+            details["acceptance_checks_passed"] = True
+        if checks and not self.verified:
             self.flag("acceptance_failed")
-            self.close_task("partial", "Final acceptance checks failed")
-        self.checkpoint()
-        return {"passed": self.verified, "checks": checks}
+            status, reason = "partial", "Final acceptance checks failed"
+        elif not all_done:
+            status, reason = "partial", "Earlier partial stages preserved"
+        elif verdict == "contradicted" and not self.verified:
+            # A cited negative assessment plus the absence of independent
+            # deterministic checks warrants a conservative partial result.
+            self.flag("semantic_review_unresolved")
+            status, reason = "partial", "Semantic contradiction without passing deterministic checks"
+        elif verdict == "contradicted":
+            self.flag("semantic_review_conflict")
+            status, reason = "completed", "Deterministic checks passed; semantic contradiction flagged for review"
+        elif self.verified:
+            status, reason = "completed", "Final stage and acceptance checks passed"
+        elif semantic_review is not None:
+            status, reason = "completed", "Final stages completed; no explicit deterministic acceptance checks"
+        else:
+            # Preserve the existing explicit-check API for callers with no review.
+            self.flag("acceptance_failed")
+            status, reason = "partial", "Final acceptance checks failed"
+        self.close_task(status, reason, details=details)
+        return {"passed": self.verified, "checks": checks, **details}
 
     def prepare(self, messages, tools=(), context_size=None, reserve=CONTEXT_RESERVE_TOKENS):
         """Measure context pressure without projecting or rewriting history.

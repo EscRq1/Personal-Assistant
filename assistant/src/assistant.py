@@ -42,7 +42,7 @@ from resources.resource_manager import resource_manager
 from resources.resource_monitor import resource_monitor, observation_identity
 from resources.generation_health import GenerationDegraded, StreamHealth
 from adaptive_routing.task_cache import task_cache, scope as cache_scope, safely as cache_safely, DEFAULT_CACHE_TOKENS
-from resources.semantic_review import prepare as prepare_semantic_review, review_completion, MAX_REVIEWS_PER_TURN
+from resources.semantic_review import prepare as prepare_semantic_review, review_completion
 from memory.memory_manager import memory_manager
 from resources.inference_router import create_router
 from tools.estimate_tokens import estimate_tokens
@@ -734,7 +734,8 @@ class Controller:
 
         ctx.continuation_messages = messages
         control = ctx.agent_control = AgentControl(prompt, journal=main_journal(), context_id=ctx.chat_id or ctx.sandbox_context_id,
-                                                  event_sink=ctx.task_event, routing_enabled=ctx.adaptive_routing)
+                                                  event_sink=ctx.task_event, routing_enabled=ctx.adaptive_routing,
+                                                  defer_final_acceptance=True)
         # Freeze the entire main-turn catalog, including permission-gated tools.
         # A live permission change affects admission and an appended notice only.
         base_tools = deepcopy(self.tool_controller.get_available_tools(web_enabled=web_enabled))
@@ -825,11 +826,11 @@ class Controller:
             transition = control.enforce_stage_limit(allow_convergence=ctx.swarm is None)
             if transition:
                 messages.append({"role": "user", "content": "Backend execution state update: " + json.dumps(transition, ensure_ascii=False)})
-            if control.task_status == "checking" and control.acceptance:
+            if control.task_status == "checking":
                 if ctx.swarm is not None:
                     result = await close_swarm(ctx)
                     messages.append({"role": "user", "content": "Worker session saved: " + json.dumps(result, ensure_ascii=False)})
-                checks = await self.verify_task_acceptance(ctx, control)
+                checks = await self.verify_task_acceptance(ctx, control, messages)
                 if checks is None:
                     return
                 messages.append({"role": "user", "content": "Backend acceptance checks: " + json.dumps(checks, ensure_ascii=False)})
@@ -1094,12 +1095,6 @@ class Controller:
                             if "evidence_ids" in arguments:
                                 arguments = {**arguments, "evidence_ids": control.resolve_completion_evidence(arguments["evidence_ids"])}
                         name = fn["name"]
-                        semantic_input = None
-                        if name == "marked_current_stage_done" and getattr(ctx, "_semantic_reviews", 0) < MAX_REVIEWS_PER_TURN:
-                            try:
-                                semantic_input = prepare_semantic_review(control, arguments, messages, swarm_active=ctx.swarm is not None)
-                            except Exception:
-                                pass
                         if name == "cancel_task":
                             if not control.active_stage() or not isinstance(arguments, dict) or set(arguments) != {"reason"} or not isinstance(arguments["reason"], str) or not arguments["reason"].strip() or len(arguments["reason"]) > MAX_STOP_REASON_CHARS:
                                 raise ValueError("Active task and cancellation reason required")
@@ -1123,24 +1118,15 @@ class Controller:
                             if name == "marked_current_stage_done" and control.stage_index == len(control.stages) - 1 and ctx.swarm is not None:
                                 raise ValueError("Finish swarm before marking final stage done")
                             result = control.control(name, arguments)
-                        if control.task_status == "checking" and control.acceptance:
+                        if control.task_status == "checking":
                             if ctx.swarm is not None:
                                 await close_swarm(ctx)
-                            checks = await self.verify_task_acceptance(ctx, control)
+                            checks = await self.verify_task_acceptance(ctx, control, messages)
                             if checks is None:
                                 return
                             result = control.task_state()
-                            result["verification_results"] = checks
-                        if semantic_input is not None and not ctx.cancel_event.is_set():
-                            ctx._semantic_reviews = getattr(ctx, "_semantic_reviews", 0) + 1
-                            # This always follows authoritative backend validation.
-                            # Failures in the optional reviewer must not change task state.
-                            try:
-                                review = await self._run_blocking_cancellable(ctx, review_completion, semantic_input, ctx.cancel_event)
-                                if review is not None:
-                                    result["semantic_review"] = review
-                            except Exception:
-                                result["semantic_review"] = {"status": "unavailable", "advisory_only": True}
+                            result["verification_results"] = checks["checks"]
+                            result["semantic_review"] = checks["semantic_review"]
                     except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
                         if control.task_status == "checking":
                             ctx.task_event("task_verification", "failed", str(exc), source="backend")
@@ -1713,8 +1699,8 @@ class Controller:
     def resource_status(self, scope="all"):
         return resource_monitor.status(scope)
 
-    async def verify_task_acceptance(self, ctx, control):
-        ctx.task_event("task_verification", "running", f"Running {len(control.acceptance)} acceptance checks", source="backend")
+    async def verify_task_acceptance(self, ctx, control, messages):
+        ctx.task_event("task_verification", "running", f"Running {len(control.acceptance)} deterministic acceptance checks", source="backend")
         def verify_main():
             from sandbox.tools import get_manager
             from swarm.agent_protocol import run_checks
@@ -1722,16 +1708,34 @@ class Controller:
             session = manager.get_or_create_for_context(ctx.sandbox_context_id or ctx.chat_id, ctx.cancel_event)
             return run_checks(manager, session, control.acceptance, ctx.cancel_event, "acceptance")
         try:
-            checks = await self._run_blocking_cancellable(ctx, verify_main)
+            checks = await self._run_blocking_cancellable(ctx, verify_main) if control.acceptance else []
         except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
             checks = [{"status": "failed", "message": str(exc)}]
         if checks is None or ctx.cancel_event.is_set():
             ctx.task_event("task_verification", "interrupted", "Acceptance checks interrupted", source="backend")
             return None
-        control.apply_verification(checks)
-        ctx.task_event("task_verification", "passed" if control.verified else "failed",
-                       f"{sum(c.get('status') == 'passed' for c in checks)}/{len(checks)} checks passed", source="backend")
-        return checks
+        if control.acceptance and len(checks) != len(control.acceptance):
+            checks = [*checks, {"status": "failed", "message": "Incomplete deterministic acceptance results"}]
+        # A failed explicit check already establishes partial completion.
+        # Likewise do not start another model solely to review an incomplete task.
+        if any(c.get("status") != "passed" for c in checks) or any(s["status"] != "done" for s in control.stages):
+            review = {"status": "skipped", "reason": "Deterministic failure or partial stage"}
+        else:
+            ctx.task_event("semantic_review", "running", "Reviewing bounded task evidence using CPU model", source="backend")
+            try:
+                semantic_input = prepare_semantic_review(control, messages, checks)
+                review = await self._run_blocking_cancellable(ctx, review_completion, semantic_input, ctx.cancel_event)
+            except Exception as exc:
+                review = {"status": "unavailable", "reason": type(exc).__name__}
+            if review is None or ctx.cancel_event.is_set():
+                ctx.task_event("task_verification", "interrupted", "Semantic review interrupted; task remains resumable", source="backend")
+                return None
+        control.apply_verification(checks, review)
+        review = control.completion["semantic_review"]
+        ctx.task_event("semantic_review", review["status"], review.get("reason", "CPU acceptance signal recorded"), source="backend")
+        ctx.task_event("task_verification", "passed" if control.task_status == "completed" else "partial",
+                       f"{sum(c.get('status') == 'passed' for c in checks)}/{len(checks)} deterministic checks passed; semantic review: {review['status']}", source="backend")
+        return {"checks": checks, "semantic_review": review, "task_status": control.task_status}
 
     async def capture_task_manifest(self, ctx, control):
         if control.task_status not in {"completed", "partial"}:

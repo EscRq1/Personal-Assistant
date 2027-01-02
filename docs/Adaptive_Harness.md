@@ -188,8 +188,12 @@ verified execution. Successful receipt validation is recorded as
 `receipts_verified`; it does not prove semantic correctness. The existing optional
 task-level acceptance checks still verify concrete file/command criteria at final
 completion. Forced advancement never means success; if any stage was forced,
-final task status is partial. Successful final advancement closes the task without
-asking permission; it is deliberately distinct from cancellation.
+final task status is partial. Final advancement enters backend acceptance before
+terminal closure, without asking permission; it is deliberately distinct from
+cancellation. Main-assistant planned tasks include a bounded CPU semantic acceptance
+signal even without explicit deterministic checks, using the existing shared service
+on demand. See [Semantic Review](Semantic_Review.md) for the status matrix,
+startup behavior and failure handling.
 
 #### DAG budget pools
 
