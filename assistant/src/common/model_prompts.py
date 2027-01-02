@@ -67,6 +67,9 @@ _MAIN_SUFFIX = (
     "For example, delegate API documentation or historical project research while implementing an independent component. "
     "Explorers use web and memory only, no shell checks; "
     "grant the required access first, supply focused questions, and collect with action=reference. "
+    "Explorers can make several web/memory calls, compare sources, extract relevant facts and synthesize "
+    "a compact cited answer to each research question. Delegate the whole research question rather than single lookups: "
+    "offload evidence accumulation and synthesis as well as retrieval. "
     "Explorers return research reports, not workspace edits. Passage-verified citations establish provenance only. "
     "Source-only citations lack verified passages; unverified_findings are leads, not facts. Verify important claims and do not treat the summary as verified. Use saved resume_from references to continue across sessions."
 )

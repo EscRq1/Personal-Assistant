@@ -40,6 +40,7 @@ TOOLS = [
             "description": (
                 "Search the public web for current or verifiable facts. Check source quality and dates. Batch independent web/memory queries only after access is granted; do not batch dependent or task-control calls. "
                 "Prefer direct web_call if you need results now: CPU explorer research costs more inference time. "
+                "An explorer can make several retrieval calls, compare sources and extract a compact cited answer to a research question. "
                 "Delegate an explorer only when you have independent useful work to do now and need the findings later in this task."
             ),
             "parameters": {
@@ -65,7 +66,8 @@ TOOLS = [
                 "Retrieve missing or ambiguous details from prior conversations. Use visible context and "
                 "supplied memories first. For earlier turns in this chat use search_current_chat. If "
                 "results are incomplete, narrow the request or raise the budget. Prefer direct memory_call if you need results now; "
-                "explorer research costs more inference time. Delegate an explorer only when you can do independent useful work now "
+                "explorer research costs more inference time. An explorer can make several retrieval calls, compare evidence "
+                "and synthesize a compact cited answer to a research question. Delegate an explorer only when you can do independent useful work now "
                 "and need the findings later in this task."
             ),
             "parameters": {

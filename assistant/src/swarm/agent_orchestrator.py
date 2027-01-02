@@ -58,6 +58,9 @@ GPU_DELEGATION_GUIDANCE = (
     "serial or tightly coupled work. A single worker is often enough. Keep write scopes disjoint."
 )
 EXPLORER_DELEGATION_GUIDANCE = (
+    "Explorers are research agents, not just asynchronous retrieval: they can make several web/memory calls, "
+    "compare sources, extract relevant facts and synthesize a compact cited answer to each research question. "
+    "Delegate the whole research question, not individual lookups, to offload evidence accumulation and synthesis. "
     "Explorer research is more expensive than direct web_call or memory_call because it adds CPU inference and reporting. "
     "Use direct retrieval when results are needed now. Delegate explorers only when you have independent useful work "
     "to do now and need their findings later in this task; continue that work rather than immediately waiting. "

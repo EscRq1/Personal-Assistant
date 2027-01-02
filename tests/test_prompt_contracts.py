@@ -76,6 +76,22 @@ class PromptContracts(unittest.TestCase):
         self.assertIn("need facts immediately", prompts._MAIN_SUFFIX)
         self.assertIn("need the findings later", prompts._MAIN_SUFFIX)
 
+    def test_explorers_offload_multi_source_synthesis(self):
+        swarm = index(live_tools())
+        for name in ("delegate_worker", "delegate_workers"):
+            for description in (swarm[name]["description"],
+                                swarm[name]["parameters"]["properties"]["worker_type"]["description"]):
+                self.assertIn("several web/memory calls", description)
+                self.assertIn("compare sources", description)
+                self.assertIn("compact cited answer", description)
+                self.assertIn("evidence accumulation and synthesis", description)
+        for name in ("web_call", "memory_call"):
+            description = index(TOOLS)[name]["description"]
+            self.assertIn("several retrieval calls", description)
+            self.assertIn("compact cited answer", description)
+        self.assertIn("several web/memory calls", prompts._MAIN_SUFFIX)
+        self.assertIn("offload evidence accumulation and synthesis", prompts._MAIN_SUFFIX)
+
     def test_swarm_delegation_examples_and_cost_tradeoff(self):
         swarm = index(live_tools())
         for name in ("delegate_worker", "delegate_workers"):
