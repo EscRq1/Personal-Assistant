@@ -1,17 +1,33 @@
+# Backend and API
 fastapi
 uvicorn[standard]
-requests
-beautifulsoup4
-colorama
-torch
-transformers
-chromadb
-rapidfuzz
-ddgs
+starlette>=0.44
+pydantic>=2.9,<3
 python-multipart
+colorama
+
+# HTTP and web retrieval
+requests
+urllib3
+beautifulsoup4
+ddgs
+
+# Persistent memory and retrieval
+chromadb>=0.4
+rapidfuzz
+numpy
+
+# CPU inference, tokenization and model artifacts
+transformers
+huggingface-hub
+onnxruntime
+safetensors
+
+# Sandbox dependency validation
+packaging
+
+# Desktop control
 mss>=9,<11
 PyAutoGUI>=0.9.54,<1
 Pillow>=10,<13
-pydantic>=2.9,<3
-onnxruntime
-safetensors
+python3-Xlib; platform_system == "Linux"
