@@ -32,6 +32,10 @@
             container.appendChild(el);
             return {el, body, state, timer, total: 0, since: null};
         }
+        function setState(g, status) {
+            g.state.dataset.status = status || "";
+            g.state.textContent = (g.source ? g.source + " · " : "") + (status || "");
+        }
         function tick() {
             for (const g of [...stages.values(), ...nodes.values()]) {
                 g.timer.textContent = elapsed(g.total + (g.since === null ? 0 : clock() - g.since));
@@ -70,13 +74,13 @@
                 const {stage, node} = target(e);
                 for (const s of e.stages || []) {
                     const g = stages.get(JSON.stringify([e.task_id || "", s.id]));
-                    if (g) g.state.textContent = (g.source ? g.source + " · " : "") + s.status;
+                    if (g) setState(g, s.status);
                 }
                 for (const n of e.nodes || []) {
                     for (const [key, g] of nodes) {
                         const [sk, id, attempt] = JSON.parse(key);
                         if (id === n.id && JSON.parse(sk)[0] === (e.task_id || "") && attempt === (n.attempts || 0)) {
-                            g.state.textContent = n.status;
+                            setState(g, n.status);
                         }
                     }
                 }
@@ -100,6 +104,7 @@
                 entry.textContent = (e.label || e.tool) + (e.label !== e.tool ? " · " + e.tool : "") +
                     " · " + status + (typeof e.elapsed === "number" ? " · " + elapsed(e.elapsed * 1000) : "");
                 entry.dataset.status = status;
+                entry.dataset.taskControl = String(e.task_control === true);
                 text = null;
                 box.hidden = false;
             }
@@ -123,7 +128,7 @@
                 if (!activeStage) return;
                 stop(activeNode); stop(activeStage);
                 activeStage.source = /^(MODEL|BACKEND) ·/.exec(summary || "")?.[1] || "";
-                activeStage.state.textContent = (activeStage.source ? activeStage.source + " · " : "") + (status || "");
+                setState(activeStage, status);
                 activeStage.state.title = summary || "";
                 tick();
             }, hide() { box.hidden = true; },

@@ -739,7 +739,9 @@ class Controller:
                                                   event_sink=ctx.task_event, routing_enabled=ctx.adaptive_routing,
                                                   defer_final_acceptance=True)
         journal = ctx.execution_journal = ExecutionJournal(
-            control, lambda event: ctx.stream_queue.put(("token", {"work_event": event})))
+            control, lambda event: ctx.stream_queue.put(("token", {"work_event": {
+                **event, "task_control": event.get("tool") in TASK_CONTROL_NAMES,
+            }})))
         messages = TurnMessages(messages, journal)
         ctx.continuation_messages = messages
         # Freeze the entire main-turn catalog, including permission-gated tools.

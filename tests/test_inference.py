@@ -263,10 +263,15 @@ class StageDispatchTests(unittest.TestCase):
                               "[TASK][backend][task_status][partial]"):
                     self.assertIn(event, logs)
                 stage_packets = []
+                work_packets = []
                 while not ctx.stream_queue.empty():
                     _, packet = ctx.stream_queue.get_nowait()
                     if "backend_stage" in packet:
                         stage_packets.append(packet["backend_stage"])
+                    if "work_event" in packet:
+                        work_packets.append(packet["work_event"])
+                self.assertTrue(any(p["tool"] == "sandbox_exec" and p["task_control"] is False for p in work_packets))
+                self.assertTrue(any(p["tool"] == "marked_current_stage_done" and p["task_control"] is True for p in work_packets))
                 task_packets = [p for p in stage_packets if p["tool"] != "sandbox_exec"]
                 self.assertEqual(len(task_packets), 3)
                 self.assertEqual(task_packets[0], {"tool": "begin_task", "summary": "Task workload initialized by the model."})
