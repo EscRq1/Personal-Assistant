@@ -5,6 +5,7 @@ from enum import Enum
 import requests
 from contextlib import contextmanager
 from colorama import Fore
+from resources.resource_monitor import resource_monitor, timed
 
 # Module policy and limits (preserve defaults unless intentionally tuning).
 DEFAULT_REQUEST_TIMEOUT_SECONDS = 300
@@ -184,6 +185,18 @@ class ResourceManager:
             f"Timed out waiting for '{model_name}' to unload"
         )
     def _load_model(self, model_name: str, cancel=None) -> None:
+        resource_monitor.invalidate(self.router, model_name)
+        started = time.monotonic()
+        outcome = "failed"
+        try:
+            self._load_model_inner(model_name, cancel)
+            outcome = "ok"
+            resource_monitor.enqueue(("loaded", resource_monitor.identity(model_name, self.router)))
+        finally:
+            resource_monitor.report("model.load_s", time.monotonic()-started,
+                                    identity=resource_monitor.identity(model_name, self.router), outcome=outcome)
+
+    def _load_model_inner(self, model_name: str, cancel=None) -> None:
         if self.router:
             self.router.invalidate_reasoning_capabilities(model_name)
         if self.router and self.router.native:

@@ -29,6 +29,8 @@ from swarm.swarm_telemetry import SwarmTelemetry
 from swarm.agent_workspace import checkpoint, copy_snapshot, manifest, merge_snapshot
 from sandbox.session import SessionState
 from resources.explorer_service import ExplorerClient
+from resources.resource_monitor import resource_monitor
+from adaptive_routing.task_cache import task_cache, scope as cache_scope, safely as cache_safely
 from swarm.explorer_runtime import explorer_budget, run_explorer
 from common.user_approvals import has_tool_access
 from adaptive_routing.agent_control import estimate_prompt_tokens
@@ -1059,10 +1061,19 @@ class WorkerPool(WorkerRuntime):
         if action == "integrate":
             if not item["result"].get("snapshot_complete"):
                 raise ValueError("Cannot integrate an incomplete snapshot")
-            value = merge_snapshot(self.workspaces.manager, self.integration,
-                item["merge_base"], self.workspaces.root / task_id / "workspace", self.cancel)
+            with resource_monitor.measure("worker.integration_s", identity=resource_monitor.identity(self.config.shared_model.alias, getattr(self.resources, "router", None))):
+                value = merge_snapshot(self.workspaces.manager, self.integration,
+                    item["merge_base"], self.workspaces.root / task_id / "workspace", self.cancel)
             if not value["integrated"]:
                 return value
+            chat, logical_task = cache_scope(getattr(self, "ctx", None))
+            parent = getattr(self.workspaces, "parent", None)
+            if parent is not None:
+                cache_safely(task_cache.append, chat, logical_task, parent.id, "modified_files",
+                             {"candidate_only": True, "worker": task_id,
+                              "changed_files": value.get("changed_files", [])[:32],
+                              "note": "Integrated into swarm candidate, not yet applied to parent."},
+                             source="collect_worker", historical=True)
         item["disposition"] = {"action": action, "reason": reason}
         item["result"]["disposition"] = item["disposition"]
         checkpoint(self.workspaces.root / task_id / "result.json", item["result"])

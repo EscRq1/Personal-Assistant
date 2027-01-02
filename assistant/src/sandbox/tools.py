@@ -186,6 +186,12 @@ def get_manager() -> SandboxManager:
         return _manager
 
 
+def existing_manager() -> SandboxManager | None:
+    """Read the existing manager without opening a new Docker/workspace service."""
+    with _manager_lock:
+        return _manager
+
+
 def bind_saved_chat(previous_context: str, chat_id: str) -> None:
     # Saving a chat that has never used the sandbox must not require Docker/setup.
     with _manager_lock:

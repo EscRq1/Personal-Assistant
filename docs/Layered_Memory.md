@@ -304,7 +304,21 @@ Observer is prompted for a smaller batch within the existing round budget.
 JSON fallback has bounded repairs.
 Each chunk permits lookup/inspection only during its first three inference
 rounds; identical read requests are cached. Local IDs from accepted batches
-remain available for later submissions. An undeclared reference can resolve
+remain available for later submissions in the same chunk; merely declaring an
+unused entity does not register it. The Observer prompt includes illustrative
+property, relationship and procedure payloads. Every submission includes both
+arrays, uses a nonempty snake_case predicate, and cites an exact passage ID.
+A new endpoint must be declared in the same batch unless its ID has already
+been accepted or returned by lookup in this chunk. A relationship uses
+`target`, not `value`; property/procedure claims use scalar `value`.
+Rejected submissions and mixed-batch receipts include a bounded reference
+catalog (up to 12 known entity IDs and 12 source IDs, with omitted counts).
+The catalog is guidance, not an exhaustive allowlist; no source may be
+substituted without supporting the claim. Text-validation errors identify the
+field, applicable length limit, and offending value type or length. Repairs
+do not relax provenance checks, change the correction budget, or alter the
+toolkit during extraction.
+An undeclared reference can resolve
 by exact canonical name only when unambiguous within the known catalog.
 Duplicate claims are tracked by typed canonical endpoints, value, predicate
 and exact provenance, independent of model-local IDs or confidence changes.

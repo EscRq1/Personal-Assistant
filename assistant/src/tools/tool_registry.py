@@ -5,6 +5,7 @@ from common.user_approvals import ASK_DESKTOP_SCHEMA, ASK_WEB_SCHEMA, ASK_MEMORY
 from sandbox.package_requests import REQUEST_PACKAGE_SCHEMA
 from sandbox.tools import SANDBOX_EXEC_SCHEMA, SANDBOX_INSTALL_SCHEMA
 from tools.repo_tool import REPO_SCHEMA
+from adaptive_routing.task_cache import CACHE_SCHEMA
 from tools.retrieval_limits import MIN_RECALL_TOKENS, MAX_RECALL_TOKENS, DEFAULT_RECALL_TOKENS
 
 SUMMARY_PROMPT = {
@@ -12,7 +13,16 @@ SUMMARY_PROMPT = {
 }
 
 
+RESOURCE_STATUS_SCHEMA = {"type": "function", "function": {
+    "name": "resource_status",
+    "description": "Read measured hardware/model/tool/swarm performance and estimated overhead. Recommendations are advisory only, never restrictions. Call when deciding whether to delegate or investigating performance; do not repeatedly poll.",
+    "parameters": {"type": "object", "properties": {
+        "scope": {"type": "string", "enum": ["all", "hardware", "inference", "swarm", "background", "tools"], "default": "all"}
+    }, "additionalProperties": False}}}
+
 TOOLS = [
+    RESOURCE_STATUS_SCHEMA,
+    CACHE_SCHEMA,
     REPO_SCHEMA,
     SANDBOX_EXEC_SCHEMA,
     SANDBOX_INSTALL_SCHEMA,
@@ -26,7 +36,7 @@ TOOLS = [
         "function": {
             "name": "web_call",
             "description": (
-                "Search the public web for current or verifiable facts. Check source quality and dates. "
+                "Search the public web for current or verifiable facts. Check source quality and dates. Batch independent web/memory queries only after access is granted; do not batch dependent or task-control calls. "
                 "Prefer direct web_call if you need results now: CPU explorer research costs more inference time. "
                 "Delegate an explorer only when you have independent useful work to do now and need the findings later in this task."
             ),

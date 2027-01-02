@@ -117,7 +117,7 @@ The scheduler prefers the smallest adequate idle slot; a standard worker should 
 6. `finish_swarm` requires no unresolved/running tasks unless cancellation is requested. It publishes `/workspace/agent-results-<batch_id>/` with worker journals and candidate under `orchestrator/workspace`. The main original workspace is not silently replaced; inspect or explicitly adopt files.
 7. Resume using the returned `resume_from` (batch ID + agent ID), which restores persistent work/checkpoint data, not a native cached session. Finished/aborted slots are reused only after lease/drain rules are satisfied.
 
-Workers have their own convergence and health supervision; the planned main task's stage completion window is not the worker's iteration budget. Main `web_call` still drains/publishes an active swarm before Observer-based summarization. Main `memory_call` no longer drains it: explicit memory retrieval uses the CPU retrieval/reranking pipeline, without changing the GPU lease.
+Workers have their own convergence and health supervision; the planned main task's stage completion window is not the worker's iteration budget. Main `web_call` and `memory_call` use CPU retrieval/evidence packing without draining workers or changing the GPU lease. See [Resource monitor](Resource_Monitor.md) for measured overhead and the advisory tool.
 
 ## CPU explorer workers
 

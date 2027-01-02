@@ -34,6 +34,10 @@ REASONING_GROWTH_TRIGGER = 0.9
 REASONING_GROWTH_MULTIPLIER = 1.5
 REASONING_GROWTH_INCREMENT = 512
 REASONING_SHRINK_TRIGGER = 0.25
+NEAR_LIMIT_REMAINING_CALLS = 3
+NEAR_LIMIT_MULTIPLIER = 1.2
+ROUTINE_RESULT_REASONING_TOKENS = 512
+SHORT_OBSERVATION_CHARS = 1500
 
 # Module policy and limits (preserve defaults unless intentionally tuning).
 TASK_TEXT_CHARS = 2000
@@ -68,12 +72,21 @@ LEVELS = {"routine": 384, "explore": 1024, "implement": 2304,
           "verify": 1024, "finalize": 1536}
 MAX_REASONING_BUDGET = 8192
 COMPLETION_VALIDATION_ATTEMPTS = 3
+MAX_ARGUMENT_REJECTIONS = 5
+DIAGNOSTIC_RESULT_REASONING_TOKENS = 1536
+RECENT_EVIDENCE_IDS = 6
+LATEST_EVIDENCE_ALIAS = "latest_successful"
+
+
+class TaskArgumentError(ValueError):
+    """Correctable control/dispatch arguments, not execution failure."""
+
 CONTROL_NAMES = {"begin_task", "update_task", "complete_task", "task_checkpoint",
                  "marked_current_stage_done", "marked_current_stage_partial", "retry_node", "decompose_node", "stop_task", "resume_task", "cancel_task"}
 # Routing evidence is intentionally separate from health/progress counters.
 # Delegation, routine actions, research and permission prompts are zero-weight.
 
-META = CONTROL_NAMES | {"report_progress", "finish_task", "workers_status",
+META = CONTROL_NAMES | {"resource_status", "inspect_previous_task_cache", "report_progress", "finish_task", "workers_status",
                        "peer_assignment", "ask_worker", "reply_worker", "worker_messages"}
 
 
@@ -112,8 +125,8 @@ TASK_TOOLS = [
                {"stage_id": STR, "summary": STR, "next_action": STR, "evidence_ids": STRINGS},
                ("stage_id", "summary", "next_action")),
     obj_schema("marked_current_stage_done", "Mark the current stage done and automatically checkpoint/advance. "
-               "For DAG tasks this completes only the active node; cite observed tool IDs and satisfied requirements.",
-               {"stage_id": STR, "summary": STR, "evidence_ids": STRINGS, "node_id": STR, "satisfied_requirements": STRINGS}, ("stage_id", "summary")),
+               "Provide evidence_ids (use the single string latest_successful in the array to reference the latest successful current-attempt receipt, or exact IDs; [] only for a no-tool stage). For DAG tasks complete only the active node, with node_id and satisfied_requirements.",
+               {"stage_id": STR, "summary": STR, "evidence_ids": STRINGS, "node_id": STR, "satisfied_requirements": STRINGS}, ("stage_id", "summary", "evidence_ids")),
     obj_schema("marked_current_stage_partial", "Report unfinished work honestly. Sequential execution advances as forced_partial; DAG execution applies importance-based recovery to the active node. No extra ordinary calls are granted.",
                {"stage_id": STR, "summary": STR, "node_id": STR}, ("stage_id", "summary")),
     obj_schema("retry_node", "Choose a normal retry when backend requires node recovery and lists retry as available. Shares the retry reserve; allowance is assigned by the backend.",
@@ -217,6 +230,8 @@ class AgentControl:
         self.usage_rounds = 0
         self.last_prompt_tokens = self.cached_tokens = None
         self.last_progress_round = 0
+        self.last_short_inspection = False
+        self.last_diagnostic_result = False
         self.started = time.monotonic()
         self.flags = set()
         self.active_flags = set()
@@ -313,10 +328,14 @@ class AgentControl:
         self.successful_inspections = 0
         self.active_flags.clear()
         self.consecutive_failures = 0
+        self.last_short_inspection = False
+        self.last_diagnostic_result = False
         self.last_progress_round = self.rounds
         if self.task_status in {"active", "paused"}:
             if self.task_status == "paused":
                 self.task_status, self.completion = "active", None
+            if self.active_stage():
+                self.active_stage()["argument_rejections"] = 0
             self.plan_update_allowed = True
             self.verified = False
         else:
@@ -395,6 +414,11 @@ class AgentControl:
         partial = isinstance(nested, list) and any(isinstance(i, dict) and i.get("error") for i in nested)
         failed = bool(d.get("error")) or (type(code) is int and code != 0) or status in {"failed", "error", "timeout"} or bool(d.get("timed_out")) or partial
         failure = failed and not cancelled and not denied
+        self.last_diagnostic_result = name == "resource_status" and not (failed or cancelled or denied)
+        if name not in META:
+            self.last_short_inspection = (not failed and not cancelled and not denied
+                                          and routing_intent(name, args) == "inspection"
+                                          and len(str(value)) <= SHORT_OBSERVATION_CHARS)
         # Capture the pre-task state once, before the same scoring operation used
         # by the routing gate. A batch may cross the threshold partway through.
         feedback = (self.routing_enabled and not self.worker and not self.task_declared and
@@ -406,7 +430,7 @@ class AgentControl:
         # dispatch gate, approval denials or cancellation. Failed real executions still
         # carry complexity evidence. Meta tools never increase routing score.
         rejected = d.get("error") in ("invalid_arguments", "invalid_control_arguments",
-                                     "task_control_failed", "unknown_tool") if isinstance(d.get("error"), str) else False
+                                     "task_control_failed", "task_argument_error", "unknown_tool") if isinstance(d.get("error"), str) else False
         if self.routing_enabled and name not in META and not cancelled and not denied and not rejected:
             intent = routing_intent(name, args)
             self.routing_recent.append((name, intent))
@@ -414,7 +438,7 @@ class AgentControl:
             self.routing_intent_counts[intent] += 1
             if feedback and intent == "inspection" and not failure:
                 self.successful_inspections += 1
-        if name not in META:
+        if name not in META and d.get("error") != "task_argument_error":
             for key in ("path", "paths", "file", "files"):
                 paths = args.get(key, [])
                 if isinstance(paths, str):
@@ -691,6 +715,8 @@ class AgentControl:
     def _reset_convergence(self):
         """Health is local to a stage/node attempt; lifetime telemetry is not."""
         self.consecutive_failures = 0
+        self.last_short_inspection = False
+        self.last_diagnostic_result = False
         self.last_progress_round = self.rounds
         self.call_counts.clear()
         self.result_counts.clear()
@@ -798,6 +824,20 @@ class AgentControl:
                 budget = min(int(budget * REASONING_GROWTH_MULTIPLIER), max(budget, previous + REASONING_GROWTH_INCREMENT))
             elif measured < REASONING_SHRINK_TRIGGER * previous and phase in {"routine", "explore", "verify"}:
                 budget = max(MIN_REASONING_TOKENS, budget * 3 // 4)
+        # A routine successful observation needs less thought than a fresh
+        # exploration decision. Preserve heavy planning and failure budgets.
+        if phase in {"routine", "explore"} and self.last_short_inspection and not failure:
+            budget = min(budget, ROUTINE_RESULT_REASONING_TOKENS)
+        stage = self.active_stage()
+        if self.last_diagnostic_result and not stage and not self.worker and not failure and not final:
+            budget = min(budget, DIAGNOSTIC_RESULT_REASONING_TOKENS)
+        if stage and phase in {"explore", "implement", "diagnose", "plan", "verify", "recover"} and not final and not self.completion:
+            node = self.active_dag_node()
+            remaining = self.dag_node_available(node, stage) if self.dag is not None and node is not None else stage["budget"] - stage["calls"]
+            if (1 <= remaining <= NEAR_LIMIT_REMAINING_CALLS and self.completion_window() is None
+                    and not self.pending_recovery()
+                    and not (self.active_flags & {"stagnation", "repeated_observation", "repeated_action"})):
+                budget = int(budget * NEAR_LIMIT_MULTIPLIER)
         self.last_budget_phase = phase
         budget = max(MIN_REASONING_TOKENS, min(MAX_REASONING_BUDGET, budget))
         if type(remaining_tokens) is int and remaining_tokens > 0:
@@ -929,11 +969,22 @@ class AgentControl:
                 and bool(receipt.get("tool")) and receipt.get("tool") not in CONTROL_NAMES
                 and receipt.get("exit_code") in (None, 0))
 
+    def resolve_completion_evidence(self, ids):
+        if ids != [LATEST_EVIDENCE_ALIAS]:
+            return ids
+        stage = self.active_stage()
+        if not stage:
+            raise TaskArgumentError("No active stage for evidence alias")
+        own, successful = self._completion_receipts(stage, self.active_dag_node())
+        if not own or own[-1] not in successful:
+            raise ValueError("Latest admitted execution is not successful; cannot resolve evidence alias")
+        return [own[-1]]
+
     def _validate_completion(self, stage, node, ids):
         own, successful = self._completion_receipts(stage, node)
         used = node.result.get("attempt_used", node.result.get("used_tools", 0)) if node else stage["calls"]
         if not set(ids) <= set(successful):
-            raise ValueError("Cite successful current-attempt tool evidence; eligible IDs: " + canonical(successful))
+            raise TaskArgumentError("Cite successful current-attempt tool evidence; eligible IDs: " + canonical(successful))
         if node and node.retries and not used:
             raise ValueError("A retry needs current-attempt execution evidence; report partial or perform recovery work")
         if used and (len(own) != used or (node and len(node.result.get("call_ids", [])) != node.result.get("used_tools", 0))):
@@ -941,7 +992,7 @@ class AgentControl:
         if used and (not own or own[-1] not in successful):
             raise ValueError("Latest admitted execution has no successful receipt; report partial or repair before marking done")
         if used and not ids:
-            raise ValueError("Cite successful current-attempt tool evidence; eligible IDs: " + canonical(successful))
+            raise TaskArgumentError("Cite successful current-attempt tool evidence; eligible IDs: " + canonical(successful))
         # Tool receipts attest execution, not semantic correctness of arbitrary
         # model claims. No-tool stages have no execution evidence to verify.
         return {"status": "receipts_verified" if ids else "no_execution_evidence",
@@ -1152,9 +1203,9 @@ class AgentControl:
             fn = call.get("function") or {}
             args = json.loads(fn.get("arguments") or "{}")
             if fn.get("name") not in available_names or not isinstance(args, dict):
-                raise ValueError("Tool is unavailable or arguments are invalid")
+                raise TaskArgumentError("Tool is unavailable or arguments are invalid")
             if args.get("stage_id") != stage["id"] or not isinstance(args.get("summary"), str) or not args["summary"].strip() or len(args["summary"]) > MAX_STAGE_SUMMARY_CHARS:
-                raise ValueError("Every call requires current stage_id and nonempty summary")
+                raise TaskArgumentError(f"Every call requires stage_id={stage['id']!r} and nonempty summary; correct metadata and resend the batch")
             reads += int(inspection_call(fn["name"], args))
         prior_reads = node.result.get("attempt_reads", 0) if retry else stage["reads"]
         if stage["phase"] != "explore" and prior_reads + reads > MAX_ANCILLARY_READS:
@@ -1179,6 +1230,7 @@ class AgentControl:
         else:
             self._sync_dag_usage()
         stage["call_ids"].extend(ids)
+        stage["argument_rejections"] = 0
         if node is not None:
             pool = "retry" if retry else ("decomposition" if node.stage == DECOMPOSITION_STAGE else "ordinary")
             self._dag_event("node_tools", "charged", node,
@@ -1222,9 +1274,14 @@ class AgentControl:
         usable = self.dag_node_available(node, stage) if node else None
         warning = usable if retry else remaining
         threshold = min(5, (node.tool_budget if retry else stage["budget"]) - 1)
+        own, successful = self._completion_receipts(stage, node)
+        evidence_notice = (f" Recent successful admitted receipts: {canonical(successful[-RECENT_EVIDENCE_IDS:])}. "
+                           f"Latest admitted receipt successful: {bool(own and own[-1] in successful)}. "
+                           'Use evidence_ids=["latest_successful"] or exact IDs; never invent a receipt.')
         signature = (stage["id"], node.id if node else None, usable,
                      warning if warning <= threshold else None, stage["rejections"],
-                     self.dag.retry_remaining() if node else None)
+                     self.dag.retry_remaining() if node else None, len(own), tuple(successful[-RECENT_EVIDENCE_IDS:]),
+                     stage.get("argument_rejections", 0))
         if signature == self.stage_notice_signature:
             return None
         self.stage_notice_signature = signature
@@ -1244,12 +1301,12 @@ class AgentControl:
                     f"Shared retry reserve: {self.dag.retry_remaining()}/{self.dag.retry_budget} remaining; "
                     f"aggregate: {self.dag.remaining()}/{self.dag.global_tool_budget} remaining. "
                     "Execute only this node. Call marked_current_stage_done with node_id, evidence_ids and satisfied_requirements to complete it. "
-                    "At zero remaining calls submit completion evidence or mark partial; ordinary calls are disabled.")
+                    "At zero remaining calls submit completion evidence or mark partial; ordinary calls are disabled." + evidence_notice)
         return ("Backend execution stage: " + canonical(self.public_stage(stage)) +
                 f". {remaining} ordinary calls remain. Every ordinary call requires this stage's ID and a summary. "
                 "At the exact cap, report completion or partial in the bounded validation window. "
                 "Five rejected/non-progressing execution rounds can force advancement. "
-                "Later stages may perform at most 3 ancillary inspection calls each; no backwards transitions.")
+                "Later stages may perform at most 3 ancillary inspection calls each; no backwards transitions." + evidence_notice)
 
     def milestone(self, summary, next_action="", ids=(), *, automatic=False, persist=True):
         stage = self.active_stage()
@@ -1322,6 +1379,9 @@ class AgentControl:
                         self._dag_event("node_forced_advance", "blocked", node,
                                         f"Node {node.id} blocked when stage {stage['id']} advanced")
         stage.update(status=status, note=summary)
+        if not self.worker and self.context_id:
+            from adaptive_routing.task_cache import task_cache, safely
+            safely(task_cache.record_stage, self.context_id, self.logical_task_id, stage["id"], stage["phase"], status, summary, ids)
         evidence = list(dict.fromkeys([*ids, *(i for i in stage["call_ids"] if i in self.outcomes)]))
         if self.dag is not None:
             self._sync_dag_stages()
@@ -1338,7 +1398,7 @@ class AgentControl:
             self._sync_dag_stages()
         if self.stage_index == len(self.stages):
             all_done = all(s["status"] == "done" for s in self.stages)
-            self.close_task("checking" if all_done and self.acceptance else "completed" if all_done else "partial",
+            self.close_task("checking" if self.acceptance else "completed" if all_done else "partial",
                             "Final stage reached")
         else:
             self.stages[self.stage_index]["status"] = "active"
@@ -1360,7 +1420,7 @@ class AgentControl:
                              source=source or ("model" if status == "done" else "backend"))
         return self.task_state()
 
-    def reject_stage_attempt(self, reason="Non-progressing or rejected action"):
+    def reject_stage_attempt(self, reason="Non-progressing or rejected action", *, argument_error=False):
         stage = self.active_stage()
         if stage:
             window = self.completion_window()
@@ -1368,6 +1428,9 @@ class AgentControl:
                 window["completion_rejections"] = window.get("completion_rejections", 0) + 1
                 count = window["completion_rejections"]
                 label = f"completion validation {count}/{COMPLETION_VALIDATION_ATTEMPTS}"
+            elif argument_error:
+                stage["argument_rejections"] = stage.get("argument_rejections", 0) + 1
+                label = f"argument correction {stage['argument_rejections']}/{MAX_ARGUMENT_REJECTIONS}"
             else:
                 stage["rejections"] += 1
                 label = f"{stage['rejections']}/5 rejected rounds"
@@ -1379,6 +1442,7 @@ class AgentControl:
         stage = self.active_stage()
         self.dag.finish(node.id, "partial", {**node.result, "summary": summary})
         stage["rejections"] = 0
+        stage["argument_rejections"] = 0
         outcome = self.dag.recover_partial(node.id)
         self._dag_event("node_recovery", outcome["decision"], node,
                         f"Node {node.id} partial recovery: {outcome['decision']}; "
@@ -1400,6 +1464,9 @@ class AgentControl:
         stage = self.active_stage()
         if not stage:
             return None
+        if stage.get("argument_rejections", 0) >= MAX_ARGUMENT_REJECTIONS:
+            self.close_task("paused", "Repeated argument errors; correct the tool metadata and resume this stage")
+            return self.task_state()
         pending = self.pending_recovery()
         if pending:
             if stage["rejections"] >= MAX_RECOVERY_REJECTIONS or not self.dag.recovery_options(pending.id):
@@ -1457,6 +1524,14 @@ class AgentControl:
         self.phase = "finalize"
         self.checkpoint()
         self.emit_task_event("task_status", status, reason)
+        if not self.worker and self.context_id:
+            from adaptive_routing.task_cache import task_cache, safely
+            safely(task_cache.finish, self.context_id, self.logical_task_id, status, reason)
+        # Measure the actual logical task latency independently of individual tools.
+        if not self.worker:
+            from resources.resource_monitor import resource_monitor
+            resource_monitor.report("task.elapsed_s", time.monotonic()-self.started,
+                                    outcome="ok" if status == "completed" else status)
 
     def control(self, name, args, *, cancellation_approved=False):
         if not self.routing_enabled or self.worker or not isinstance(args, dict) or name not in CONTROL_NAMES:
@@ -1464,9 +1539,15 @@ class AgentControl:
         schemas = {t["function"]["name"]: t["function"]["parameters"] for t in TASK_TOOLS}
         schema = schemas[name]
         missing = set(schema["required"]) - set(args)
+        # Legacy no-tool completions have no receipt to cite. Used attempts
+        # still require explicit evidence (or the explicit alias).
+        if name == "marked_current_stage_done" and missing == {"evidence_ids"} and self.active_stage():
+            own, _ = self._completion_receipts(self.active_stage(), self.active_dag_node())
+            if not own:
+                missing.clear()
         unknown = set(args) - set(schema["properties"])
         if missing or unknown:
-            raise ValueError(f"{name}: missing arguments {sorted(missing)}; unknown arguments {sorted(unknown)}; "
+            raise TaskArgumentError(f"{name}: missing arguments {sorted(missing)}; unknown arguments {sorted(unknown)}; "
                              f"allowed arguments {sorted(schema['properties'])}")
         if name == "begin_task":
             if self.simple_agent_probe() and not self.initialization_required() and not self.routing_advised:
@@ -1574,6 +1655,7 @@ class AgentControl:
             else:
                 self.phase = self.stages[self.stage_index]["phase"]
                 self.current_step = self.stages[self.stage_index]["id"]
+                self.active_stage()["argument_rejections"] = 0
                 if self.pending_recovery():
                     self.active_stage()["rejections"] = 0
                 self.enforce_stage_limit()
@@ -1635,7 +1717,7 @@ class AgentControl:
         elif name == "marked_current_stage_partial":
             stage = self.active_stage()
             if args["stage_id"] != stage["id"]:
-                raise ValueError("Stage ID does not match current stage")
+                raise TaskArgumentError("Stage ID does not match current stage; use " + stage["id"])
             summary = bounded_text(args["summary"])
             if not summary:
                 raise ValueError("Provide the unfinished work summary")
@@ -1648,20 +1730,23 @@ class AgentControl:
         elif name in {"task_checkpoint", "marked_current_stage_done"}:
             stage = self.active_stage()
             if args["stage_id"] != stage["id"]:
-                raise ValueError("Stage ID does not match current stage")
+                raise TaskArgumentError("Stage ID does not match current stage; use " + stage["id"])
             summary = bounded_text(args["summary"])
             ids = bounded_list(args.get("evidence_ids", []))
-            if not summary or any(i not in self.outcomes for i in ids):
-                raise ValueError("A summary and valid evidence IDs are required")
+            if not summary:
+                raise TaskArgumentError("A nonempty summary is required")
+            if name == "task_checkpoint" and any(i not in self.outcomes for i in ids):
+                raise TaskArgumentError("Checkpoint evidence must cite known tool receipts")
             if name == "marked_current_stage_done":
                 node = self.active_dag_node()
                 if self.dag is not None and (node is None or args.get("node_id") != node.id):
-                    raise ValueError("Completion requires the active DAG node_id")
+                    raise TaskArgumentError("Completion requires active DAG node_id: " + (node.id if node else "none"))
+                ids = self.resolve_completion_evidence(ids)
                 verification = self._validate_completion(stage, node, ids)
                 if self.dag is not None:
                     requirements = bounded_list(args.get("satisfied_requirements", []))
                     if not set(node.requirements) <= set(requirements):
-                        raise ValueError("Node requirements not acknowledged")
+                        raise TaskArgumentError("Acknowledge satisfied requirements: " + canonical(node.requirements))
                     if node.requirements and not ids:
                         raise ValueError("Node requirements need tool evidence")
                     self.dag.finish(node.id, "completed", {**node.result, "summary": summary,
@@ -1670,6 +1755,7 @@ class AgentControl:
                     self._dag_event("node_finished", "completed", node,
                                     f"Node {node.id} finished with status completed; {summary}")
                     stage["rejections"] = 0
+                    stage["argument_rejections"] = 0
                     self.checkpoint()
                     return self.schedule_dag() or self.task_state()
                 stage["completion_verification"] = verification
@@ -1701,7 +1787,9 @@ class AgentControl:
         self.verified = bool(checks) and all(c.get("status") == "passed" for c in checks)
         if self.verified:
             self.active_flags.discard("acceptance_failed")
-            self.close_task("completed", "Final stage and acceptance checks passed")
+            all_done = all(s["status"] == "done" for s in self.stages)
+            self.close_task("completed" if all_done else "partial",
+                            "Final stage and acceptance checks passed" if all_done else "Acceptance checks passed; earlier partial stages preserved")
             self.completion["acceptance_checks_passed"] = True
         else:
             self.flag("acceptance_failed")

@@ -1,4 +1,8 @@
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from resources.resource_monitor import resource_monitor
 from typing import Any
 
 from colorama import Fore
@@ -9,6 +13,10 @@ from .tool_registry import get_tool
 # Maximum number of tool calls the model may request
 # in a single generation phase.
 MAX_TOOL_CALLS_PER_ITERATION = 8
+MAX_PARALLEL_READS = 4
+# repo_inspect invokes the same sandbox session lock; serialize until executor
+# supports isolated read snapshots. Network reads and recall are independent.
+PARALLEL_READ_TOOLS = frozenset({"web_call", "memory_call"})
 
 
 def parse_arguments(
@@ -197,10 +205,20 @@ def execute_tool_call(
     # Execute.
     # --------------------------------------------------------
 
-    content = execute_tool(
-        name,
-        arguments,
-    )
+    started = time.monotonic()
+    identity = resource_monitor.identity()
+    content = execute_tool(name, arguments)
+    try:
+        data = json.loads(content)
+    except (ValueError, TypeError):
+        data = {}
+    outcome = "ok"
+    if isinstance(data, dict):
+        if data.get("cancelled") or data.get("status") == "cancelled":
+            outcome = "cancelled"
+        elif data.get("error") or data.get("exit_code", 0) not in (None, 0):
+            outcome = "failed"
+    resource_monitor.report("tool." + name + "_s", time.monotonic()-started, identity=identity, outcome=outcome)
 
     return {
         "tool_call_id": call_id,
@@ -209,23 +227,52 @@ def execute_tool_call(
     }
 
 
+
+def parallel_read_batch(batch):
+    """Measure real executor overlap, never assume dispatch implies overlap."""
+    identity = resource_monitor.identity()
+    started = time.monotonic()
+    outcomes = []
+    def run(call):
+        begin = time.monotonic()
+        try:
+            return execute_tool_call(call)
+        finally:
+            outcomes.append((begin, time.monotonic()))
+
+    status = "ok"
+    try:
+        with ThreadPoolExecutor(max_workers=min(MAX_PARALLEL_READS, len(batch))) as pool:
+            futures = [pool.submit(copy_context().run, run, item) for item in batch]
+            return [future.result() for future in futures]
+    except BaseException:
+        status = "failed"
+        raise
+    finally:
+        wall = time.monotonic()-started
+        cumulative = sum(end-begin for begin, end in outcomes)
+        points = sorted((t, delta) for begin, end in outcomes for t, delta in ((begin, 1), (end, -1)))
+        active = peak = 0
+        overlap = 0.0
+        last = started
+        for at, delta in points:
+            if active >= 2:
+                overlap += at-last
+            active += delta
+            peak = max(peak, active)
+            last = at
+        group = f"calls={len(batch)}"
+        for name, value in (("wall_s", wall), ("cumulative_s", cumulative),
+                            ("overlap_s", overlap), ("peak", peak),
+                            ("overlap_fraction", overlap/wall if wall else 0)):
+            resource_monitor.report("tool.parallel_reads."+name, value, identity=identity, outcome=status, group=group)
+        print(f"[PARALLEL READS] calls={len(batch)} peak={peak} wall={wall:.3f}s "
+              f"cumulative={cumulative:.3f}s overlap={overlap:.3f}s", flush=True)
+
 def execute_tool_calls(
     tool_calls: list[dict],
 ) -> list[dict]:
-    """
-    Execute all tool calls requested by one model generation.
-
-    Tool calls are intentionally executed sequentially for now.
-
-    That gives us:
-        - predictable ResourceManager behavior
-        - easier debugging
-        - deterministic ordering
-        - no accidental concurrent GPU ownership
-
-    We can introduce selective parallelism later.
-    """
-
+    """Preserve order and barriers; parallelize only adjacent independent reads."""
     if not tool_calls:
         return []
 
@@ -243,11 +290,22 @@ def execute_tool_calls(
 
     results = []
 
-    for tool_call in tool_calls:
-        results.append(
-            execute_tool_call(tool_call)
-        )
-
+    index = 0
+    while index < len(tool_calls):
+        call = tool_calls[index]
+        if (call.get("function") or {}).get("name") not in PARALLEL_READ_TOOLS:
+            results.append(execute_tool_call(call))
+            index += 1
+            continue
+        end = index + 1
+        while end < len(tool_calls) and (tool_calls[end].get("function") or {}).get("name") in PARALLEL_READ_TOOLS:
+            end += 1
+        batch = tool_calls[index:end]
+        if len(batch) == 1:
+            results.append(execute_tool_call(call))
+        else:
+            results.extend(parallel_read_batch(batch))
+        index = end
     return results
 
 

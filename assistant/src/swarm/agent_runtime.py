@@ -1,6 +1,8 @@
 """Worker tool loop, structured reports, progress, and cancellation for shared slots."""
 from __future__ import annotations
 
+from adaptive_routing.task_cache import CACHE_SCHEMA, task_cache, scope as cache_scope, safely as cache_safely
+from resources.resource_monitor import resource_monitor, observation_identity
 from adaptive_routing.agent_control import AgentControl, EFFORTS
 
 import json
@@ -229,7 +231,7 @@ def worker_initial_prompt(task, parent_messages=None, *, continuation=None):
     """Same prompt construction for admission estimation and real worker startup."""
     from sandbox.tools import SANDBOX_EXEC_SCHEMA
     from sandbox.package_requests import REQUEST_PACKAGE_SCHEMA
-    tools = [SANDBOX_EXEC_SCHEMA, REQUEST_PACKAGE_SCHEMA, PROGRESS_SCHEMA, FINISH_SCHEMA, *PEER_TOOLS]
+    tools = [SANDBOX_EXEC_SCHEMA, REQUEST_PACKAGE_SCHEMA, PROGRESS_SCHEMA, FINISH_SCHEMA, CACHE_SCHEMA, *PEER_TOOLS]
     messages = [{"role": "system", "content": model_prompts.WORKER_POLICY}]
     if parent_messages is not None:
         messages.extend(parent_messages)
@@ -258,8 +260,18 @@ class WorkerRuntime:
 
     def _run_worker(self, ctx, cancel, workspaces, name, task, session, journal, client, progress,
                     runtime_options=None):
+        token = observation_identity.set(resource_monitor.identity(self.config.shared_model.alias, getattr(client, "router", None)))
+        try:
+            return self._run_worker_inner(ctx, cancel, workspaces, name, task, session, journal, client, progress, runtime_options)
+        finally:
+            observation_identity.reset(token)
+
+    def _run_worker_inner(self, ctx, cancel, workspaces, name, task, session, journal, client, progress,
+                    runtime_options=None):
         runtime_options = runtime_options or {}
         worker_type = normalize_worker_type(runtime_options.get("worker_type"))
+        if hasattr(client, "monitor_role"):
+            client.monitor_role = worker_type
         required = context_size_for(worker_type)
         physical_capacity = getattr(client.spec, "context_size", None)
         if type(physical_capacity) is int and physical_capacity < required:
@@ -428,6 +440,24 @@ class WorkerRuntime:
                         self._apply_report(result, report)
                         record_tool(call, {"accepted": True, "verification": "pending"})
                         break
+                    if function.get("name") == "inspect_previous_task_cache":
+                        try:
+                            args = json.loads(function.get("arguments", "{}"))
+                            if not isinstance(args, dict) or set(args) - {"query", "sections", "max_tokens"}:
+                                raise ValueError("Invalid cache query arguments")
+                            chat, task_id = cache_scope(ctx)
+                            parent = workspaces.parent
+                            manager = workspaces.manager
+                            with manager._session_lock(session):
+                                manager.workspaces.validate(session.id, session.workspace)
+                                value = cache_safely(task_cache.inspect, chat, task_id, session.id, session.workspace,
+                                    include_current=True, parent_workspace=parent.id, **args)
+                            value = value or {"error": "task_cache_unavailable"}
+                            actions += 1
+                        except (ValueError, TypeError, AttributeError, OSError) as exc:
+                            value = {"error": "task_cache_unavailable", "message": str(exc)[:MAX_WORKER_ERROR_CHARS]}
+                        record_tool(call, value)
+                        continue
                     if function.get("name") in ("ask_worker", "reply_worker", "peer_assignment"):
                         if cancel.is_set():
                             blocked("cancelled", "Request cancelled.", "cancelled")
@@ -512,8 +542,12 @@ class WorkerRuntime:
                 "acceptance_checks_run": sum(r["status"] != "skipped" for r in result["acceptance"])}
             checkpoint(journal / "acceptance.json", result["acceptance"])
             result["duration_seconds"] = round(time.monotonic() - started, 2)
+            resource_monitor.report("worker.assignment_s", result["duration_seconds"],
+                identity=resource_monitor.identity(self.config.shared_model.alias, getattr(client, "router", None)),
+                outcome="ok" if result["status"] == "completed" else result["status"], group=worker_type)
             try:
-                workspaces.collect(name, session, result, messages)
+                with resource_monitor.measure("worker.snapshot_s", identity=resource_monitor.identity(self.config.shared_model.alias, getattr(client, "router", None)), group=worker_type):
+                    workspaces.collect(name, session, result, messages)
             except Exception as exc:
                 result["artifact_error"] = str(exc)
                 if result["status"] == "completed":

@@ -1,6 +1,13 @@
 """CPU-only resident model service; intentionally independent of GPU/router locks."""
+import os
 import threading
 import time
+from resources.resource_monitor import resource_monitor
+
+
+def reranker_identity():
+    return resource_monitor.identity("Ettin-32M", cpu=True,
+        configuration={k: v for k, v in os.environ.items() if k.startswith("ASSISTANT_RERANK_")})
 
 
 class BackgroundModelManager:
@@ -19,7 +26,8 @@ class BackgroundModelManager:
                 factory = EttinReranker
             else:
                 factory = self._factory
-            self._reranker = factory(device="cpu")
+            with resource_monitor.measure("cpu.reranker.load_s", identity=reranker_identity()):
+                self._reranker = factory(device="cpu")
         return self._reranker
 
     def rerank(self, query, documents, top_n=None, *, cancel=None):
@@ -32,7 +40,8 @@ class BackgroundModelManager:
             model = self._load()
             if cancel and cancel.is_set():
                 return []
-            result = model.rerank(query, documents, top_n=top_n, cancel=cancel)
+            with resource_monitor.measure("cpu.reranker.rerank_s", identity=reranker_identity(), group=f"candidates={len(documents)}"):
+                result = model.rerank(query, documents, top_n=top_n, cancel=cancel)
             print(f"[CPU MEMORY] reranked {len(documents)} candidates in {time.monotonic()-start:.3f}s")
             return [] if cancel and cancel.is_set() else result
 

@@ -45,8 +45,11 @@ def key(*parts):
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:32]
 
 
-def text(value, size=DEFAULT_TEXT_CHARS):
+def text(value, size=DEFAULT_TEXT_CHARS, *, field=None):
     if not isinstance(value, str) or not value.strip() or len(value) > size:
+        if field:
+            actual = f"{len(value)} characters" if isinstance(value, str) else type(value).__name__
+            raise ValueError(f"{field}: expected nonempty text of at most {size} characters; got {actual}")
         raise ValueError("Expected nonempty bounded text")
     return value.strip()
 
@@ -77,15 +80,15 @@ def validate_batch(batch, turns):
     for entity in entities:
         if not isinstance(entity, dict) or set(entity) - {"id", "name", "type", "aliases"}:
             raise ValueError("Invalid entity fields")
-        ident = text(entity.get("id"), 64)
-        text(entity.get("name"))
+        ident = text(entity.get("id"), 64, field="entity.id")
+        text(entity.get("name"), field="entity.name")
         if ident in ids or entity.get("type") not in TYPES:
             raise ValueError("Duplicate entity ID or unsupported type")
         aliases = entity.get("aliases", [])
         if not isinstance(aliases, list) or len(aliases) > MAX_ENTITY_ALIASES:
             raise ValueError("Expected at most five aliases")
         for alias in aliases:
-            text(alias, 150)
+            text(alias, 150, field="entity.alias")
             if len(normalize(alias)) < MIN_ALIAS_CHARS:
                 raise ValueError("Alias too short")
         ids.add(ident)
@@ -95,8 +98,8 @@ def validate_batch(batch, turns):
         if not isinstance(a, dict) or set(a) - {"subject", "predicate", "target", "value", "kind",
                 "turn", "role", "quote", "replace", "confidence"}:
             raise ValueError("Invalid assertion fields")
-        subject = text(a.get("subject"), 64)
-        predicate = text(a.get("predicate"), 100)
+        subject = text(a.get("subject"), 64, field="assertion.subject")
+        predicate = text(a.get("predicate"), 100, field="assertion.predicate")
         if subject not in ids or not re.fullmatch(r"[a-z][a-z0-9_]*", predicate):
             raise ValueError("Unknown subject or invalid predicate (snake_case required)")
         used.add(subject)
@@ -104,7 +107,7 @@ def validate_batch(batch, turns):
         if kind not in {"property", "relationship", "procedure"}:
             raise ValueError("Invalid assertion kind")
         if kind == "relationship":
-            target = text(a.get("target"), 64)
+            target = text(a.get("target"), 64, field="assertion.target")
             if target not in ids or "value" in a or a.get("replace"):
                 raise ValueError("Relationship needs known target; cannot overwrite relationships")
             used.add(target)
@@ -113,10 +116,10 @@ def validate_batch(batch, turns):
             if "target" in a or not isinstance(value, (str, int, float, bool)) or value is None:
                 raise ValueError("Property/procedure needs scalar value")
             if isinstance(value, str):
-                text(value, 2000 if kind == "procedure" else 500)
+                text(value, 2000 if kind == "procedure" else 500, field="assertion.value")
             json.dumps(value, allow_nan=False)
         turn, role = a.get("turn"), a.get("role")
-        quote = text(a.get("quote"), 500)
+        quote = text(a.get("quote"), 500, field="assertion.source_quote")
         if type(turn) is not int or role not in {"user", "assistant"} or not any(
                 quote in source for source in available.get((turn, role), [])):
             raise ValueError("Source quote does not occur in the cited turn/role")

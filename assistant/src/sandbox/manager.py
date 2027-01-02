@@ -17,6 +17,7 @@ from .git_baseline import init_command
 from .result import ExecutionResult
 from .session import SandboxSession, SessionState
 from .workspace import WorkspaceManager, remove_tree
+from resources.resource_monitor import resource_monitor
 
 # Module policy and limits (preserve defaults unless intentionally tuning).
 LOCK_POLL_SECONDS = 0.05
@@ -122,6 +123,13 @@ class SandboxManager:
             session = self._sessions[session_id]
             return None if session.state == SessionState.DESTROYED else session
 
+    def existing_for_context(self, context_id: str):
+        """Lookup only; a task cache read must not create a sandbox."""
+        key = self._context_key(context_id)
+        with self._lock:
+            sid = self._contexts.get(key)
+            return self.get_session(sid) if sid else None
+
     def get_or_create_for_context(self, context_id: str,
                                   cancel_event: threading.Event | None = None) -> SandboxSession:
         key = self._context_key(context_id)
@@ -157,6 +165,8 @@ class SandboxManager:
             raise ValueError("command must be a nonempty string without NUL")
         if len(command.encode()) > self.config.max_command_bytes:
             raise ValueError("Command is too long")
+        identity = resource_monitor.identity()
+        started = time.monotonic()
         seconds = self.config.timeout(timeout)
         lock = self._session_lock(session)
         event = cancel_event if cancel_event is not None else threading.Event()
@@ -172,6 +182,7 @@ class SandboxManager:
             with self._lock:
                 self._active_cancel[session.id] = event
             session.state = SessionState.RUNNING
+            resource_monitor.report("tool.sandbox.wait_s", time.monotonic()-started, identity=identity)
             try:
                 self._save(session)
                 result = self.executor.exec(session, command, seconds, event)
@@ -183,6 +194,10 @@ class SandboxManager:
                 session.state = SessionState.BROKEN if result.error == "cleanup_failed" else SessionState.READY
                 self._save(session)
                 self._audit(session, command, result, caller)
+                resource_monitor.report("tool.sandbox.execution_s", result.duration_ms / 1000,
+                    identity=identity, outcome="cancelled" if result.cancelled else
+                    "failed" if result.error or result.timed_out or result.exit_code != 0 else "ok",
+                    group="assistant" if caller == "assistant" else "worker_or_backend")
                 return result
             finally:
                 with self._lock:

@@ -2,6 +2,7 @@ import ipaddress
 import secrets
 import socket
 import time
+import threading
 
 from urllib import robotparser
 from urllib.parse import urljoin, urlparse
@@ -42,6 +43,7 @@ DOMAIN_RATE_SECONDS = 5.0
 ROBOTS_CACHE_TTL = 3600
 ROBOTS_MAX_BYTES = 200_000
 CACHE_MAX_ENTRIES = 1024
+ROBOTS_LOCK_STRIPES = 32
 
 # Hosts we refuse to fetch (prevents forwarding internal URLs through
 # third-party reader proxies).
@@ -266,6 +268,9 @@ def _fetch_page(
 
 _last_domain_fetch: dict[str, float] = {}
 _robots_cache: dict[str, tuple[float, list[str] | None]] = {}
+_rate_lock = threading.Lock()
+_robots_locks = [threading.Lock() for _ in range(ROBOTS_LOCK_STRIPES)]
+_robots_cache_lock = threading.Lock()
 
 
 def _domain_rate_limited(url: str) -> bool:
@@ -273,15 +278,16 @@ def _domain_rate_limited(url: str) -> bool:
     ago; records the timestamp when allowed. PAGE fetches only —
     robots.txt is paced by its own per-origin cache, not this
     limiter."""
-    if len(_last_domain_fetch) >= CACHE_MAX_ENTRIES:
-        _last_domain_fetch.clear()  # crude eviction; single-user box
-    host = urlparse(url).hostname or ""
-    now = time.monotonic()
-    last = _last_domain_fetch.get(host)
-    if last is not None and now - last < DOMAIN_RATE_SECONDS:
-        return True
-    _last_domain_fetch[host] = now
-    return False
+    with _rate_lock:
+        if len(_last_domain_fetch) >= CACHE_MAX_ENTRIES:
+            _last_domain_fetch.clear()  # crude eviction; single-user box
+        host = urlparse(url).hostname or ""
+        now = time.monotonic()
+        last = _last_domain_fetch.get(host)
+        if last is not None and now - last < DOMAIN_RATE_SECONDS:
+            return True
+        _last_domain_fetch[host] = now
+        return False
 
 
 def _robots_allowed(url: str) -> bool:
@@ -293,8 +299,14 @@ def _robots_allowed(url: str) -> bool:
     a cached permission."""
     p = urlparse(url)
     robots_url = f"{p.scheme}://{p.netloc}/robots.txt"
+    with _robots_locks[hash(robots_url) % ROBOTS_LOCK_STRIPES]:
+        return _robots_allowed_locked(robots_url, url)
+
+
+def _robots_allowed_locked(robots_url, url):
     now = time.monotonic()
-    entry = _robots_cache.get(robots_url)
+    with _robots_cache_lock:
+        entry = _robots_cache.get(robots_url)
     if entry is None or now - entry[0] > ROBOTS_CACHE_TTL:
         try:
             data, _ = _fetch_page(robots_url, max_bytes=ROBOTS_MAX_BYTES)
@@ -305,9 +317,10 @@ def _robots_allowed(url: str) -> bool:
             # no cache — never becomes a sticky permission.
             return True
         entry = (now, lines)
-        if len(_robots_cache) >= CACHE_MAX_ENTRIES:
-            _robots_cache.clear()
-        _robots_cache[robots_url] = entry
+        with _robots_cache_lock:
+            if len(_robots_cache) >= CACHE_MAX_ENTRIES:
+                _robots_cache.clear()
+            _robots_cache[robots_url] = entry
     if entry[1] is None:
         return True
     rp = robotparser.RobotFileParser()

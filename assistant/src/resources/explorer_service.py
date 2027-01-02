@@ -15,6 +15,7 @@ from types import SimpleNamespace
 
 
 from swarm.agent_config import EXPLORER_SLOT_COUNT
+from resources.resource_monitor import resource_monitor, timed
 
 HTTP_PROBE_SECONDS = 3
 POLL_SECONDS = 0.25
@@ -84,6 +85,7 @@ class ExplorerService:
             raise RuntimeError("Explorer server does not advertise configured LFM3 alias")
         return rows
 
+    @timed("cpu.explorer.ensure_s", identity=lambda self, config, cancel: resource_monitor.identity(config.model_alias, cpu=True, configuration=str(config)))
     def ensure(self, config, cancel):
         import requests
         with self.lock:
@@ -173,10 +175,18 @@ class ExplorerService:
                     raise ExplorerContextLimit(f"Explorer prompt exceeds {config.context_size // 1024}K context with output reserve")
                 if cancel.is_set():
                     raise InterruptedError("Explorer cancelled")
-                response = session.post(self._url(config, "/v1/chat/completions"), json=payload,
-                                        timeout=(HTTP_PROBE_SECONDS, config.request_timeout), allow_redirects=False)
-                response.raise_for_status()
-                body = response.json()
+                span = resource_monitor.begin_inference(resource_monitor.identity(config.model_alias, cpu=True, configuration=str(config)), "explorer", device="cpu")
+                outcome = "failed"
+                try:
+                    response = session.post(self._url(config, "/v1/chat/completions"), json=payload,
+                                            timeout=(HTTP_PROBE_SECONDS, config.request_timeout), allow_redirects=False)
+                    response.raise_for_status()
+                    body = response.json()
+                    # Non-streaming response: usage/native timings only, no TTFT.
+                    span.observe({k: v for k, v in body.items() if k != "choices"})
+                    outcome = "ok"
+                finally:
+                    span.end("cancelled" if cancel.is_set() else outcome)
                 choice = body["choices"][0]
                 usage = body.get("usage") or {}
                 details = usage.get("completion_tokens_details") or {}

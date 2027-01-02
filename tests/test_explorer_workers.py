@@ -509,9 +509,10 @@ class ExplorerTests(unittest.TestCase):
 
     def test_memory_does_not_trigger_gpu_drain(self):
         source = (Path(__file__).resolve().parents[1] / "assistant/src/assistant.py").read_text()
-        fragment = source.split("drain_evidence = None", 1)[1].split("results = await", 1)[0]
-        self.assertIn('== "web_call"', fragment)
-        self.assertNotIn('"memory_call"', fragment)
+        fragment = source.split("            #Handle very large chunks of web results", 1)[0]
+        self.assertNotIn("drain_evidence = None", fragment)
+        self.assertIn("return pack_web_batch(results, background_models", source)
+        self.assertNotIn("Observer compresses the evidence", source)
 
 
 if __name__ == "__main__":

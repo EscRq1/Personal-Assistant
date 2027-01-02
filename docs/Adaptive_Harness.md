@@ -526,3 +526,24 @@ The rolling score and inspection streak are deliberately bounded. Worker
 timeouts, engine limits and user cancellation remain available.
 
 Compare matched tasks before and after: elapsed time, completion quality and test outcomes; number of rounds and tool calls; measured or estimated generated tokens; cached tokens when the server exposes them; convergence stops and failed/partial rates. Reproduce on each enabled engine and model with actual streaming usage. Avoid optimizing only decode tokens/s: repeated prefills, unnecessary tool work and model-load switches can dominate end-to-end latency.
+
+## Cost observations and near-limit inference
+
+See [Resource monitor and execution overhead](Resource_Monitor.md). Adaptive reasoning uses a bounded near-limit modifier, not a change to execution quotas or convergence policies. Prior-task observations are read-only evidence; the planner remains responsible for verifying current files.
+
+### Completion argument recovery
+
+The static done schema requires an evidence array. In an attempt with admitted
+work, cite real receipt IDs or use the explicit single-element array
+\`["latest_successful"]\`: the backend resolves it only when the latest
+admitted current-attempt operation has a successful receipt. It still checks
+all original receipt invariants, node requirements and current stage/node.
+A no-tool stage may use an empty array. Invalid identifiers remain rejected;
+recent eligible IDs are included in the stage notice. Correctable pre-cap
+argument errors have a separate five-round allowance and pause rather than
+force-advance the stage when exhausted. The original three-submission
+completion-validation window remains bounded. Genuine execution convergence,
+dependency enforcement and retry/decomposition budgets remain unchanged.
+When the last stage is reached, configured deterministic acceptance checks
+run even if prior stages were partial; passing them does not erase those
+partial statuses or promote the overall task to completed.

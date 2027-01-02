@@ -16,6 +16,7 @@ import uuid
 from urllib.parse import urlsplit
 
 from resources.reasoning_capabilities import apply_effort_policy
+from resources.resource_monitor import resource_monitor
 from adaptive_routing.agent_control import estimate_prompt_tokens
 from swarm.worker_types import generation_reserve
 
@@ -35,6 +36,7 @@ def stop_shared_clients():
 
 
 class SharedModelClient:
+    monitor_role = "worker"
     def __init__(self, config, spec, log_path, *, router_url, router):
         self.router = router
         self.config, self.spec, self.log_path = config, spec, log_path
@@ -132,6 +134,8 @@ class SharedModelClient:
                 if self._stopped or self.failed:
                     raise InterruptedError("Shared client is closed")
                 self._connection = connection
+            span = resource_monitor.begin_inference(resource_monitor.identity(self.model, self.router), self.monitor_role)
+            outcome = "failed"
             try:
                 connection.connect()
                 with self._lock:
@@ -164,6 +168,7 @@ class SharedModelClient:
                     if data == b"[DONE]":
                         break
                     event = json.loads(data)
+                    span.observe(event)
                     if event.get("error"):
                         raise RuntimeError("Shared inference error: " + str(event["error"]))
                     if self.adaptive_control:
@@ -196,6 +201,7 @@ class SharedModelClient:
                         value = calls[index]
                         value["id"] = value["id"] or "call_" + uuid.uuid4().hex
                         message["tool_calls"].append(value)
+                outcome = "ok"
                 return message, finish
             except BaseException:
                 # Do not assign fresh work to a slot whose previous stream
@@ -204,6 +210,7 @@ class SharedModelClient:
                 self.failed = True
                 raise
             finally:
+                span.end("cancelled" if cancel.is_set() else outcome)
                 if response is not None:
                     response.close()
                 connection.close()

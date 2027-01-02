@@ -36,7 +36,9 @@ from memory.preparation import prepare_turn, recall_skip_reason
 from memory.working_memory import split_working_turns, render_working_window, MAX_LIVE_TOKENS
 from memory.observer_graph import finalize_graph
 from resources.background_model_manager import background_models
+from resources.resource_monitor import resource_monitor
 from adaptive_routing.agent_control import rebind_task_context, delete_task_context
+from adaptive_routing.task_cache import task_cache, safely as cache_safely
 from sandbox.uploads import (
     AskBodyLimitMiddleware,
     UploadError,
@@ -86,6 +88,7 @@ MAX_LAST_TURNS_FOR_SUMMARY = 6
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    resource_monitor.start(assistant.llm.router)
     try:
         manager = get_sandbox_manager()
         removed = await asyncio.to_thread(manager.reconcile)
@@ -112,7 +115,10 @@ async def lifespan(app: FastAPI):
                 try:
                     await asyncio.to_thread(explorer_service.close)
                 finally:
-                    await asyncio.to_thread(background_models.close)
+                    try:
+                        await asyncio.to_thread(background_models.close)
+                    finally:
+                        await asyncio.to_thread(resource_monitor.close)
 
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(AskBodyLimitMiddleware)
@@ -597,22 +603,33 @@ class Main:
             with self.llm.resources.lock:
                 if ctx.cancel_event.is_set():
                     return
-                self.llm.resources.select_model(ctx.model or self.llm.assistant_model)
-                self.llm.resources.acquire("assistant", cancel=ctx.cancel_event)
+                alias = ctx.model or self.llm.assistant_model
+                started = time.monotonic()
+                outcome = "failed"
+                try:
+                    self.llm.resources.select_model(alias)
+                    self.llm.resources.acquire("assistant", cancel=ctx.cancel_event)
+                    outcome = "cancelled" if ctx.cancel_event.is_set() else "ok"
+                finally:
+                    resource_monitor.report("model.acquire_s", time.monotonic()-started,
+                                            identity=resource_monitor.identity(alias, self.llm.router), outcome=outcome)
 
         def recall():
             reason = recall_skip_reason(ctx)
             if reason is None:
                 started = time.perf_counter()
+                identity = resource_monitor.identity(ctx.model or self.llm.assistant_model, self.llm.router)
                 print("[RAG AUTO] allowed; evaluating gate during model load", flush=True)
                 try:
                     result = self.memory.get_raw_context(
                         user_input, k=20, top_n=8,
                         exclude_chat_id=self.current_chat_id, ctx=ctx)
+                    resource_monitor.report("memory.auto_s", time.perf_counter()-started, identity=identity)
                     print(f"[RAG AUTO] completed route={result.get('route', 'unknown')} "
                           f"elapsed={time.perf_counter()-started:.3f}s", flush=True)
                     return result
                 except Exception:
+                    resource_monitor.report("memory.auto_s", time.perf_counter()-started, identity=identity, outcome="failed")
                     logging.exception("Memory retrieval failed; using personal memory only")
                     reason = "retrieval_failed"
             print(f"[RAG AUTO] skipped reason={reason} extended_rag={ctx.extended_rag} "
@@ -1388,6 +1405,7 @@ def persist_session(chat_id=None):
     def bind_context(previous, saved):
         bind_saved_chat(previous, saved)
         rebind_task_context(previous, saved)
+        cache_safely(task_cache.rebind, previous, saved)
     return chat_finalization.persist_session(assistant, chat_id, get_current_chat_turns,
         serialize_turns, normalize_pin_value, bind_context)
 
@@ -1890,6 +1908,7 @@ async def delete(request: Request):
     try:
         destroyed = await asyncio.to_thread(delete_context, chat_id)
         await asyncio.to_thread(delete_task_context, chat_id)
+        await asyncio.to_thread(cache_safely, task_cache.delete, chat_id)
         if destroyed:
             logging.getLogger(__name__).info("Sandbox session %s deleted with chat %s", destroyed, chat_id)
     except Exception:

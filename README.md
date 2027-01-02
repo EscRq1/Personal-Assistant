@@ -303,3 +303,5 @@ node tests/test_swarm_graph_ui.cjs
 ```
 
 Some historical fork/engine tests target earlier experimental runtime paths; see the module index and focused verification commands in the relevant guides. The CPU suite does not substitute for real model, GPU, Docker and desktop integration tests. Include the actual test results and any skipped live checks when publishing changes.
+
+See [Resource monitor and execution overhead](docs/Resource_Monitor.md) for runtime profiling, cost-aware delegation advice, prior-task observations and CPU web evidence packing.
