@@ -41,6 +41,7 @@ until routing is enabled again.
 | `routing_intent.py` | Non-executing command-intent classification and base weights |
 | `resources/resource_monitor.py` | Background measurement and advisory cost profiles |
 | `adaptive_routing/task_cache.py` | Current/previous task observations and bounded final file manifests |
+| `adaptive_routing/execution_journal.py` | Durable main-turn tool intent/receipts, scoped archived output and work presentation |
 | `resources/generation_health.py` | Main text/reasoning degradation detection |
 | `resources/semantic_review.py` | Shared CPU final task acceptance signal |
 | `task_plan.py` | Stage validation, priority/phase caps and ancillary inspection rules |
@@ -303,14 +304,26 @@ assistant's stage metadata.
 
 ### Task observability
 
-The thinking bubble displays successful task initialization and stage advancements, identifying
-whether the model called `begin_task` or the backend supplied its fallback plan, and whether
-the model marked the stage `done` or the backend forced `forced_partial` advancement.
-Advancement notes show stage call usage, destination and per-tool admitted call counts,
-including failed or interrupted attempts charged to the stage budget. The counts persist
-across resumes; older journals without sufficient evidence label unidentifiable calls
-`unknown`. Rejected calls and task-control calls (which do not consume the stage quota)
-are not included in these counts. Ordinary tool and worker telemetry are unchanged. All task-control requests, results, rejected actions, stage
+The main assistant has a separate, temporary **work timeline** outside the thinking
+bubble. A sequential plan uses its stage titles; a DAG nests its node task labels
+and attempts beneath the relevant stage. Each request and receipt appears with
+its summary, tool name, outcome and elapsed time. Stage/node timers are client-side
+wall-clock approximations, including model and tool waits; they are not decoding
+benchmarks. Interim model prose appears below its stage, not in the final answer.
+Swarm worker internals remain in the existing swarm graph and worker journals.
+Stage advancement events continue to identify model versus backend on the timeline
+and in the terminal. The thinking bubble retains reasoning, initialization and
+swarm telemetry rather than duplicating ordinary tool history.
+
+The static main system policy asks the model to wrap only its final response in
+`<answer>...</answer>`. The streaming parser recognizes split markers, and only
+allows a provisional answer when no stage/swarm gate is active. The timeline hides
+during the provisional answer; a subsequent tool request or round can restore it.
+The backend independently confirms the final no-tool response, then commits only
+the answer text to chat memory. Untagged responses still work: they become final
+at the end of a valid generation. The marker never authorizes operations or
+changes the static toolkit. On cancellation the unfinished timeline remains
+visible unless a final response was committed. All task-control requests, results, rejected actions, stage
 budget warnings, automatic milestones, stage transitions, acceptance checks and terminal
 task statuses are printed to the backend terminal as `[TASK][model|backend][name][status]`.
 Model calls include their call ID for request/result correlation and bounded summaries;
@@ -507,7 +520,55 @@ The health score is an operational heuristic, not a calibrated probability that 
 
 Structured and tool-based main tasks checkpoint atomically under
 `${XDG_STATE_HOME:-$HOME/.local/state}/personal-assistant/tasks/`.
-All state files contain local task metadata (objective, criteria, findings, signals, verification and completion). Direct answers do not create task files. Chat saving rebinds draft context IDs; chat deletion removes matching main task checkpoints.
+All state files contain local task metadata (objective, criteria, findings, signals, verification and completion). Direct answers without tools do not create task files. Chat saving rebinds draft context IDs; chat deletion removes matching main task checkpoints and their tool journals.
+
+### Durable main tool receipts and compact outputs
+
+Before dispatch, a bounded append-only JSONL journal in `tasks/tool_journals/`
+records each requested call ID, task/stage/node/attempt, summary and action hash.
+An intent is not evidence that an action was admitted or executed. Ordinary
+executor receipts are flushed and fsynced as individual operations return, even
+before the whole batch has returned. At the main conversation boundary the
+controller observes original results and atomically checkpoints its existing
+budget and convergence state after each appended receipt. Task/swarm control
+receipts are recorded when their dispatcher returns. Worker-internal tool
+journals keep their existing format.
+
+Shell/repository receipt bodies are local private evidence, retained up to the
+64 MiB per-journal cap. Large successful modification/verification stdout and
+stderr are abbreviated at first insertion (head/tail plus success/exit metadata).
+Failures, inspection output, and unknown commands stay intact. The journal keeps
+the executor-returned body, not bytes truncated earlier by the executor. This
+avoids rewriting previously submitted messages or invalidating KV prefixes.
+`inspect_tool_log` lists recent receipts, or accepts an exact `call_id`,
+`offset` and `max_chars` to inspect original output. It uses ordinary tool
+admission and stage budgets; it cannot reopen a completion-only window. Web,
+memory and desktop result bodies are not stored in this journal. Logs remain
+on local storage until chat deletion or manual cleanup.
+
+On an explicit same-chat `resume_task`, previous shell receipts are accessible
+and missing/uncheckpointed receipts are flagged as uncertain. Identical
+non-inspection actions with unresolved outcome are rejected on resume; inspect
+existing artifacts first. The backend never automatically replays external side
+effects, refunds budgets or declares success from an intent. This is conservative
+process-crash recovery, not a transaction spanning Docker and the filesystem.
+A result arriving after cancellation may be in the journal but not yet reflected
+in the controller's saved outcomes; the recovery notice identifies that gap.
+Journal write failure prevents new tool admission rather than compacting
+unarchived evidence.
+
+### Artifact-aware final acceptance
+
+`begin_task.deliverables` can declare required workspace-relative output file
+paths. The backend converts them to nonempty regular-file acceptance checks
+alongside existing command/file checks (combined maximum eight). Existing stronger
+checks are preserved. Final deterministic checks reject missing files, symlinks
+and invalid paths; files up to 16 MiB receive a SHA-256 fingerprint with a
+size/mtime/ctime stability check. Larger files retain existence/size/magic checks
+and the existing final workspace manifest. These checks record the artifact
+actually verified; they do not prove the file implements every requirement.
+Semantic review remains a separate advisory signal and receives original
+tool evidence, not the shortened model-facing excerpts.
 
 To explicitly continue a previous unfinished staged task in the same conversation,
 the model calls `resume_task`. The latest checkpoint restores the logical task ID,
@@ -593,3 +654,5 @@ and incomplete calls are never dispatched. This heuristic is independent
 of tool convergence and works without a secondary model. Worker, explorer
 and Observer streaming policies are unaffected. No backend KV manipulation
 or prompt rewrite is introduced.
+
+Focused regression tests: `python -m unittest discover -s tests -p test_execution_journal.py -v` and `node tests/test_work_timeline.cjs`.

@@ -867,6 +867,16 @@ async function sendMessage() {
     let thinkingBubble = null;
     let workingBubble = null;
     let swarmGraph = null;
+    let timeline = null;
+    let answerPreview = null;
+    function ensureTimeline() {
+        if (!timeline && window.WorkTimeline) timeline = window.WorkTimeline.create(outputDiv);
+        return timeline;
+    }
+    function clearPreview() {
+        if (answerPreview) answerPreview.remove();
+        answerPreview = null;
+    }
 
     function ensureSwarmGraph() {
         if (swarmGraph) return swarmGraph;
@@ -993,12 +1003,32 @@ async function sendMessage() {
                     // final batch summary, but do not append every heartbeat.
                     const isSwarmHeartbeat = hasSwarmState && tool === "workers_status" &&
                         stage.done !== true;
-                    if (!isSwarmHeartbeat) bubble.appendStage(summary, tool);
+                    if (timeline && tool === "stage_advance") timeline.transition(summary, stage.status);
+                    if (!isSwarmHeartbeat && (!timeline || hasSwarmState || tool === "begin_task")) bubble.appendStage(summary, tool);
                 }
 
                 if (Array.isArray(packet.sandbox_files)) {
                     showUploadedFiles(userText, packet.sandbox_files);
 
+                }
+                if (packet.work_event) {
+                    clearPreview();
+                    const trace = ensureTimeline();
+                    if (trace) trace.update(packet.work_event);
+                }
+                if (packet.work_text) {
+                    clearPreview();
+                    const trace = ensureTimeline();
+                    if (trace) trace.append(packet.work_text);
+                }
+                if (packet.answer_started || packet.answer_preview) {
+                    if (timeline) timeline.hide();
+                    if (!answerPreview) {
+                        answerPreview = document.createElement("div");
+                        answerPreview.className = "msg assistant answer-preview";
+                        outputDiv.appendChild(answerPreview);
+                    }
+                    answerPreview.textContent += packet.answer_preview || "";
                 }
                 const reasoning = packet.reasoning;
                 if (reasoning) {
@@ -1007,6 +1037,8 @@ async function sendMessage() {
 
                 const token = packet.token;
                 if (token) {
+                    clearPreview();
+                    if (timeline) timeline.hide();
                     if (!assistantTextElement) {
                         assistantTextElement = appendMessage(
                             outputDiv, 
@@ -1067,6 +1099,8 @@ async function sendMessage() {
         // Also removes it if the stream ended without producing a token.
         if (thinkingBubble) thinkingBubble.finish();
         if (swarmGraph) swarmGraph.finish();
+        clearPreview();
+        if (timeline) { if (!assistantTextElement) timeline.show(); timeline.finish(); }
         if (workingBubble) workingBubble.stop();
         loading.remove();
         finishGeneration(generationId);
@@ -1095,6 +1129,8 @@ async function sendMessage() {
         }
     } catch (err) {
         flushAssistantRender();
+        clearPreview();
+        if (timeline) { if (!assistantTextElement) timeline.show(); timeline.finish(); }
         if (workingBubble) workingBubble.stop();
         if (thinkingBubble) thinkingBubble.finish();
         if (swarmGraph) swarmGraph.finish();

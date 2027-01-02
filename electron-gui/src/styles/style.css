@@ -16,6 +16,7 @@
     --accent: #8ab4f8;
     --accent-dim: rgba(138, 180, 248, 0.14);
     --danger: #f28b82;
+    --work-log-color: #65dbea;
     --tooltip-bg: #42454a;
     --font: "SN Pro", system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
 }
@@ -1545,3 +1546,27 @@ input:checked + .slider:before {
     .kg-stat { padding: 5px 10px; }
     .kg-pagination { padding: 5px 10px; }
 }
+
+/* Provisional work timeline (independent of the thinking bubble). */
+.work-timeline[hidden] { display: none !important; }
+.work-timeline { font-size: .88em; color: inherit; max-width: 100%; }
+.work-stage, .work-node { border-left: 1px solid rgba(128,128,128,.35); margin: .35em 0; padding-left: .7em; }
+.work-stage > summary, .work-node > summary { cursor: pointer; overflow-wrap: anywhere; padding: .25em 0; }
+.work-state, .work-timer { opacity: .65; font-size: .85em; margin-left: .65em; font-variant-numeric: tabular-nums; }
+.work-body { padding-left: .65em; }
+.work-call { padding: .25em 0; opacity: .8; overflow-wrap: anywhere; }
+.work-call[data-task-control="true"] { color: var(--work-log-color); opacity: 1; }
+.work-state[data-status="done"],
+.work-state[data-status="completed"],
+.work-state[data-status="decomposed"],
+.work-state[data-status="recovery"] { color: var(--work-log-color); opacity: 1; }
+.work-call[data-status="failed"],
+.work-call[data-status="not_executed"],
+.work-call[data-status="cancelled"],
+.work-call[data-status="receipt_not_saved"],
+.work-state[data-status="failed"],
+.work-state[data-status="partial"],
+.work-state[data-status="forced_partial"],
+.work-state[data-status="blocked"] { color: var(--danger); opacity: 1; }
+.work-commentary, .answer-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
+.work-commentary { padding: .35em 0; opacity: .75; }

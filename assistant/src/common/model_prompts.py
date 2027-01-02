@@ -105,7 +105,14 @@ def main_policy(adaptive_routing=True):
     task_policy = (_MAIN_TASK_POLICY if adaptive_routing else
                    "Adaptive routing is disabled. Use ordinary tools as needed; no formal task initialization, "
                    "stage restrictions or task-control tools apply. Respect the global tool budget.\n\n")
-    return _MAIN_PREFIX + task_policy + _MAIN_SUFFIX
+    return _MAIN_PREFIX + task_policy + _MAIN_SUFFIX + (
+        "\nDuring tool work, emit only short useful progress commentary, not a final answer. "
+        "When all task and swarm gates are resolved and you will make no more tool calls, "
+        "start your final user-facing response with <answer> and end with </answer>. "
+        "Put the opening marker before any final response text. Never use these markers during tool work. "
+        "A marker does not bypass backend task gates. Use inspect_tool_log to read archived shell output "
+        "if a compacted result is insufficient, rather than repeating an already executed operation."
+    )
 
 
 MAIN_POLICY = main_policy()

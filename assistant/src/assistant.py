@@ -11,6 +11,7 @@ from copy import deepcopy
 
 import common.model_prompts as model_prompts
 from resources.reasoning_capabilities import apply_effort_policy
+from adaptive_routing.execution_journal import ExecutionJournal, TurnMessages, PresentationRound, final_text, scope as work_scope, receipt_sink, DEFAULT_READ_CHARS
 from adaptive_routing.agent_control import AgentControl, TASK_TOOLS, CONTROL_NAMES as TASK_CONTROL_NAMES, main_journal, TaskArgumentError
 from desktop.manager import DesktopManager
 from common.user_approvals import ask_desktop_access, ask_tool_access, has_tool_access, approvals, permission_snapshot, tool_access_error, TOOL_ACCESS
@@ -209,6 +210,7 @@ class Controller:
 
         register_tool("resource_status", self.resource_status)
         register_tool("inspect_previous_task_cache", self.inspect_previous_task_cache)
+        register_tool("inspect_tool_log", self.inspect_tool_log)
         register_tool("repo_inspect", self.repo_inspect)
         register_tool("sandbox_exec", self.sandbox_exec)
         register_tool("sandbox_install", self.sandbox_install)
@@ -736,6 +738,12 @@ class Controller:
         control = ctx.agent_control = AgentControl(prompt, journal=main_journal(), context_id=ctx.chat_id or ctx.sandbox_context_id,
                                                   event_sink=ctx.task_event, routing_enabled=ctx.adaptive_routing,
                                                   defer_final_acceptance=True)
+        journal = ctx.execution_journal = ExecutionJournal(
+            control, lambda event: ctx.stream_queue.put(("token", {"work_event": {
+                **event, "task_control": event.get("tool") in TASK_CONTROL_NAMES,
+            }})))
+        messages = TurnMessages(messages, journal)
+        ctx.continuation_messages = messages
         # Freeze the entire main-turn catalog, including permission-gated tools.
         # A live permission change affects admission and an appended notice only.
         base_tools = deepcopy(self.tool_controller.get_available_tools(web_enabled=web_enabled))
@@ -792,8 +800,11 @@ class Controller:
             calls_by_id = {c.get("id"): c.get("function", {})
                            for m in messages if m.get("role") == "assistant"
                            for c in (m.get("tool_calls") or [])}
-            observed_now = False
-            routing_feedback = []
+            observations = messages.drain_observations()
+            observed_now = bool(observations)
+            routing_feedback = [r for _, r in observations if r is not None]
+            if any(n in {request for _, request in TOOL_ACCESS.values()} for n, _ in observations):
+                previous_permissions = None
             for m in messages:
                 if m.get("role") == "tool" and m.get("tool_call_id") not in control.seen:
                     observed_now = True
@@ -804,7 +815,7 @@ class Controller:
                     if fn.get("name") in {request for _, request in TOOL_ACCESS.values()}:
                         previous_permissions = None
                     receipt = control.observe(fn.get("name", m.get("name", "")), m.get("tool_call_id"),
-                                              fn.get("arguments", "{}"), m.get("content"))
+                                              fn.get("arguments", "{}"), journal.originals.get(m.get("tool_call_id"), m.get("content")))
                     if receipt is not None:
                         routing_feedback.append(receipt)
             if routing_feedback:
@@ -923,6 +934,11 @@ class Controller:
                 messages.append({"role": "user", "content":
                     f"Backend manual tool-round budget: {max(0, MAX_ITERATIONS - iteration)}/{MAX_ITERATIONS} remaining."})
             control.begin_round()
+            yield {"work_event": {"kind": "round", **work_scope(control),
+                                  "round": control.rounds,
+                                  "stages": [{"id": s["id"], "status": s["status"]} for s in control.stages],
+                                  "nodes": [{"id": n.id, "status": n.status, "attempts": n.attempts} for n in control.dag.nodes] if control.dag else []}}
+            presentation = PresentationRound(not initialize_task and not control.active_stage() and ctx.swarm is None)
             inference_messages = control.prepare(messages, prompt_tools)
             ctx._final_reporting = final_only
             payload = {
@@ -957,8 +973,11 @@ class Controller:
                 ):
                     if isinstance(token, str):
                         content_parts.append(token)
-
-                    if not initialize_task or not isinstance(token, str):
+                        if not initialize_task:
+                            event = presentation.feed(token)
+                            if event:
+                                yield event
+                    else:
                         yield token
 
             except GenerationDegraded as exc:
@@ -999,6 +1018,23 @@ class Controller:
             control.unique_call_ids(tool_calls, set(calls_by_id) | {i for stage in control.stages for i in stage["call_ids"]})
             for call in tool_calls:
                 _task_request_log(ctx, call)
+            try:
+                journal.begin(tool_calls)
+            except ValueError as exc:
+                messages.append(self.tool_controller.build_assistant_tool_message(
+                    content="".join(content_parts), tool_calls=tool_calls))
+                for call in tool_calls:
+                    messages.append({"role": "tool", "tool_call_id": call["id"],
+                                     "content": json.dumps({"status": "not_executed", "error": "uncertain_previous_action", "message": str(exc)})})
+                iteration += 1
+                continue
+            except OSError:
+                control.flag("execution_journal_failed")
+                if control.active_stage():
+                    control.close_task("paused", "Execution journal unavailable; no new calls admitted")
+                control.checkpoint()
+                yield "Execution paused: the tool journal could not be saved. No new tool calls were executed."
+                return
             if initialize_task:
                 # This gate is enforced by the backend, even if an engine ignores the
                 # filtered tool schema or the model emits text instead of a tool call.
@@ -1006,12 +1042,14 @@ class Controller:
                     if ctx.pending_updates:
                         for call in tool_calls:
                             _task_result_log(ctx, call, {"status": "not_executed", "message": "User updated request"})
+                            journal.finish({"role": "tool", "tool_call_id": call["id"], "content": '{"status":"not_executed"}'})
                         continue
                     try:
                         result = control.initialize_from_model(tool_calls)
                     except (ValueError, TypeError, KeyError, OSError) as exc:
                         for call in tool_calls:
                             _task_result_log(ctx, call, {"error": "task_initialization_failed", "message": str(exc)})
+                            journal.finish({"role": "tool", "tool_call_id": call["id"], "content": '{"status":"not_executed","error":"task_initialization_failed"}'})
                         ctx.task_event("begin_task", "requested", "Backend fallback: missing or invalid model declaration", source="backend")
                         result = control.initialize_backend("missing or invalid begin_task")
                         _task_result_log(ctx, {"function": {"name": "begin_task"}}, result, source="backend")
@@ -1118,6 +1156,11 @@ class Controller:
                             if name == "marked_current_stage_done" and control.stage_index == len(control.stages) - 1 and ctx.swarm is not None:
                                 raise ValueError("Finish swarm before marking final stage done")
                             result = control.control(name, arguments)
+                            if name == "resume_task":
+                                notice = journal.resume_notice(control.resumed_from, set(control.outcomes))
+                                if notice:
+                                    control.flag("uncertain_previous_execution")
+                                    result = {**result, "reconciliation_notice": notice}
                         if control.task_status == "checking":
                             if ctx.swarm is not None:
                                 await close_swarm(ctx)
@@ -1245,10 +1288,14 @@ class Controller:
                     f"[AGENT] final answer"
                 )
 
-                if content_parts:
-                    messages.append({"role": "assistant", "content": "".join(content_parts)})
                 if not ctx.finish_or_continue():
+                    if content_parts:
+                        messages.append({"role": "assistant", "content": "".join(content_parts)})
                     continue
+                answer = final_text("".join(content_parts))
+                if answer:
+                    messages.append({"role": "assistant", "content": answer})
+                    yield answer
                 if control.active_stage():
                     control.flag("unverified_completion")
                     control.milestone("Global tool budget or convergence limit reached", automatic=True)
@@ -1706,7 +1753,7 @@ class Controller:
             from swarm.agent_protocol import run_checks
             manager = get_manager()
             session = manager.get_or_create_for_context(ctx.sandbox_context_id or ctx.chat_id, ctx.cancel_event)
-            return run_checks(manager, session, control.acceptance, ctx.cancel_event, "acceptance")
+            return run_checks(manager, session, control.acceptance, ctx.cancel_event, "acceptance", fingerprint_files=True)
         try:
             checks = await self._run_blocking_cancellable(ctx, verify_main) if control.acceptance else []
         except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
@@ -1723,7 +1770,10 @@ class Controller:
         else:
             ctx.task_event("semantic_review", "running", "Reviewing bounded task evidence using CPU model", source="backend")
             try:
-                semantic_input = prepare_semantic_review(control, messages, checks)
+                originals = getattr(getattr(ctx, "execution_journal", None), "originals", {})
+                evidence_messages = [{**m, "content": originals[m["tool_call_id"]]}
+                                     if m.get("tool_call_id") in originals else m for m in messages]
+                semantic_input = prepare_semantic_review(control, evidence_messages, checks)
                 review = await self._run_blocking_cancellable(ctx, review_completion, semantic_input, ctx.cancel_event)
             except Exception as exc:
                 review = {"status": "unavailable", "reason": type(exc).__name__}
@@ -1762,6 +1812,10 @@ class Controller:
             await asyncio.to_thread(cache_safely, capture)
         except Exception as exc:
             print(f"[TASK CACHE] Final manifest unavailable: {type(exc).__name__}", flush=True)
+
+    def inspect_tool_log(self, call_id=None, offset=0, max_chars=DEFAULT_READ_CHARS):
+        ctx = _execution_context.get()
+        return ctx.execution_journal.inspect(call_id, offset, max_chars)
 
     def inspect_previous_task_cache(self, query="", sections=None, max_tokens=DEFAULT_CACHE_TOKENS):
         from sandbox.tools import get_manager
@@ -1999,9 +2053,12 @@ class ToolController:
         controller = getattr(self, "controller", None)
         ident = resource_monitor.identity(getattr(ctx, "model", None) or getattr(controller, "assistant_model", None), getattr(controller, "router", None))
         token = observation_identity.set(ident)
+        journal = getattr(ctx, "execution_journal", None)
+        receipt_token = receipt_sink.set(journal.executor_receipt if journal else None)
         try:
             return prepare_desktop_results(execute_tool_calls(execution_calls))
         finally:
+            receipt_sink.reset(receipt_token)
             observation_identity.reset(token)
 
     # ========================================================

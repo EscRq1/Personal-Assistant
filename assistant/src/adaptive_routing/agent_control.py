@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from tools.estimate_tokens import estimate_tokens
-from swarm.agent_protocol import CHECK_SCHEMA, validate_checks
+from swarm.agent_protocol import CHECK_SCHEMA, validate_checks, with_deliverables
 from resources.reasoning_capabilities import MENU_EFFORTS
 from adaptive_routing.task_plan import GLOBAL_TOOL_BUDGET, PLAN_SCHEMA, cap_stage_budgets, make_stages, inspection_call, staged_tools, stable_task_tools
 from adaptive_routing.dag_plan import (DAG_SCHEMA, DAGPlan, DECOMPOSITION_STAGE, DECOMPOSITION_TOOL_BUDGET,
@@ -113,9 +113,11 @@ TASK_TOOLS = [
                "tool budgets, schedules nodes sequentially, and controls retries/decomposition. Sequential tasks have "
                f"{GLOBAL_TOOL_BUDGET} calls; DAG tasks have {DAG_GLOBAL_TOOL_BUDGET} aggregate calls "
                f"({DAG_NORMAL_TOOL_BUDGET} ordinary, {DECOMPOSITION_TOOL_BUDGET} decomposition, "
-               f"{DAG_RETRY_TOOL_BUDGET} shared retry reserve). Provide `steps` OR `dag`, never both. Reuse existing work.",
+               f"{DAG_RETRY_TOOL_BUDGET} shared retry reserve). Provide `steps` OR `dag`, never both. Use concise action-oriented stage titles and node task descriptions; these label the work timeline. Declare output file deliverables when applicable. Reuse existing work.",
                {"objective": STR, "steps": PLAN_SCHEMA, "dag": DAG_SCHEMA, "success_criteria": STRINGS,
-                "acceptance": {"type": "array", "items": CHECK_SCHEMA}}, ("objective", "success_criteria"),
+                "acceptance": {"type": "array", "items": CHECK_SCHEMA},
+                "deliverables": {"type": "array", "items": {"type": "string"},
+                                 "description": "Required nonempty regular output files in /workspace (relative paths). Declare when task requests files; included in the eight-check cap."}}, ("objective", "success_criteria"),
                oneOf=[{"required": ["steps"]}, {"required": ["dag"]}]),
     obj_schema("update_task", "Only after an explicit user append or resuming on a new turn. "
                "Replace pending stages only; current and previous stages and budgets are immutable.",
@@ -298,8 +300,8 @@ class AgentControl:
                     verified=self.verified,
                     events=list(self.events))
 
-    def checkpoint(self):
-        if self.journal is None or self.mode == "direct":
+    def checkpoint(self, *, force=False):
+        if self.journal is None or (self.mode == "direct" and not force):
             return
         try:
             with _journal_lock:
@@ -1605,7 +1607,7 @@ class AgentControl:
                 for stage in stages:
                     if stage["phase"] == "explore":
                         stage["budget"] = min(stage["budget"], 5)
-            checks = validate_checks(args.get("acceptance", []))
+            checks = with_deliverables(args.get("acceptance", []), args.get("deliverables", []))
             self.objective, self.criteria, self.stages, self.acceptance = objective, criteria, stages, list(checks)
             self.stage_index = 0
             self.stages[0]["status"] = "active"
@@ -1897,6 +1899,7 @@ def delete_task_context(context_id):
         for path in task_directory().glob("*.json"):
             try:
                 if not path.is_symlink() and json.loads(path.read_text(encoding="utf8")).get("context_id") == context_id:
+                    (path.parent / "tool_journals" / (path.stem + ".jsonl")).unlink(missing_ok=True)
                     path.unlink()
             except (OSError, ValueError, AttributeError):
                 log.warning("Cannot remove task checkpoint %s", path.name)

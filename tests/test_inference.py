@@ -129,7 +129,7 @@ class StageDispatchTests(unittest.TestCase):
                     patch.object(assistant_module, "append_tool_results", side_effect=lambda m, r, _: m.extend({"role": "tool", **x} for x in r)), \
                     patch.object(assistant_module.approvals, "request", side_effect=["approved", "approved", "approved", "denied"]) as approve, redirect_stdout(io.StringIO()):
                 result = [part async for part in controller.callAssistant("Test access", ctx)]
-            self.assertEqual(result, ["Final"])
+            self.assertEqual([part for part in result if isinstance(part, str)], ["Final"])
             self.assert_stable_prompt(payloads)
             self.assertEqual(executed, ["ask_web_access", "web_call", "ask_memory_access", "memory_call",
                                         "ask_desktop_access", "desktop_observe", "ask_desktop_access"])
@@ -182,7 +182,8 @@ class StageDispatchTests(unittest.TestCase):
                     accumulated_tools[0] = {"id": f"call_{len(payloads)}", "type": "function",
                         "function": {"name": name, "arguments": json.dumps(args)}}
                 else:
-                    yield "Final"
+                    yield "<an"
+                    yield "swer>Final</answer>"
 
             controller._stream_llm_with_tools = stream
             with tempfile.TemporaryDirectory() as tmp, patch.object(
@@ -190,7 +191,7 @@ class StageDispatchTests(unittest.TestCase):
                     patch.object(tc, "execute_tool_calls") as execute, \
                     patch.object(assistant_module.approvals, "request") as approve, redirect_stdout(io.StringIO()):
                 result = [part async for part in controller.callAssistant("Please handle this", ctx)]
-            self.assertEqual(result, ["Final"])
+            self.assertEqual([part for part in result if isinstance(part, str)], ["Final"])
             self.assertEqual(ctx.agent_control.task_status, "completed")
             self.assertEqual(finals, [False] * 4 + [True] * 3)
             self.assert_stable_prompt(payloads)
@@ -201,7 +202,7 @@ class StageDispatchTests(unittest.TestCase):
             self.assertFalse(actions)
         asyncio.run(run())
 
-    def test_main_loop_rejects_missing_stage_and_forces_advance(self):
+    def test_main_loop_rejects_missing_stage_and_accepts_partial_at_limit(self):
         async def run():
             controller = Controller.__new__(Controller)
             controller.desktop = MagicMock(enabled=False)
@@ -222,6 +223,7 @@ class StageDispatchTests(unittest.TestCase):
                 ("sandbox_exec", {"command": "ls", "summary": "Missing stage"}),
                 *[("sandbox_exec", {"command": f"echo {i}", "summary": "Inspecting", "stage_id": "inspect"})
                   for i in range(5)],
+                ("marked_current_stage_partial", {"stage_id": "inspect", "summary": "Inspection incomplete"}),
                 ("marked_current_stage_done", {"stage_id": "deliver", "summary": "Delivered"}),
                 None,
             ]
@@ -256,28 +258,33 @@ class StageDispatchTests(unittest.TestCase):
                 logs = terminal.getvalue()
                 for event in ("[TASK][model][begin_task][requested]", "[TASK][model][begin_task][ok]",
                               "[TASK][backend][stage_gate][rejected]", "[TASK][backend][stage_budget][warning]",
-                              "[TASK][backend][task_checkpoint][recorded]", "[TASK][backend][stage_advance][forced_partial]",
+                              "[TASK][backend][task_checkpoint][recorded]", "[TASK][model][stage_advance][forced_partial]",
                               "[TASK][model][marked_current_stage_done][requested]", "[TASK][model][marked_current_stage_done][ok]",
                               "[TASK][backend][task_status][partial]"):
                     self.assertIn(event, logs)
                 stage_packets = []
+                work_packets = []
                 while not ctx.stream_queue.empty():
                     _, packet = ctx.stream_queue.get_nowait()
                     if "backend_stage" in packet:
                         stage_packets.append(packet["backend_stage"])
+                    if "work_event" in packet:
+                        work_packets.append(packet["work_event"])
+                self.assertTrue(any(p["tool"] == "sandbox_exec" and p["task_control"] is False for p in work_packets))
+                self.assertTrue(any(p["tool"] == "marked_current_stage_done" and p["task_control"] is True for p in work_packets))
                 task_packets = [p for p in stage_packets if p["tool"] != "sandbox_exec"]
                 self.assertEqual(len(task_packets), 3)
                 self.assertEqual(task_packets[0], {"tool": "begin_task", "summary": "Task workload initialized by the model."})
                 self.assertEqual(task_packets[1]["tool"], "stage_advance")
                 self.assertEqual(task_packets[1]["status"], "forced_partial")
-                self.assertIn("BACKEND · FORCED_PARTIAL", task_packets[1]["summary"])
+                self.assertIn("MODEL · FORCED_PARTIAL", task_packets[1]["summary"])
                 self.assertIn("sandbox_exec × 5", task_packets[1]["summary"])
                 self.assertEqual(task_packets[2]["tool"], "stage_advance")
                 self.assertEqual(task_packets[2]["status"], "done")
                 self.assertIn("MODEL · DONE", task_packets[2]["summary"])
                 self.assertIn("Tools (admitted): none", task_packets[2]["summary"])
                 self.assertIn("[TASK][model][stage_advance][done]", logs)
-                self.assertEqual(result, ["Final"])
+                self.assertEqual([part for part in result if isinstance(part, str)], ["Final"])
                 self.assertEqual(len(executed), 5)
                 self.assertEqual(ctx.agent_control.stages[0]["status"], "forced_partial")
                 self.assertEqual(ctx.agent_control.stages[1]["status"], "done")
@@ -285,7 +292,8 @@ class StageDispatchTests(unittest.TestCase):
                 self.assertTrue(ctx._final_reporting)
                 self.assert_stable_prompt(payloads)
                 self.assertIn("Final response only", str(payloads[-1]["messages"]))
-                self.assertEqual(ctx.agent_control.stages[0]["rejections"], 1)
+                self.assertEqual(ctx.agent_control.stages[0]["calls"], 5)
+                self.assertTrue(ctx.agent_control.outcomes["call_2"]["denied"])
                 self.assertFalse(actions)
         asyncio.run(run())
 
@@ -324,7 +332,7 @@ class StageDispatchTests(unittest.TestCase):
                  patch.object(assistant_module, "append_tool_results", side_effect=lambda messages, results, _: messages.extend({"role": "tool", **r} for r in results)), \
                  redirect_stdout(io.StringIO()):
                 result = [part async for part in controller.callAssistant("Inspect files", ctx)]
-            self.assertEqual(result, ["Final"])
+            self.assertEqual([part for part in result if isinstance(part, str)], ["Final"])
             self.assertEqual(len(executed), expected_calls)
             if enabled:
                 self.assertIn("remaining routing budget: 19 points", str(payloads[-1]["messages"]))
@@ -385,7 +393,7 @@ class StageDispatchTests(unittest.TestCase):
                  redirect_stdout(io.StringIO()):
                 result = [part async for part in controller.callAssistant("Inspect files", ctx)]
             self.assertTrue(advisory_observed)
-            self.assertEqual(result, ["Paused"])
+            self.assertEqual([part for part in result if isinstance(part, str)], ["Paused"])
             self.assertEqual(ctx.agent_control.task_status, "paused")
         asyncio.run(run())
 
@@ -423,7 +431,7 @@ class StageDispatchTests(unittest.TestCase):
                     "Implement the backend task controller, refactor the frontend graph and fix the existing "
                     "worker reporting edges. Add regression tests for the new runtime rules and ensure existing "
                     "tools retain their behavior. Output a standalone .patch file.", ctx)]
-            self.assertEqual(result, ["Paused"])
+            self.assertEqual([part for part in result if isinstance(part, str)], ["Paused"])
             self.assertIn("[TASK][backend][begin_task][requested]", terminal.getvalue())
             self.assertIn("[TASK][backend][begin_task][ok]", terminal.getvalue())
             self.assertIn("[TASK][model][stop_task][requested]", terminal.getvalue())
@@ -431,7 +439,12 @@ class StageDispatchTests(unittest.TestCase):
             self.assertIn("[TASK][backend][task_status][paused]", terminal.getvalue())
             self.assertEqual(ctx.stream_queue.get_nowait()[1]["backend_stage"],
                              {"tool": "begin_task", "summary": "Task workload initialized by the backend."})
-            self.assertTrue(ctx.stream_queue.empty())
+            work_packets = []
+            while not ctx.stream_queue.empty():
+                _, packet = ctx.stream_queue.get_nowait()
+                self.assertIn("work_event", packet)
+                work_packets.append(packet["work_event"])
+            self.assertTrue(any(p["tool"] == "stop_task" for p in work_packets))
         asyncio.run(run())
 
 
